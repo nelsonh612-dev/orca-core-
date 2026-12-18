@@ -40,6 +40,7 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     pi_->set_fifo_reset([this] { gather_pipe_->reset(); cp_->reset_fifo(); });
     di_ = std::make_unique<hw::DiscInterface>(bus_, scheduler_, *pi_);
     pi_->set_drive_reset([this] { di_->reset_drive(true); });
+    di_->set_ticks_per_second(clocks_.cpu_hz); // Dolphin's drive timing
     page_0c006_ = std::make_unique<hw::MmioSplitter>();
     vi_ = std::make_unique<hw::VideoInterface>(scheduler_, *pi_, clocks_.cpu_hz);
     si_ = std::make_unique<hw::SerialInterface>(scheduler_, *pi_);

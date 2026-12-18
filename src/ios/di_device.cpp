@@ -174,7 +174,11 @@ std::optional<Result> DiDevice::start(Kernel& k, const Pending& p) {
         if (!partition_->read(at, data)) // inside the partition, but corrupt or missing in the image
             return Result::stop("IOS /dev/di: partition read at 0x" + hex(position) + " failed: " + partition_->last_error());
         if (!k.write_bytes(p.out, data)) return Result::stop("IOS /dev/di: read destination is not in RAM");
-        return done(di_res::kSuccess);
+        // Dolphin PerformDecryptingRead: the reply comes when the drive model says the read ends
+        const u64 cycles = drive_.schedule_partition_read(at, length, partition_->data_offset());
+        if (cycles == 0U) return done(di_res::kSuccess);
+        const u64 per_tick = k.ticks_to_cycles(1);
+        return Result::reply(di_res::kSuccess, (cycles + per_tick - 1U) / per_tick);
     }
     case 0x7A: return write_out(reg(DICVR));
     case 0x83: return write_out(last_length_);

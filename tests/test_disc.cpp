@@ -324,6 +324,43 @@ TEST_CASE(di_writing_masks_keeps_pending_interrupts) {
     CHECK(t.pi.line());                     // ...so the interrupt is delivered now
 }
 
+TEST_CASE(di_drive_timing_as_dolphin) {
+    // Dolphin's drive model (486 MHz GameCube): commands 300 us, reads 600 us plus the
+    // raw read of each 32 KiB ECC block, or 32 MiB/s from the read-ahead buffer
+    DiRig t;
+    t.di.set_ticks_per_second(486000000U);
+    t.w(0x08, 0xAB000000U);                // seek: no data
+    t.w(0x1C, 1);
+    t.sched.advance_to(t.sched.now() + 145799U);
+    CHECK(t.di.busy());
+    t.sched.advance_to(t.sched.now() + 1U);
+    CHECK(!t.di.busy());
+    // first read at offset 0 (head parked at 0): unbuffered, no seek
+    t.w(0x00, hw::di::DISR_TCINT);
+    const u64 start = t.sched.now();
+    t.read_cmd(0x2000, 0x20, 0);
+    t.w(0x1C, 3);
+    t.sched.advance_to(start + 7523680U);
+    CHECK(t.di.busy());
+    t.sched.advance_to(start + 7523681U);
+    CHECK(!t.di.busy());
+    CHECK_EQ(t.r(0x00) & hw::di::DISR_TCINT, hw::di::DISR_TCINT);
+    CHECK_EQ(t.r(0x14), 0x2020U);
+    u32 word = 0;
+    t.bus.read32(0x2000, word);
+    CHECK_EQ(word, 0x4F524341U);           // the disc ID ("ORCA")
+    // once the drive has filled its buffer, the next block comes from it
+    t.sched.advance_to(t.sched.now() + 486000000U);
+    t.w(0x00, hw::di::DISR_TCINT);
+    const u64 second = t.sched.now();
+    t.read_cmd(0x3000, 0x20, 0x8000);
+    t.w(0x1C, 3);
+    t.sched.advance_to(second + 292062U);  // 600 us + 32 bytes at 32 MiB/s
+    CHECK(t.di.busy());
+    t.sched.advance_to(second + 292063U);
+    CHECK(!t.di.busy());
+}
+
 TEST_CASE(di_errors_are_explicit) {
     DiRig t;
     t.read_cmd(0x2000, 0x20, 0x00200000);  // past the end of the 2 MiB image

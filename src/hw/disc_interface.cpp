@@ -1,6 +1,7 @@
 #include "orca/hw/disc_interface.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -132,10 +133,14 @@ bool DiscInterface::start_command() {
         return true;
     };
 
+    // Dolphin: a command that does not read completes MINIMUM_COMMAND_LATENCY_US (300 us)
+    // later; reads follow the drive model (timed_read)
     auto done = [&](bool ok, u32 from_disc = 0, u64 off = 0) {
-        scheduler_.schedule_in(latency_, "DI command", [this, ok, from_disc, off](u64, u64) { finish(ok, from_disc, off); });
+        const u64 delay = ticks_per_second_ != 0U ? kMinimumCommandLatencyUs * (ticks_per_second_ / 1000000U) : latency_;
+        scheduler_.schedule_in(delay, "DI command", [this, ok, from_disc, off](u64, u64) { finish(ok, from_disc, off); });
         return true;
     };
+    auto read = [&](u64 off, u32 len) { return ticks_per_second_ != 0U ? timed_read(off, len) : done(true, len, off); };
     // Dolphin: commands a retail drive rejects end with "invalid command" and DEINT
     auto invalid = [&]() { error_ = DriveError::InvalidCommand; return done(false); };
     switch (command) {
@@ -226,12 +231,11 @@ bool DiscInterface::start_command() {
     }
     // 0xA8 read
     if (!dma_only()) return false;
-    if (sub == 0x40U) { // disc ID
-        if (!disc_) { error_ = DriveError::MediumNotPresent; return done(false); }
-        if (state_ == DriveState::MotorStopped) { error_ = DriveError::MotorStopped; return done(false); }
+    if (sub == 0x40U) { // disc ID: the state moves on, then the read checks as any other
         if (state_ == DriveState::DiscIdNotRead) state_ = DriveState::ReadyNoReadsMade;
         else if (state_ == DriveState::ReadyNoReadsMade) state_ = DriveState::Ready;
-        return done(true, std::min<u32>(0x20U, dilength_), 0);
+        if (!read_preconditions()) return done(false);
+        return read(0, std::min<u32>(0x20U, dilength_));
     }
     if (sub != 0x00U) return done(true); // Dolphin: other read sub-commands do nothing (TCINT)
     if (!read_preconditions()) return done(false);
@@ -239,7 +243,149 @@ bool DiscInterface::start_command() {
     const u64 offset = u64{cmd_[1]} << 2;
     const u32 length = std::min(cmd_[2], dilength_);
     if (offset + length > disc_end_offset()) { error_ = DriveError::BlockOutOfBounds; return done(false); }
-    return done(true, length, offset);
+    return read(offset, length);
+}
+
+namespace {
+// Dolphin DVDMath.cpp: the head position (radius) for a disc offset, seek time,
+// rotational latency and raw read time of a DVD.
+constexpr u64 kWiiDiscLayerSize = 0x118240000ULL;
+constexpr double kInnerRadius = 0.024, kWiiOuterRadius = 0.058, kGcOuterRadius = 0.038, kTrackPitch = 0.00000074;
+constexpr double kGcInnerSpeed = 1024 * 1024 * 2.1, kGcOuterSpeed = 1024 * 1024 * 3.325;
+constexpr double kWiiInnerSpeed = 1024 * 1024 * 3.48, kWiiOuterSpeed = 1024 * 1024 * 8.41;
+constexpr double kGcRotationsPerSecond = 28.5, kWiiRotationsPerSecond = 57;
+
+double physical_position(u64 offset) {
+    offset %= kWiiDiscLayerSize * 2;
+    if (offset > kWiiDiscLayerSize) offset = kWiiDiscLayerSize * 2 - offset;
+    return std::sqrt(static_cast<double>(offset) / static_cast<double>(kWiiDiscLayerSize) *
+                         (kWiiOuterRadius * kWiiOuterRadius - kInnerRadius * kInnerRadius) +
+                     kInnerRadius * kInnerRadius);
+}
+double seek_time(u64 from, u64 to) {
+    const double distance = std::fabs(physical_position(from) - physical_position(to));
+    return distance < 0.001 ? distance * 50 + 0.035 : distance * 4.5 + 0.075;
+}
+double rotational_latency(u64 offset, double time, bool wii_disc) {
+    const double rps = wii_disc ? kWiiRotationsPerSecond : kGcRotationsPerSecond;
+    const double target = std::fmod(physical_position(offset) / kTrackPitch, 1.0);
+    const double start = std::fmod(time * rps, 1.0);
+    return std::fmod(target + 1.0 - start, 1.0) / rps;
+}
+double raw_read_time(u64 offset, u64 length, bool wii_disc) {
+    const double pos = physical_position(offset + length / 2);
+    const double speed = wii_disc ? (pos - kInnerRadius) / (kWiiOuterRadius - kInnerRadius) * (kWiiOuterSpeed - kWiiInnerSpeed) + kWiiInnerSpeed
+                                  : (pos - kInnerRadius) / (kGcOuterRadius - kInnerRadius) * (kGcOuterSpeed - kGcInnerSpeed) + kGcInnerSpeed;
+    return static_cast<double>(length) / speed;
+}
+u64 align_down(u64 v, u64 a) { return v - v % a; }
+u64 align_up(u64 v, u64 a) { return align_down(v + a - 1U, a); }
+} // namespace
+
+std::vector<DiscInterface::ReadChunk> DiscInterface::schedule_reads(u64 offset, u32 length, bool partition, u64 data_offset) {
+    // Dolphin DVDInterface::ScheduleReads: a 1 MiB read-ahead buffer that the drive
+    // keeps filling after each read; buffered data moves at 32 MiB/s, the rest
+    // costs a seek, the rotational latency and the raw read time per ECC block.
+    constexpr u64 kEcc = 16U * 2048U, kStreamingBuffer = 1024U * 1024U, kBufferRate = 32U * 1024U * 1024U;
+    constexpr u64 kBackwardLimit = kEcc * 2U;
+    constexpr u64 kWiiBlockData = 0x7C00U, kWiiBlockTotal = 0x8000U;
+    const u64 now = scheduler_.now();
+    const double tps = static_cast<double>(ticks_per_second_);
+    const bool wii_disc = wii_;
+    bool seek = false;
+    u64 head = 0, buffer_start = 0, buffer_end = 0;
+    u64 dvd_offset = partition ? data_offset + offset / kWiiBlockData * kWiiBlockTotal + offset % kWiiBlockData : offset;
+    dvd_offset = align_down(dvd_offset, kEcc);
+    const u64 first_block = dvd_offset;
+    if (read_buffer_start_time_ != read_buffer_end_time_) {
+        buffer_start = read_buffer_end_offset_ > kStreamingBuffer ? read_buffer_end_offset_ - kStreamingBuffer : 0U;
+        if (now >= read_buffer_end_time_) {
+            buffer_end = read_buffer_end_offset_;
+        } else {
+            buffer_end = read_buffer_start_offset_ +
+                         align_down((now - read_buffer_start_time_) * (read_buffer_end_offset_ - read_buffer_start_offset_) /
+                                        (read_buffer_end_time_ - read_buffer_start_time_),
+                                    kEcc);
+        }
+        head = buffer_end;
+        if (dvd_offset < buffer_start) buffer_start = buffer_end = 0; // reading before the buffer destroys it
+    }
+    u64 ticks = kReadCommandLatencyUs * (ticks_per_second_ / 1000000U);
+    const u64 bytes_per_chunk = partition ? kWiiBlockData : kEcc;
+    std::vector<ReadChunk> chunks;
+    do {
+        u32 chunk = static_cast<u32>(align_up(offset + 1U, bytes_per_chunk) - offset);
+        chunk = std::min(chunk, length);
+        if (dvd_offset >= buffer_start && dvd_offset < buffer_end) {
+            ticks += static_cast<u64>(chunk) * ticks_per_second_ / kBufferRate;
+        } else {
+            if (dvd_offset != head) {
+                seek = true;
+                ticks += static_cast<u64>(tps * seek_time(head, dvd_offset));
+                const double after_seek = static_cast<double>(now + ticks) / tps;
+                ticks += static_cast<u64>(tps * rotational_latency(dvd_offset, after_seek, wii_disc));
+            } else {
+                ticks += static_cast<u64>(tps * raw_read_time(dvd_offset, kEcc, wii_disc));
+            }
+            head = dvd_offset + kEcc;
+        }
+        chunks.push_back({offset, chunk, ticks});
+        offset += chunk;
+        length -= chunk;
+        dvd_offset += kEcc;
+    } while (length > 0U);
+    const u64 last_block = dvd_offset;
+    if (!(last_block - buffer_start <= kBackwardLimit && buffer_start != buffer_end)) {
+        read_buffer_start_offset_ = last_block >= buffer_end ? last_block : buffer_end;
+        read_buffer_end_offset_ = last_block + kStreamingBuffer - kBackwardLimit;
+        if (seek) read_buffer_end_offset_ = std::max(read_buffer_end_offset_, first_block + kStreamingBuffer);
+        read_buffer_start_time_ = now + ticks;
+        read_buffer_end_time_ = read_buffer_start_time_ +
+                                static_cast<u64>(tps * raw_read_time(read_buffer_start_offset_,
+                                                                     read_buffer_end_offset_ - read_buffer_start_offset_, wii_disc));
+    }
+    return chunks;
+}
+
+bool DiscInterface::timed_read(u64 offset, u32 length) {
+    const std::vector<ReadChunk> chunks = schedule_reads(offset, length, false, 0);
+    read_failed_ = false;
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        const ReadChunk c = chunks[i];
+        const bool last = i + 1U == chunks.size();
+        scheduler_.schedule_in(c.ticks, "DI read", [this, c, last](u64, u64) { read_chunk(c.offset, c.length, last); });
+    }
+    return true;
+}
+
+void DiscInterface::read_chunk(u64 offset, u32 length, bool last) {
+    // Dolphin FinishExecutingCommand: each chunk lands in RAM at its time and moves
+    // DIMAR/DILENGTH on; the last one ends the command (DIMAR += what is left).
+    if (!read_failed_ && length != 0U) {
+        std::vector<u8> data(length);
+        if (!disc_ || !disc_->read(offset, data)) {
+            read_failed_ = true;
+            if (disc_ && offset + length <= disc_->size()) {
+                char b[96];
+                std::snprintf(b, sizeof b, "DI: the disc image could not deliver 0x%X bytes at 0x%llX", length, static_cast<unsigned long long>(offset));
+                image_failure_ = b;
+                const std::string why = disc_->failure_reason();
+                if (!why.empty()) image_failure_ += ": " + why;
+            }
+        } else {
+            (void)bus_.dma_write(dimar_, data);
+            if (!last) { dimar_ += length; dilength_ -= length; }
+        }
+    }
+    if (!last) return;
+    if (read_failed_) error_ = DriveError::BlockOutOfBounds;
+    finish(!read_failed_, 0, 0);
+}
+
+u64 DiscInterface::schedule_partition_read(u64 offset, u32 length, u64 data_offset) {
+    if (ticks_per_second_ == 0U) return 0;
+    const std::vector<ReadChunk> chunks = schedule_reads(offset, length, true, data_offset);
+    return chunks.back().ticks;
 }
 
 std::string DiscInterface::recent_commands() const {
@@ -302,6 +448,9 @@ void DiscInterface::reset_drive(bool spinup) {
     else if (!spinup) state_ = DriveState::DiscChangeDetected;
     else state_ = DriveState::DiscIdNotRead;
     error_ = DriveError::None;
+    // the read-ahead buffer is empty
+    read_buffer_start_offset_ = read_buffer_end_offset_ = 0;
+    read_buffer_start_time_ = read_buffer_end_time_ = 0;
 }
 
 void DiscInterface::eject() {

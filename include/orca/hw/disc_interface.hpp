@@ -32,8 +32,11 @@
 // Streaming audio (DTK): 32-byte blocks of 28 stereo ADPCM samples read from the
 // disc while the AI plays (decoded by dtk_pull()).
 //
-// Timing: there is no drive model; a command completes `latency_cycles` after
-// TSTART (default 0 = at the next scheduler step, still asynchronous).
+// Timing (with set_ticks_per_second, as the system sets it): Dolphin's drive model.
+// Commands complete 300 us after TSTART; reads take 600 us plus, per ECC block
+// (32 KiB), either the transfer from the 1 MiB read-ahead buffer at 32 MiB/s or a
+// seek + rotational latency / raw read time (DVDMath.cpp), and land in RAM chunk
+// by chunk. Without it, a command completes `latency_cycles` after TSTART.
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/disc/disc_image.hpp"
@@ -43,6 +46,7 @@
 #include <memory>
 #include <span>
 #include <deque>
+#include <vector>
 #include <string>
 
 namespace orca::hw {
@@ -76,6 +80,12 @@ public:
     void insert(std::unique_ptr<disc::DiscReader> disc);
     disc::DiscReader* disc() noexcept { return disc_.get(); }
     void set_latency_cycles(u64 cycles) noexcept { latency_ = cycles; }
+    // Dolphin's drive timing (CPU ticks per second): commands complete 300 us later,
+    // reads as ScheduleReads/DVDMath model them. 0 = `latency_cycles` for everything.
+    void set_ticks_per_second(u64 tps) noexcept { ticks_per_second_ = tps; }
+    // A read IOS serves from a Wii partition (Dolphin PerformDecryptingRead): the
+    // same drive model on the raw disc offset; returns the CPU ticks until it is done.
+    u64 schedule_partition_read(u64 partition_offset, u32 length, u64 partition_data_offset);
 
     // What the IPL leaves after booting a disc (HLE boot): disc ID and apploader
     // read, so the drive is Ready; streaming configured from the header (bytes 8/9).
@@ -124,6 +134,11 @@ private:
     bool read_preconditions();
     void eject();
     u64 disc_end_offset() const;
+    struct ReadChunk { u64 offset; u32 length; u64 ticks; };
+    std::vector<ReadChunk> schedule_reads(u64 offset, u32 length, bool partition, u64 data_offset);
+    bool timed_read(u64 offset, u32 length);
+    void read_chunk(u64 offset, u32 length, bool last);
+    static constexpr u64 kMinimumCommandLatencyUs = 300, kReadCommandLatencyUs = 600;
     void update_interrupt();
     bool fail(std::string why) { last_error_ = std::move(why); return false; }
 
@@ -148,6 +163,9 @@ private:
     std::string last_error_;
     std::string image_failure_;
     u64 unknown_commands_{0};
+    u64 ticks_per_second_{0};
+    u64 read_buffer_start_offset_{0}, read_buffer_end_offset_{0}, read_buffer_start_time_{0}, read_buffer_end_time_{0};
+    bool read_failed_{false};
 };
 
 // DTK ADPCM: one 32-byte block (header byte 0 left, 1 right; 28 data bytes, low
