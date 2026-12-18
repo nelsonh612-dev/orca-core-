@@ -7,19 +7,18 @@
 //   0x10       protection type: 2 bits per channel (0 = no access,
 //              1 = read only, 2 = write only, 3 = read/write)
 //   0x1C       interrupt mask (bits 0-3 MEM0-3, bit 4 all)
-//   0x1E       interrupt cause (write 1 to clear)
-//   0x20       status (bit 1 = an MI interrupt is asserted)
-//   0x22/0x24  address of the failed access (read-only)
-//   0x32-0x58  timer pairs: writing any value resets the timer
-// (mask & cause) raises the PI MEM cause.
+//   0x1E       interrupt cause
+//   0x20       status
+//   0x22/0x24  address of the failed access
+//   0x32-0x58  timer pairs
+// As in Dolphin's MemoryInterface.cpp, every register is plain 16-bit storage
+// (DirectRead/DirectWrite), all start at 0, and no MEM interrupt is raised
+// (Dolphin checks no access against the regions).
 //
 // Protection is NOT enforced. The register values are kept, and every write
 // that leaves a channel with type != 3 adds a host diagnostic to warnings()
 // (orca_run prints them), so the missing enforcement is never silent.
-// The reset value of the type register is not documented; it starts at 0xFF
-// (every channel read/write), which needs hardware verification.
-// Device errors: reading the timers (what they count is not documented) and
-// offsets with no documented register.
+// Device errors: offsets with no register.
 #pragma once
 #include "orca/hw/processor_interface.hpp"
 
@@ -39,7 +38,7 @@ inline constexpr u32 REGION0 = 0x00, TYPE = 0x10, IMASK = 0x1C, ICAUSE = 0x1E, S
 
 class MemoryInterface final : public mem::MmioDevice {
 public:
-    explicit MemoryInterface(ProcessorInterface& pi) : pi_(pi) { regs_[mi::TYPE / 2U] = 0xFFU; }
+    explicit MemoryInterface(ProcessorInterface& pi) { (void)pi; } // Dolphin Init: all registers 0
     const std::vector<std::string>& warnings() const noexcept { return warnings_; }
 
     u16 reg(u32 offset) const noexcept { return regs_[offset / 2U]; }
@@ -53,10 +52,8 @@ private:
     bool read16(u32 offset, u16& v);
     bool write16(u32 offset, u16 v);
     void note_protection();
-    void update_interrupt();
     bool fail(std::string why) { last_error_ = std::move(why); return false; }
 
-    ProcessorInterface& pi_;
     std::array<u16, mi::kSize / 2U> regs_{};
     std::string last_error_;
     std::vector<std::string> warnings_;

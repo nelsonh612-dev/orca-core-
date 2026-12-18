@@ -4,11 +4,6 @@
 
 namespace orca::hw {
 
-void MemoryInterface::update_interrupt() {
-    const u16 pending = static_cast<u16>(regs_[mi::IMASK / 2U] & regs_[mi::ICAUSE / 2U] & 0x1FU);
-    if (pending != 0U) pi_.raise(pi::CAUSE_MEM); else pi_.lower(pi::CAUSE_MEM);
-}
-
 void MemoryInterface::note_protection() {
     const u16 type = regs_[mi::TYPE / 2U];
     for (u32 ch = 0; ch < 4U; ++ch) {
@@ -47,15 +42,16 @@ bool MemoryInterface::write16(u32 offset, u16 v) {
         return true;
     }
     if (offset < mi::TYPE + 2U) {
-        regs_[offset / 2U] = offset == mi::TYPE ? static_cast<u16>(v & 0xFFU) : v;
+        regs_[offset / 2U] = v; // Dolphin: DirectWrite<u16>, all 16 bits
         note_protection();
         return true;
     }
     switch (offset) {
-    case mi::IMASK: regs_[offset / 2U] = static_cast<u16>(v & 0x1FU); update_interrupt(); return true;
-    case mi::ICAUSE: regs_[offset / 2U] = static_cast<u16>(regs_[offset / 2U] & ~v); update_interrupt(); return true;
-    case mi::STATUS: regs_[offset / 2U] = v; return true;
-    case mi::ADDRLO: case mi::ADDRHI: return true; // read-only
+    // Dolphin: IRQMASK, IRQFLAG, 0x20 and the protection address are plain
+    // storage (DirectWrite<u16>); no access is checked, so no MEM interrupt is raised
+    case mi::IMASK: case mi::ICAUSE: case mi::STATUS: case mi::ADDRLO: case mi::ADDRHI:
+        regs_[offset / 2U] = v;
+        return true;
     default: return fail("MI: register not implemented");
     }
 }

@@ -41,21 +41,25 @@ TEST_CASE(mi_registers_and_interrupts) {
     Rig t;
     u64 v = 0;
     CHECK(t.mi.mmio_read(mi::TYPE, 2, v));
-    CHECK_EQ(v, 0xFFU); // every channel read/write at reset (model)
+    CHECK_EQ(v, 0U); // Dolphin Init: every register 0
+    CHECK(t.mi.mmio_write(mi::TYPE, 2, 0xFFFF)); // all 16 bits kept
+    CHECK(t.mi.mmio_read(mi::TYPE, 2, v));
+    CHECK_EQ(v, 0xFFFFU);
     CHECK(t.mi.mmio_write(mi::REGION0, 4, 0x00100020U));
     CHECK(t.mi.mmio_read(mi::REGION0, 4, v));
     CHECK_EQ(v, 0x00100020U);
-    CHECK(t.mi.warnings().empty()); // type is still 3 everywhere
+    CHECK(t.mi.warnings().empty()); // type is 3 everywhere
+    // mask, flag, 0x20 and the address: plain storage, no MEM interrupt (Dolphin)
     CHECK(t.mi.mmio_write(mi::IMASK, 2, 0xFFFF));
     CHECK(t.mi.mmio_read(mi::IMASK, 2, v));
-    CHECK_EQ(v, 0x1FU);
-    CHECK(!t.cause(pi::CAUSE_MEM)); // nothing pending
-    CHECK(t.mi.mmio_write(mi::ICAUSE, 2, 0x1F)); // w1c on a clear register
+    CHECK_EQ(v, 0xFFFFU);
+    CHECK(t.mi.mmio_write(mi::ICAUSE, 2, 0x1F));
     CHECK(t.mi.mmio_read(mi::ICAUSE, 2, v));
-    CHECK_EQ(v, 0U);
-    CHECK(t.mi.mmio_write(mi::ADDRLO, 2, 0x1234)); // read-only: ignored
+    CHECK_EQ(v, 0x1FU);
+    CHECK(!t.cause(pi::CAUSE_MEM));
+    CHECK(t.mi.mmio_write(mi::ADDRLO, 2, 0x1234));
     CHECK(t.mi.mmio_read(mi::ADDRLO, 2, v));
-    CHECK_EQ(v, 0U);
+    CHECK_EQ(v, 0x1234U);
     // timers (access counters): keep what is written, no counting (as in Dolphin)
     CHECK(t.mi.mmio_write(0x32, 2, 0));
     CHECK(t.mi.mmio_read(0x32, 2, v));
@@ -73,6 +77,7 @@ TEST_CASE(mi_registers_and_interrupts) {
 
 TEST_CASE(mi_protection_is_reported_as_not_enforced) {
     Rig t;
+    CHECK(t.mi.mmio_write(mi::TYPE, 2, 0xFF));                // every channel read/write first
     CHECK(t.mi.mmio_write(mi::REGION0 + 4U, 4, 0x00400050U)); // channel 1: pages 0x40-0x50
     CHECK(t.mi.mmio_write(mi::TYPE, 2, 0xF7));                // channel 1 = 1 (read only)
     CHECK_EQ(t.mi.warnings().size(), 1U);
@@ -469,7 +474,7 @@ TEST_CASE(system_maps_mi_and_dsp) {
     CHECK(gc.bus().read16(0x0C00500AU, v) == mem::BusStatus::Ok);
     CHECK_EQ(v, hw::dsp::CSR_HALT | hw::dsp::CSR_BIT11);
     CHECK(gc.bus().read16(0x0C004010U, v) == mem::BusStatus::Ok);
-    CHECK_EQ(v, 0xFFU);
+    CHECK_EQ(v, 0U);
     CHECK_EQ(gc.dsp().aram().size(), static_cast<std::size_t>(hw::dsp::kAramSize));
     system::System wii({system::Console::Wii, 0, 1});
     CHECK(wii.dsp().aram().empty());
