@@ -26,7 +26,7 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     const bool wii = config_.console != Console::GameCube;
     pe_ = std::make_unique<hw::PixelEngine>(scheduler_, *pi_);
     gpu_ = std::make_unique<gpu::Gpu>(bus_, *pe_, wii ? 0x1FFFFFFFU : 0x03FFFFFFU);
-    cp_ = std::make_unique<hw::CommandProcessor>(bus_, *pi_, *gpu_, wii);
+    cp_ = std::make_unique<hw::CommandProcessor>(bus_, *pi_, *gpu_, scheduler_, wii);
     bus_.map_mmio("CP", hw::cp::kBase, 0x1000, *cp_);
     bus_.map_mmio("PE", hw::pe::kBase, 0x1000, *pe_);
     efb_access_ = std::make_unique<gpu::EfbAccess>(*gpu_, *pe_);
@@ -41,6 +41,7 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     di_ = std::make_unique<hw::DiscInterface>(bus_, scheduler_, *pi_);
     pi_->set_drive_reset([this] { di_->reset_drive(true); });
     di_->set_ticks_per_second(clocks_.cpu_hz); // Dolphin's drive timing
+    di_->set_fast_disc_speed(config_.fast_disc_speed);
     page_0c006_ = std::make_unique<hw::MmioSplitter>();
     vi_ = std::make_unique<hw::VideoInterface>(scheduler_, *pi_, clocks_.cpu_hz);
     si_ = std::make_unique<hw::SerialInterface>(scheduler_, *pi_);

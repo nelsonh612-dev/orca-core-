@@ -23,10 +23,19 @@
 // read pointer is not at an enabled breakpoint; the read pointer wraps the same
 // way. The CP interrupt (PI cause 0x800) is (breakpoint && its enable) ||
 // (above high watermark && enable) || (below low watermark && enable),
-// gated by GP read enable. The GPU runs immediately (no GPU timing yet).
+// gated by GP read enable.
+// GPU timing as Dolphin's single-core mode (Fifo.cpp RunGpu / RunGpuOnCpu /
+// SyncGPUCallback): a burst, a CTRL or CLEAR write and a distance write wake a
+// sync event 1000 CPU cycles later; each run processes 32-byte blocks while its
+// budget (the elapsed CPU cycles plus any debt) is not negative, each block
+// costing its GPU command cycles, and reschedules itself (debt + 1000) until the
+// FIFO is empty. Reads of STATUS, of the distance and read pointer high halves,
+// and writes to them, first let the GPU run 1000 cycles (SyncGPUForRegisterAccess),
+// as does disabling GP reads.
 // Writes to STATUS and to the metric constants are ignored (Dolphin InvalidWrite).
 // Accesses to undocumented offsets or that are not 16/32 bits are errors.
 #pragma once
+#include "orca/core/scheduler.hpp"
 #include "orca/gpu/gpu.hpp"
 #include "orca/hw/processor_interface.hpp"
 #include "orca/memory/bus.hpp"
@@ -50,7 +59,7 @@ class CommandProcessor final : public mem::MmioDevice {
 public:
     // Diagnostics: host time spent executing GPU commands (ns).
     u64 host_ns() const noexcept { return host_ns_; }
-    CommandProcessor(mem::Bus& bus, ProcessorInterface& pi, gpu::Gpu& gpu, bool wii = false);
+    CommandProcessor(mem::Bus& bus, ProcessorInterface& pi, gpu::Gpu& gpu, core::Scheduler& scheduler, bool wii = false);
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
     bool mmio_write(u32 offset, unsigned size, u64 value) override;
     const char* mmio_name() const noexcept override { return "CommandProcessor"; }
@@ -77,13 +86,20 @@ private:
     bool write16(u32 offset, u16 v);
     u32* reg32(u32 offset);
     bool at_breakpoint() const { return (ctrl_ & cp::CTRL_BP_ENABLE) != 0U && rp_ == bp_; }
-    void run_gpu();
+    void run_gpu();                       // Dolphin FifoManager::RunGpu
+    long long run_gpu_on_cpu(long long ticks); // Dolphin RunGpuOnCpu: next delay, or -1 when idle
+    void sync_gpu_callback(u64 ticks);    // Dolphin SyncGPUCallback
+    void sync_for_register_access() { (void)run_gpu_on_cpu(kGpuTimeSlot); }
     void update_status_and_interrupt();
+    static constexpr long long kGpuTimeSlot = 1000; // Dolphin GPU_TIME_SLOT_SIZE
     bool fail(std::string msg) { error_ = std::move(msg); return false; }
 
     mem::Bus& bus_;
     ProcessorInterface& pi_;
     gpu::Gpu& gpu_;
+    core::Scheduler& scheduler_;
+    bool syncing_suspended_{true};
+    long long sync_ticks_{0};
     u16 hi_mask_;
     u16 ctrl_{0}, perf_select_{0}, unk_0a_{0};
     u32 base_{0}, end_{0}, hi_wm_{0}, lo_wm_{0}, dist_{0}, wp_{0}, rp_{0}, bp_{0};

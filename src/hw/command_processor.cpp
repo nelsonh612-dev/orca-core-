@@ -7,8 +7,9 @@
 
 namespace orca::hw {
 
-CommandProcessor::CommandProcessor(mem::Bus& bus, ProcessorInterface& pi, gpu::Gpu& gpu, bool wii)
-    : bus_(bus), pi_(pi), gpu_(gpu), hi_mask_(wii ? 0x1FFFU : 0x03FFU) {}
+CommandProcessor::CommandProcessor(mem::Bus& bus, ProcessorInterface& pi, gpu::Gpu& gpu, core::Scheduler& scheduler,
+                                   bool wii)
+    : bus_(bus), pi_(pi), gpu_(gpu), scheduler_(scheduler), hi_mask_(wii ? 0x1FFFU : 0x03FFU) {}
 
 u32* CommandProcessor::reg32(u32 offset) {
     switch (offset & ~3U) {
@@ -36,6 +37,8 @@ void CommandProcessor::update_status_and_interrupt() {
 }
 
 bool CommandProcessor::read16(u32 offset, u16& v) {
+    // Dolphin (single core): these reads let the GPU catch up first
+    if (offset == cp::STATUS || offset == cp::FIFO_RW_DIST + 2U || offset == cp::FIFO_RP + 2U) sync_for_register_access();
     if (u32* r = reg32(offset); r != nullptr && (offset & 1U) == 0U) {
         v = (offset & 2U) != 0U ? static_cast<u16>(*r >> 16) : static_cast<u16>(*r);
         return true;
@@ -64,6 +67,7 @@ bool CommandProcessor::read16(u32 offset, u16& v) {
 
 bool CommandProcessor::write16(u32 offset, u16 v) {
     if (u32* r = reg32(offset); r != nullptr && (offset & 1U) == 0U) {
+        if (offset == cp::FIFO_RW_DIST + 2U || offset == cp::FIFO_RP + 2U) sync_for_register_access();
         if ((offset & 2U) != 0U) *r = (*r & 0x0000FFFFU) | (static_cast<u32>(v & hi_mask_) << 16);
         else *r = (*r & 0xFFFF0000U) | (v & 0xFFE0U);
         if ((offset & ~3U) == cp::FIFO_RW_DIST && (offset & 2U) != 0U) run_gpu(); // Dolphin runs the GPU here
@@ -71,7 +75,10 @@ bool CommandProcessor::write16(u32 offset, u16 v) {
     }
     switch (offset) {
     case cp::CTRL:
+        // Dolphin SetCpControlRegister: just before reads are disabled the GPU catches up
+        if ((ctrl_ & cp::CTRL_READ) != 0U && (v & cp::CTRL_READ) == 0U) sync_for_register_access();
         ctrl_ = static_cast<u16>(v & 0x3FU);
+        update_status_and_interrupt();
         run_gpu();
         return stopped() ? fail(stop_reason()) : true;
     case cp::CLEAR: run_gpu(); return stopped() ? fail(stop_reason()) : true;
@@ -125,10 +132,27 @@ void CommandProcessor::on_gather_burst() {
 }
 
 void CommandProcessor::run_gpu() {
-    if (running_) return; // a GPU command can touch CP registers only through the CPU; guard anyway
+    // Dolphin FifoManager::RunGpu (single core): wake the sync event if it sleeps
+    if (!syncing_suspended_ || stopped()) return;
+    syncing_suspended_ = false;
+    scheduler_.schedule_in(static_cast<u64>(kGpuTimeSlot), "GPU sync",
+                           [this](u64, u64 late) { sync_gpu_callback(static_cast<u64>(kGpuTimeSlot) + late); });
+}
+
+void CommandProcessor::sync_gpu_callback(u64 ticks) {
+    const long long next = run_gpu_on_cpu(static_cast<long long>(ticks));
+    syncing_suspended_ = next < 0;
+    if (!syncing_suspended_)
+        scheduler_.schedule_in(static_cast<u64>(next), "GPU sync",
+                               [this, next](u64, u64 late) { sync_gpu_callback(static_cast<u64>(next) + late); });
+}
+
+long long CommandProcessor::run_gpu_on_cpu(long long ticks) {
+    if (running_) return -1; // a GPU command can touch CP registers only through the CPU; guard anyway
     running_ = true;
     const core::HostTimer timer(host_ns_);
-    while ((ctrl_ & cp::CTRL_READ) != 0U && dist_ != 0U && !at_breakpoint() && !stopped()) {
+    long long available = ticks + sync_ticks_;
+    while ((ctrl_ & cp::CTRL_READ) != 0U && dist_ != 0U && !at_breakpoint() && !stopped() && available >= 0) {
         std::array<u8, 32> chunk{};
         char b[96];
         if (dist_ < 32U) {
@@ -143,12 +167,17 @@ void CommandProcessor::run_gpu() {
             fifo_error_ = b;
             break;
         }
+        const u64 before = gpu_.cycles();
+        gpu_.feed(chunk);
+        available -= static_cast<long long>(gpu_.cycles() - before);
         if (rp_ == end_) rp_ = base_; else rp_ += 32U;
         dist_ -= 32U;
-        gpu_.feed(chunk);
     }
     running_ = false;
     update_status_and_interrupt();
+    sync_ticks_ = available < 0 ? available : 0; // nothing left to do: the spare ticks go
+    if (available >= 0 || stopped()) return -1;    // idle: drop the handler
+    return -available + kGpuTimeSlot;              // at least one time slot later
 }
 
 } // namespace orca::hw

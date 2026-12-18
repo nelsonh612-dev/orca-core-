@@ -238,6 +238,17 @@
 - **Resultado en llvmpipe (Mesa 25.2.8): idéntico bit a bit al software** en las 9 escenas de prueba (cobertura, regla de relleno, profundidad, degradados, TEV, alpha test, mezcla, RGBA6 con dither, texturas con mipmaps y bilineal, niebla, líneas, puntos, z freeze, perspectiva, indirectas, z textura, offsets de scissor, copia y borrado) y en el XFB del programa `gpu_draw`.
 - Requisitos: OpenGL ES 3.2 con `GL_EXT_shader_framebuffer_fetch`; `init()` informa si faltan.
 
+**Revisión de paridad con Dolphin (diciembre)** — cada dispositivo comparado con su archivo de Dolphin (solo como información):
+- VI (`VideoInterface.cpp`): contador de medias líneas libre, un evento por media línea, sondeo SI, DI/DPV/DPH/DCR como Dolphin.
+- SI (`SI.cpp`, `SI_DeviceGCController.cpp`): sondeo por canal, NOREP/ERRSTAT/ERRLATCH, comandos 0x40/0x00, modos 0-7.
+- AI, DSP/ARAM (`AudioInterface.cpp`, `DSP.cpp`): valores iniciales, AIINT, DMA de ARAM con su tiempo; acelerador (`DSPAccelerator.cpp`): formato 3, ganancia 3, escrituras raw, ARAM de Wii en MEM1/MEM2.
+- EXI, tarjeta de memoria y SRAM (`EXI*.cpp`, `Sram.cpp`, `GCMemcard`): ReadID, borrado, formato, SRAM por defecto; tarjeta de 128 Mbit en la ranura A.
+- PI (`ProcessorInterface.cpp`): botón de reset suelto (bit 16), borrado de causas, reset de FIFO y de unidad.
+- CP/PE (`CommandProcessor.cpp`, `PixelEngine.cpp`, `Fifo.cpp`): escrituras ignoradas como Dolphin; la GPU corre en ranuras de 1000 ciclos como el modo de un núcleo de Dolphin (RunGpu/RunGpuOnCpu/SyncGPUForRegisterAccess).
+- Flujo GPU (`OpcodeDecoding`, `CPMemory`, `XFStructs`, `BPStructs`): opcodes desconocidos, listas anidadas, draw done, cargas CP/XF fuera de rango se saltan y se cuentan.
+- DI (`DVDInterface.cpp`, `DVDMath.cpp`): comandos rechazados, BCA, expulsión, ResetDrive, fin nominal del disco y tiempos de la unidad (búfer de 1 MiB, búsqueda, rotación); opción "Speed Up Disc Transfer Rate" (`fast_disc_speed`, apagada por defecto).
+- MI (`MemoryInterface.cpp`): registros de 16 bits simples, todos a 0, sin interrupción MEM.
+
 ## Funciones pendientes (en orden)
 
 1. **Restos de M012 (sin hacer):** los demás comandos de la tarjeta que Dolphin nombra (ReadID, ReadErrorBuffer, WakeUp, Sleep, ArrayToBuffer, WriteBuffer, ExtraByteProgram, ChipErase; ahora con sus códigos de `EXI_DeviceMemoryCard.h`: 0x53, 0x82, 0x85, 0x86, 0x87, 0x88, 0xF3, 0xF4) y el ID del flash en la SRAM; la salida de audio (los bloques del DMA de audio ya se leen pero nadie los reproduce); la mezcla de streaming del AI. También quedan el puerto serie 1 (EXI0/CS2), el AD16 (EXI2/CS0), el mapeo de la ROM en el vector de reset 0xFFF00000, la aplicación de la protección del MI y los comandos restantes de la DI.

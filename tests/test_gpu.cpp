@@ -511,6 +511,11 @@ TEST_CASE(gpu_fifo_token_through_gather_pipe) {
     t.gp(bp_cmd(0x48, 0x001234)); // token with interrupt
     CHECK_EQ(t.cpr32(hw::cp::FIFO_WP), 0x00100000U); // not yet a full burst
     t.gp_pad();
+    // Dolphin single core: the GPU runs in a sync event 1000 cycles after the burst
+    CHECK_EQ(t.sys.gpu().bp().reg(0x48), 0U);
+    t.wait(999);
+    CHECK_EQ(t.sys.gpu().bp().reg(0x48), 0U);
+    t.wait(1);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_WP), 0x00100020U);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RP), 0x00100020U);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RW_DIST), 0U);
@@ -523,6 +528,23 @@ TEST_CASE(gpu_fifo_token_through_gather_pipe) {
     CHECK(!t.sys.command_processor().stopped());
 }
 
+TEST_CASE(gpu_runs_in_time_slots_as_dolphin) {
+    // Dolphin RunGpuOnCpu: blocks are processed while the budget is not negative;
+    // 32 NOPs cost 192 cycles, so a 1000-cycle slot takes 6 blocks (debt 152) and
+    // the next run comes 152 + 1000 cycles later
+    FifoRig t;
+    t.setup(0x00900000U, 0x00900200U);
+    for (int i = 0; i < 10; ++i) t.gp(std::vector<u8>(32, 0x00));
+    const auto& cp = t.sys.command_processor();
+    CHECK_EQ(cp.distance(), 10U * 32U);
+    t.wait(1000);
+    CHECK_EQ(cp.distance(), 4U * 32U);
+    t.wait(1151);
+    CHECK_EQ(cp.distance(), 4U * 32U);
+    t.wait(1);
+    CHECK_EQ(cp.distance(), 0U);
+}
+
 TEST_CASE(gpu_fifo_wraps_and_commands_span_bursts) {
     FifoRig t;
     t.setup(0x00200000U, 0x00200040U); // three 32-byte blocks: end is the last one
@@ -531,6 +553,7 @@ TEST_CASE(gpu_fifo_wraps_and_commands_span_bursts) {
     for (u32 i = 0; i < 64; ++i) xf.push_back(static_cast<u8>(i));
     t.gp(xf);
     t.gp_pad(); // 69 bytes + 27 NOPs = 3 bursts
+    t.wait(1000);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_WP), 0x00200000U); // 0x..20, 0x..40, wrap to base
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RP), 0x00200000U);
     CHECK_EQ(t.sys.gpu().xf().word(0x0040), 0x00010203U);
@@ -538,6 +561,7 @@ TEST_CASE(gpu_fifo_wraps_and_commands_span_bursts) {
     // data really went around the ring in RAM
     t.gp(bp_cmd(0x47, 0x00ABCD));
     t.gp_pad();
+    t.wait(1000);
     u8 b = 0;
     CHECK(t.bus().read8(0x00200001U, b) == mem::BusStatus::Ok);
     CHECK_EQ(b, 0x47U);
@@ -552,6 +576,7 @@ TEST_CASE(gpu_fifo_breakpoint_and_watermarks) {
     t.cp32(hw::cp::FIFO_BP, 0x00300040U);
     t.cp32(hw::cp::FIFO_HI_WM, 0x40U);
     for (u32 i = 0; i < 4; ++i) { t.gp(bp_cmd(0x47, 0x100U + i)); t.gp_pad(); }
+    t.wait(1000);
     // the GPU stopped at the breakpoint after two blocks; two remain queued
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RP), 0x00300040U);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RW_DIST), 0x40U);
@@ -568,6 +593,7 @@ TEST_CASE(gpu_fifo_breakpoint_and_watermarks) {
     CHECK_EQ(t.sys.pi().causes() & hw::pi::CAUSE_CP, hw::pi::CAUSE_CP);
     // releasing the breakpoint drains the FIFO
     t.cpw(hw::cp::CTRL, hw::cp::CTRL_LINK | hw::cp::CTRL_READ | hw::cp::CTRL_OVF_INT);
+    t.wait(1000);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RW_DIST), 0U);
     CHECK_EQ(t.sys.gpu().bp().reg(0x47), 0x104U);
     CHECK_EQ(t.sys.pi().causes() & hw::pi::CAUSE_CP, 0U);
@@ -599,6 +625,7 @@ TEST_CASE(gpu_fifo_unlinked_and_reads_disabled) {
     CHECK_EQ(t.cpr32(hw::cp::FIFO_WP), 0x00400020U);
     t.cp32(hw::cp::FIFO_RW_DIST, 0x40U);
     t.cpw(hw::cp::CTRL, hw::cp::CTRL_LINK | hw::cp::CTRL_READ);
+    t.wait(1000);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RW_DIST), 0U);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RP), 0x00400040U);
     CHECK_EQ(t.sys.gpu().bp().reg(0x47), 8U);
@@ -610,6 +637,7 @@ TEST_CASE(gpu_fifo_read_pointer_wraps_only_at_end) {
     t.cp32(hw::cp::FIFO_RP, 0x00800040U); // beyond the end
     t.cp32(hw::cp::FIFO_RW_DIST, 0x20U);
     t.cpw(hw::cp::CTRL, hw::cp::CTRL_LINK | hw::cp::CTRL_READ);
+    t.wait(1000);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RP), 0x00800060U);
     CHECK_EQ(t.cpr32(hw::cp::FIFO_RW_DIST), 0U);
 }
@@ -630,6 +658,7 @@ TEST_CASE(gpu_display_list_and_indexed_load) {
     t.gp({0x08, 0xBC, 0x00, 0x00, 0x00, 0x10});                      // stride of array 12
     t.gp({0x20, 0x00, 0x02, 0x10, 0x12});                            // index 2, 2 words, XF 0x012
     t.gp_pad();
+    t.wait(1000);
     CHECK(!t.sys.command_processor().stopped());
     CHECK_EQ(t.sys.gpu().cp().array_base[12], 0x00610000U);
     CHECK_EQ(t.sys.gpu().xf().word(0x012), 0xDEADBEEFU);
@@ -695,6 +724,7 @@ TEST_CASE(gpu_stops_are_reported) {
     t.setup(0x00700000U, 0x00700100U);
     t.gp(std::vector<u8>{0x40, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20});
     t.gp_pad();
+    t.wait(1000);
     CHECK(t.sys.command_processor().stopped());
     CHECK(t.sys.command_processor().stop_reason().find("outside RAM") != std::string::npos);
     const auto r = t.sys.run(10);
