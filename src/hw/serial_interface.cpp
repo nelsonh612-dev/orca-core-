@@ -1,7 +1,5 @@
 #include "orca/hw/serial_interface.hpp"
 
-#include "orca/hw/video_interface.hpp"
-
 #include <algorithm>
 #include <cstdio>
 
@@ -19,18 +17,18 @@ std::optional<std::vector<u8>> StandardController::transfer(const std::vector<u8
     switch (out[0]) {
     case 0x00: case 0xFF:
         return std::vector<u8>{0x09, 0x00, static_cast<u8>((need_origin ? 0x20U : 0U) | ((motor & 3U) << 3U) | (analog_mode & 7U))};
-    case 0x40: {
-        if (out.size() < 3) { error = "SI pad: poll command shorter than 3 bytes"; return std::nullopt; }
-        const u8 mode = out[1] & 7U;
-        if (mode != 3U) {
-            std::snprintf(buf, sizeof buf, "SI pad: analog mode %u not implemented (only mode 3)", mode);
-            error = buf;
-            return std::nullopt;
+    case 0x40: { // Dolphin CMD_DIRECT: GetData in the current analog mode
+        u32 hi = 0, lo = 0;
+        (void)get_data(hi, lo);
+        std::vector<u8> r(8);
+        for (unsigned i = 0; i < 4; ++i) {
+            r[i] = static_cast<u8>(hi >> (24U - 8U * i));
+            r[i + 4U] = static_cast<u8>(lo >> (24U - 8U * i));
         }
-        analog_mode = mode;
-        motor = out[2] & 3U;
-        return status_bytes();
+        return r;
     }
+    case 0x1D: // Dolphin CMD_SET_GAME_ID: no response
+        return std::vector<u8>{};
     case 0x41: case 0x42: {
         if (out[0] == 0x42) { origin = state; }
         need_origin = false;
@@ -48,10 +46,51 @@ std::optional<std::vector<u8>> StandardController::transfer(const std::vector<u8
     }
 }
 
-SerialInterface::SerialInterface(core::Scheduler& scheduler, ProcessorInterface& pi, const VideoInterface* vi)
-    : scheduler_(scheduler), pi_(pi), vi_(vi) {}
+// Dolphin CSIDevice_GCController::GetData: MapPadStatus for the high word, the
+// low word packed by analog mode.
+bool StandardController::get_data(u32& hi, u32& lo) {
+    const std::vector<u8> b = status_bytes();
+    hi = (u32{b[0]} << 24U) | (u32{b[1]} << 16U) | (u32{b[2]} << 8U) | b[3];
+    const u32 cx = state.cstick_x, cy = state.cstick_y, tl = state.trigger_l, tr = state.trigger_r;
+    const u32 aa = 0, ab = 0; // analog A/B: none on retail controllers
+    switch (analog_mode) {
+    case 1: lo = (ab >> 4U) | ((aa >> 4U) << 4U) | (tr << 8U) | (tl << 16U) | ((cy >> 4U) << 24U) | ((cx >> 4U) << 28U); break;
+    case 2: lo = ab | (aa << 8U) | ((tr >> 4U) << 16U) | ((tl >> 4U) << 20U) | ((cy >> 4U) << 24U) | ((cx >> 4U) << 28U); break;
+    case 3: lo = tr | (tl << 8U) | (cy << 16U) | (cx << 24U); break;
+    case 4: lo = ab | (aa << 8U) | (cy << 16U) | (cx << 24U); break;
+    case 0: case 5: case 6: case 7:
+        lo = (ab >> 4U) | ((aa >> 4U) << 4U) | ((tr >> 4U) << 8U) | ((tl >> 4U) << 12U) | (cy << 16U) | (cx << 24U);
+        break;
+    default: lo = 0; break; // other modes: Dolphin packs nothing
+    }
+    return true;
+}
+
+// Dolphin CSIDevice_GCController::SendCommand: 0x40 sets the motor and, when
+// the channel is not being polled, the analog mode; 0x00 is ignored.
+bool StandardController::send_command(u32 command, bool poll, std::string& error) {
+    const u32 cmd = (command >> 16U) & 0xFFU;
+    if (cmd == 0x40U) {
+        // UCommand: parameter1 = bits 0-7 (0 stop, 1 rumble, 2 stop hard), parameter2 = bits 8-15 (mode)
+        motor = static_cast<u8>(command & 3U);
+        if (!poll) analog_mode = static_cast<u8>((command >> 8U) & 0xFFU);
+        return true;
+    }
+    if (cmd == 0x00U) return true;
+    char b[80];
+    std::snprintf(b, sizeof b, "SI pad: unknown direct command 0x%06X", command & 0xFFFFFFU);
+    error = b;
+    return false;
+}
+
+SerialInterface::SerialInterface(core::Scheduler& scheduler, ProcessorInterface& pi)
+    : scheduler_(scheduler), pi_(pi) {}
 
 void SerialInterface::update_interrupt() {
+    // Dolphin UpdateInterrupts: RDSTINT follows the RDST bits
+    bool rdst = false;
+    for (unsigned k = 0; k < 4; ++k) rdst = rdst || (sisr_ & (si::SR_RDST << si::sisr_shift(k))) != 0U;
+    if (rdst) comcsr_ |= si::RDSTINT; else comcsr_ &= ~si::RDSTINT;
     const bool tc = (comcsr_ & si::TCINT) != 0U && (comcsr_ & si::TCINTMSK) != 0U;
     const bool rd = (comcsr_ & si::RDSTINT) != 0U && (comcsr_ & si::RDSTINTMSK) != 0U;
     if (tc || rd) pi_.raise(pi::CAUSE_SI); else pi_.lower(pi::CAUSE_SI);
@@ -63,10 +102,7 @@ bool SerialInterface::mmio_read(u32 offset, unsigned size, u64& value) {
         const unsigned c = offset / 0xCU, r = offset % 0xCU;
         if (r == 0U) { value = outbuf_[c]; return true; }
         value = r == 4U ? inbuf_h_[c] : inbuf_l_[c];
-        sisr_ &= ~(si::SR_RDST << si::sisr_shift(c)); // data consumed
-        bool any = false;
-        for (unsigned k = 0; k < 4; ++k) any = any || (sisr_ & (si::SR_RDST << si::sisr_shift(k))) != 0U;
-        if (!any) comcsr_ &= ~si::RDSTINT;
+        sisr_ &= ~(si::SR_RDST << si::sisr_shift(c)); // data consumed (Dolphin: reading either word)
         update_interrupt();
         return true;
     }
@@ -101,7 +137,7 @@ bool SerialInterface::mmio_write(u32 offset, unsigned size, u64 value) {
         return true;
     }
     switch (offset) {
-    case 0x30: sipoll_ = v; schedule_poll(); return true;
+    case 0x30: sipoll_ = v; return true;
     case 0x34: {
         if ((comcsr_ & si::TSTART) != 0U && (v & si::TSTART) != 0U) return fail("SI: transfer started while one is in progress");
         const u32 keep = comcsr_ & (si::TCINT | si::COMERR | si::RDSTINT);
@@ -115,7 +151,16 @@ bool SerialInterface::mmio_write(u32 offset, unsigned size, u64 value) {
         u32 w1c = 0;
         for (unsigned c = 0; c < 4; ++c) w1c |= (si::SR_NOREP | si::SR_COLL | si::SR_OVRUN | si::SR_UNRUN) << si::sisr_shift(c);
         sisr_ &= ~(v & w1c);
-        if ((v & si::SISR_WR) != 0U) for (unsigned c = 0; c < 4; ++c) sisr_ &= ~(si::SR_WRST << si::sisr_shift(c));
+        if ((v & si::SISR_WR) != 0U) {
+            // Dolphin: the output words go to the devices, then WR and WRST clear
+            for (unsigned c = 0; c < 4; ++c) {
+                std::string error;
+                if (devices_[c] && !devices_[c]->send_command(outbuf_[c], (sipoll_ & (0x80U >> c)) != 0U, error))
+                    return fail(error);
+            }
+            for (unsigned c = 0; c < 4; ++c) sisr_ &= ~(si::SR_WRST << si::sisr_shift(c));
+        }
+        update_interrupt();
         return true;
     }
     case 0x3C: exilk_ = v & 0x80000000U; return true;
@@ -153,41 +198,25 @@ bool SerialInterface::start_transfer() {
     return true;
 }
 
+// Dolphin UpdateDevices: every channel; success sets RDST, no response sets
+// NOREP and ERRSTAT; ERRLATCH keeps any error until the buffer is rewritten.
 void SerialInterface::poll() {
     for (unsigned c = 0; c < 4; ++c) {
-        if ((sipoll_ & (0x80U >> c)) == 0U) continue; // EN bit for channel c
         const unsigned sh = si::sisr_shift(c);
-        std::string error;
-        std::optional<std::vector<u8>> r;
-        if (devices_[c]) {
-            const std::vector<u8> cmd{static_cast<u8>(outbuf_[c] >> 16U), static_cast<u8>(outbuf_[c] >> 8U), static_cast<u8>(outbuf_[c])};
-            r = devices_[c]->transfer(cmd, error);
-        }
-        if (!r || r->size() < 8U) {
-            inbuf_h_[c] = 0x80000000U; // ERRSTAT
-            sisr_ |= si::SR_NOREP << sh;
+        u32 errlatch = inbuf_h_[c] & 0x40000000U;
+        u32 hi = 0, lo = 0;
+        if (devices_[c] && devices_[c]->get_data(hi, lo)) {
+            inbuf_h_[c] = hi;
+            inbuf_l_[c] = lo;
+            sisr_ |= si::SR_RDST << sh;
         } else {
-            const auto& b = *r;
-            inbuf_h_[c] = (u32{b[0] & 0x3FU} << 24U) | (u32{b[1]} << 16U) | (u32{b[2]} << 8U) | b[3];
-            inbuf_l_[c] = (u32{b[4]} << 24U) | (u32{b[5]} << 16U) | (u32{b[6]} << 8U) | b[7];
+            sisr_ |= si::SR_NOREP << sh;
+            errlatch = 0x40000000U;
+            inbuf_h_[c] |= 0x80000000U; // ERRSTAT
         }
-        sisr_ |= si::SR_RDST << sh;
-        comcsr_ |= si::RDSTINT;
+        inbuf_h_[c] = (inbuf_h_[c] & ~0x40000000U) | errlatch;
     }
     update_interrupt();
-}
-
-void SerialInterface::schedule_poll() {
-    if (poll_event_ != 0U) { scheduler_.cancel(poll_event_); poll_event_ = 0; }
-    const u32 x_lines = (sipoll_ >> 16U) & 0x3FFU;
-    if (x_lines == 0U || (sipoll_ & 0xF0U) == 0U || vi_ == nullptr) return;
-    const u64 line = vi_->cycles_per_line();
-    if (line == 0U) return; // video timing not running: no automatic polling
-    poll_event_ = scheduler_.schedule_in(x_lines * line, "SI poll", [this](u64, u64) {
-        poll_event_ = 0;
-        poll();
-        schedule_poll();
-    });
 }
 
 } // namespace orca::hw

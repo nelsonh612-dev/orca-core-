@@ -147,6 +147,7 @@ private:
     } host_mark_;
     // VI fields seen by run_frame, fields captured, and why the last capture failed
     u64 fields_seen_{0}, captured_{0};
+    bool field_bottom_{false};
     std::string capture_failure_;
     std::string error_;
     std::mutex audio_mutex_;

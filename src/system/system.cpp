@@ -40,12 +40,12 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     di_ = std::make_unique<hw::DiscInterface>(bus_, scheduler_, *pi_);
     page_0c006_ = std::make_unique<hw::MmioSplitter>();
     vi_ = std::make_unique<hw::VideoInterface>(scheduler_, *pi_, clocks_.cpu_hz);
-    si_ = std::make_unique<hw::SerialInterface>(scheduler_, *pi_, vi_.get());
+    si_ = std::make_unique<hw::SerialInterface>(scheduler_, *pi_);
     ai_ = std::make_unique<hw::AudioInterface>(scheduler_, *pi_, clocks_.cpu_hz, config_.console == Console::Wii);
     vi_->set_field_listener([this](bool bottom) {
-        si_->on_video_field();
         if (field_listener_) field_listener_(bottom);
     });
+    vi_->set_si_poll([this] { return si_->poll_x_lines(); }, [this] { si_->poll(); });
     page_0c006_->attach(0x000, 0x40, *di_);
     page_0c006_->attach(hw::si::kOffsetInPage, 0x100, *si_);
     exi_ = std::make_unique<hw::ExternalInterface>(bus_, scheduler_, *pi_, clocks_.cpu_hz);

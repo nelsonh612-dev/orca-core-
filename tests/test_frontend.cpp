@@ -86,6 +86,39 @@ TEST_CASE(frontend_runs_gpu_draw_and_shows_its_frame) {
     CHECK_EQ(emu.take_audio(audio), 0U); // the program plays no sound
 }
 
+// A game's display loop: the VI programmed as VIConfigure leaves it (NTSC
+// interlaced, 640x480 XFB in two fields) while the CPU waits with interrupts
+// on: every field the VI shows must reach frame().
+TEST_CASE(frontend_captures_the_fields_the_vi_shows) {
+    frontend::Settings s;
+    s.jit = false;
+    frontend::Emulator emu(s);
+    std::string error;
+    CHECK(emu.load_executable(read_file(ORCA_PROGRAMS_DIR "/gpu_draw.dol"), false, error));
+    auto& sys = *emu.system();
+    auto& st = sys.cpu().state();
+    auto& bus = sys.bus();
+    const u32 p0 = st.pc & 0x3FFFFFFFU;
+    CHECK(bus.write32(p0, 0x48000000U) == mem::BusStatus::Ok); // b . (interrupts on: a wait)
+    st.msr |= 0x8000U;
+    for (const u32 v : {0x500U, 0x900U}) CHECK(bus.write32(v, 0x4C000064U) == mem::BusStatus::Ok); // rfi
+    sys.vi().preset(false);
+    auto w16 = [&](u32 off, u16 v) { CHECK(bus.write16(hw::vi::kBase + off, v) == mem::BusStatus::Ok); };
+    w16(hw::vi::DCR, 0);
+    w16(hw::vi::VTR, static_cast<u16>(6U | 240U << 4U));       // ACV 240 lines per field
+    w16(hw::vi::PICCONF, static_cast<u16>(80U | 40U << 8U));   // STD 80 (two lines), WPL 40
+    w16(hw::vi::TFBL, 0x1000U | (0x00400000U >> 21U)); w16(hw::vi::TFBL + 2U, static_cast<u16>(0x00400000U >> 5U));
+    w16(hw::vi::BFBL, static_cast<u16>((0x00400500U >> 5U) >> 16U)); w16(hw::vi::BFBL + 2U, static_cast<u16>(0x00400500U >> 5U));
+    for (u32 d = 0; d < 4U; ++d) { w16(hw::vi::DI0 + 4U * d, 0); w16(hw::vi::DI0 + 4U * d + 2U, 0); }
+    w16(hw::vi::DCR, hw::vi::DCR_ENB);
+    for (u32 i = 0; i < 1280U * 480U; i += 4U) CHECK(bus.write32(0x00400000U + i, 0x10801080U) == mem::BusStatus::Ok);
+    for (int k = 0; k < 6; ++k) CHECK(emu.run_frame());
+    std::printf("    frames %llu, %s\n", static_cast<unsigned long long>(emu.frame().number), emu.diagnostics().c_str());
+    CHECK(emu.frame().number >= 5U);
+    CHECK_EQ(emu.frame().width, 640U);
+    CHECK_EQ(emu.frame().height, 240U);
+}
+
 TEST_CASE(frontend_reports_a_game_that_halts_itself) {
     // what Nintendo's SDK does after OSPanic: interrupts off, branch to itself
     frontend::Settings s;

@@ -78,23 +78,26 @@ TEST_CASE(vi_preset_is_the_state_the_ipl_leaves) {
     CHECK(n.valid);
     CHECK_EQ(n.odd_half_lines, 525U);
     CHECK_EQ(n.even_half_lines, 525U);
-    CHECK_EQ(t.vi.cycles_per_line(), 858U * 36U);          // 27 MHz clock: 59.94 Hz fields
+    CHECK_EQ(t.r16(vi::VICLK), 1U);                        // Dolphin: m_clock = IsNTSC(region): 54 MHz
+    CHECK_EQ(t.vi.cycles_per_line(), 858U * 18U);
     Rig p;
     p.vi.preset(true);
     CHECK_EQ(p.r16(vi::DCR), 0x0101U);                     // format PAL
-    // the display interrupt at line 263 fires once a field
-    t.w16(vi::DCR, 0x0001);
+    CHECK_EQ(p.r16(vi::VICLK), 0U);                        // 27 MHz
+    // DI0 (VCT 263, HCT 430 > HLW: the odd half line) fires when the counter
+    // reaches half line 525, once a frame
+    u64 fired = 0;
     while (auto e = t.sched.next_event_time()) {
-        if (*e > kNtscField + 1000U) break;
+        if (*e > 2U * 525U * 429U * 18U) break;
         t.sched.advance_to(*e);
-        if ((t.r32(vi::DI0) & vi::DI_INT) != 0U) break;
+        if ((t.r32(vi::DI0) & vi::DI_INT) != 0U) { fired = t.sched.now(); break; }
     }
-    CHECK((t.r32(vi::DI0) & vi::DI_INT) != 0U);
+    CHECK_EQ(fired, 525ULL * 429ULL * 18ULL);
 }
 
 TEST_CASE(vi_position_counters) {
     Rig t;
-    CHECK_EQ(t.r16(vi::DPV), 0U); // timing off
+    CHECK_EQ(t.r16(vi::DPV), 1U); // counter at 0 (Dolphin: 1 + count / 2)
     t.ntsc();
     CHECK_EQ(t.r16(vi::DPV), 1U);
     CHECK_EQ(t.r16(vi::DPH), 1U);
@@ -118,14 +121,25 @@ TEST_CASE(vi_position_counters) {
     CHECK_EQ(t.r16(vi::DPV), 1U);
 }
 
-TEST_CASE(vi_non_interlaced_counts_per_field) {
+// Dolphin counts half lines over both fields whatever DCR[NIN] says, and
+// changing the timing registers never moves the beam.
+TEST_CASE(vi_counter_runs_over_both_fields_and_is_never_reset) {
     Rig t;
     t.ntsc(false);
     t.sched.advance_to(36ULL * 429 * 524);
     CHECK_EQ(t.r16(vi::DPV), 263U);
     t.sched.advance_to(36ULL * 429 * 525);
-    CHECK_EQ(t.r16(vi::DPV), 1U);              // field basis: 1-263
-    CHECK(!t.vi.bottom_field());
+    CHECK_EQ(t.r16(vi::DPV), 263U);
+    CHECK(t.vi.bottom_field());
+    t.w16(vi::VTR, 0x0F06);                    // rewriting a timing register...
+    t.w16(vi::DCR, 0x0001);                    // ...or DCR...
+    CHECK_EQ(t.vi.half_line_count(), 525U);    // ...keeps the position
+    t.w16(vi::DCR, 0x0000);                    // ENB off: the counter goes on (Dolphin)
+    t.sched.advance_to(36ULL * 429 * 527);
+    CHECK_EQ(t.vi.half_line_count(), 527U);
+    t.w16(vi::DCR, vi::DCR_RST);               // RST clears the display interrupt registers, is not kept
+    CHECK_EQ(t.r16(vi::DCR), 0U);
+    CHECK_EQ(t.r32(vi::DI0), 0U);
 }
 
 TEST_CASE(vi_display_interrupt_fires_every_field_and_clears) {
@@ -176,14 +190,17 @@ TEST_CASE(vi_byte_reads_give_one_half_of_a_register) {
     CHECK(!t.vi.mmio_write(0x00, 1, 0)); // byte writes: not implemented (Dolphin: invalid)
 }
 
-TEST_CASE(vi_software_cannot_set_int) {
+// Dolphin stores the display interrupt register's high half as written,
+// INT included, and updates the interrupt.
+TEST_CASE(vi_display_interrupt_register_is_stored_as_written) {
     Rig t;
     t.pi.mmio_write(0x04, 4, pi::CAUSE_VI);
     t.ntsc();
-    t.w32(vi::DI2, vi::DI_INT | vi::DI_ENB | (300U << 16) | 1U); // INT=1 written while INT is 0
-    CHECK_EQ(t.r32(vi::DI2) & vi::DI_INT, 0U);
+    t.w32(vi::DI2, vi::DI_INT | vi::DI_ENB | (300U << 16) | 1U);
+    CHECK_EQ(t.r32(vi::DI2), vi::DI_INT | vi::DI_ENB | (300U << 16) | 1U);
+    CHECK(t.pi.line());
+    t.w32(vi::DI2, vi::DI_INT | (300U << 16) | 1U); // mask off: no interrupt
     CHECK(!t.pi.line());
-    CHECK_EQ(t.r32(vi::DI2), vi::DI_ENB | (300U << 16) | 1U);
 }
 
 TEST_CASE(vi_field_listener_and_xfb) {
@@ -192,10 +209,16 @@ TEST_CASE(vi_field_listener_and_xfb) {
     t.vi.set_field_listener([&](bool bottom) { fields.emplace_back(t.sched.now(), bottom); });
     t.ntsc();
     t.sched.advance_to(kNtscField * 4);
-    CHECK_EQ(fields.size(), 5U);               // fields at 0, 1, 2, 3, 4 x field length
-    if (fields.size() == 5U) {
-        CHECK(!fields[0].second); CHECK(fields[1].second); CHECK(!fields[2].second);
-        CHECK_EQ(fields[1].first - fields[0].first, kNtscField);
+    // output at the first active half line of each field (Dolphin BeginField):
+    // odd 3*EQU + PRB = 42, even 42 + 2*ACV + PSB(odd) + 3*EQU + PRB(even) - (PSB odd - even) = 567;
+    // the half line n is processed by the event at (n + 1) half lines
+    constexpr u64 hl = 36ULL * 429ULL;
+    CHECK_EQ(fields.size(), 4U);
+    if (fields.size() == 4U) {
+        CHECK(!fields[0].second); CHECK(fields[1].second); CHECK(!fields[2].second); CHECK(fields[3].second);
+        CHECK_EQ(fields[0].first, 43U * hl);
+        CHECK_EQ(fields[1].first, 568U * hl);
+        CHECK_EQ(fields[2].first - fields[0].first, 2U * kNtscField);
     }
     t.w32(vi::TFBL, 0x10000000U | (0x00300000U >> 5));
     t.w32(vi::BFBL, 0x10000000U | (0x00300500U >> 5));
@@ -206,21 +229,22 @@ TEST_CASE(vi_field_listener_and_xfb) {
     // the bottom field uses the page-offset bit of TFBL (Dolphin: "POFF for XFB bottom is
     // connected to POFF for XFB top"): TFBL without it -> BFBL is a byte address
     CHECK_EQ(t.vi.xfb_address(true), 0x00300500U >> 5);
+
     // scan-out description: PICCONF STD 40 (x 32 = 1280 bytes), WPL 40 (x 16 = 640 pixels), ACV 240
     t.w16(vi::PICCONF, static_cast<u16>((40U << 8) | 40U));
     t.w16(vi::VTR, static_cast<u16>((240U << 4) | 6U));
     const hw::XfbField f = t.vi.xfb_field(false);
     CHECK_EQ(f.address, 0x00123400U); CHECK_EQ(f.width, 640U); CHECK_EQ(f.stride, 1280U); CHECK_EQ(f.height, 240U);
+    t.w32(vi::TFBL, 0x10000000U | (0x00300000U >> 5));
+    t.w16(vi::TFBL, 0x9000U);                  // bit 31 (CLRPOFF) clears POFF (Dolphin)
+    CHECK_EQ(t.r16(vi::TFBL) & 0x1000U, 0U);
 }
 
-TEST_CASE(vi_clock_select_and_disable) {
+TEST_CASE(vi_clock_select_and_invalid_accesses) {
     Rig t;
     t.ntsc();
     CHECK(t.vi.mmio_write(vi::VICLK, 2, 1));   // 54 MHz: twice the pixel rate
     CHECK_EQ(t.vi.cycles_per_line(), 858U * 18U);
-    t.w16(vi::DCR, 0);                         // ENB off
-    CHECK(!t.vi.timing().valid);
-    CHECK_EQ(t.r16(vi::DPV), 0U);
     u64 v = 0;
     CHECK(!t.vi.mmio_read(0x80, 2, v));
     CHECK(!t.vi.mmio_read(0x01, 2, v));
@@ -234,7 +258,7 @@ struct SiRig {
     core::Scheduler sched;
     ProcessorInterface pi{bus, nullptr};
     VideoInterface vi{sched, pi, 486000000ULL};
-    SerialInterface si{sched, pi, &vi};
+    SerialInterface si{sched, pi};
     std::shared_ptr<StandardController> pad = std::make_shared<StandardController>();
     SiRig() { si.connect(0, pad); }
     void w(u32 o, u32 v) { CHECK(si.mmio_write(o, 4, v)); }
@@ -289,10 +313,9 @@ TEST_CASE(si_errors_and_interrupts) {
     CHECK((t.r(0x38) & (si::SR_OVRUN << si::sisr_shift(0))) != 0U);
     t.transfer(0, {0x40, 0x03, 0x00}, 10);             // 8 bytes for 10 expected
     CHECK((t.r(0x38) & (si::SR_UNRUN << si::sisr_shift(0))) != 0U);
-    CHECK(t.si.mmio_write(0x80, 4, 0x40000000U));      // poll with analog mode 0
-    CHECK(t.si.mmio_write(0x84, 4, 0));
-    CHECK(!t.si.mmio_write(0x34, 4, (3U << 16) | (8U << 8) | si::TSTART));
-    CHECK(t.si.mmio_error().find("analog mode 0") != std::string::npos);
+    t.transfer(0, {0x40, 0x00, 0x00}, 8);              // Dolphin CMD_DIRECT: data in the current mode
+    CHECK_EQ(t.r(0x84) & 0xFFFF0000U, 0x80800000U);
+    CHECK_EQ(t.pad->analog_mode, 3U);
     CHECK(t.si.mmio_write(0x80, 4, 0x55000000U));
     CHECK(!t.si.mmio_write(0x34, 4, (1U << 16) | (8U << 8) | si::TSTART));
     CHECK(t.si.mmio_error().find("0x55") != std::string::npos);
@@ -302,24 +325,41 @@ TEST_CASE(si_errors_and_interrupts) {
     CHECK_EQ(inb, 0x12345678U);
 }
 
-TEST_CASE(si_automatic_polling_follows_video_lines) {
+// Dolphin: the VI polls the SI 15 half lines after each field boundary, then
+// every 2 * X half lines; every channel answers or reports no response.
+TEST_CASE(si_automatic_polling_follows_the_vi) {
     SiRig t;
+    t.vi.set_si_poll([&] { return t.si.poll_x_lines(); }, [&] { t.si.poll(); });
     t.pad->state.buttons = PadButtons::B;
-    t.w(0x00, 0x00400300U);                            // SIC0OUTBUF: poll, mode 3, motor off
     t.w(0x30, (10U << 16) | 0x80U);                    // every 10 lines, channel 0 enabled
+    t.w(0x00, 0x00400200U);                            // mode 2, sent while EN0 = 1: mode stays
+    t.w(0x38, si::SISR_WR);
+    CHECK_EQ(t.pad->analog_mode, 3U);
+    t.w(0x30, 10U << 16);
+    t.w(0x38, si::SISR_WR);                            // EN0 = 0: mode 2
+    CHECK_EQ(t.pad->analog_mode, 2U);
+    t.w(0x00, 0x00400300U);
+    t.w(0x38, si::SISR_WR);
+    CHECK_EQ(t.pad->analog_mode, 3U);
+    t.w(0x30, (10U << 16) | 0x80U);
     t.sched.advance_to(t.sched.now() + 100000000);
-    CHECK_EQ(t.r(0x38) & (si::SR_RDST << si::sisr_shift(0)), 0U); // no video timing: no polling
-    // start NTSC video timing; polling starts at the next field
+    CHECK_EQ(t.r(0x38) & (si::SR_RDST << si::sisr_shift(0)), 0U); // no HLW yet: no half lines, no polling
     t.vi.mmio_write(vi::VTR, 2, 0x0F06); t.vi.mmio_write(vi::HTR0, 4, 0x476901AD);
     t.vi.mmio_write(vi::VTO, 4, 0x00030018); t.vi.mmio_write(vi::VTE, 4, 0x00020019);
-    t.vi.set_field_listener([&](bool) { t.si.on_video_field(); });
     t.vi.mmio_write(vi::DCR, 2, 0x0001);
-    t.sched.advance_to(t.sched.now() + 10 * 858 * 36 + 10);
+    const u64 start = t.sched.now(), hl = 36ULL * 429ULL;
+    t.sched.advance_to(start + 16U * hl - 1U);
+    CHECK_EQ(t.r(0x38) & (si::SR_RDST << si::sisr_shift(0)), 0U);
+    t.sched.advance_to(start + 16U * hl);             // half line 15 processed
     CHECK((t.r(0x38) & (si::SR_RDST << si::sisr_shift(0))) != 0U);
     CHECK((t.r(0x34) & si::RDSTINT) != 0U);
+    CHECK((t.r(0x38) & (si::SR_NOREP << si::sisr_shift(1))) != 0U); // nothing on channel 1
+    CHECK_EQ(t.r(0x10) & 0xC0000000U, 0xC0000000U);   // its ERRSTAT and ERRLATCH
     CHECK_EQ(t.r(0x04), 0x22808080U);                 // B + need-origin bit; reading clears RDST0
     CHECK_EQ(t.r(0x38) & (si::SR_RDST << si::sisr_shift(0)), 0U);
     CHECK_EQ(t.r(0x34) & si::RDSTINT, 0U);
+    t.sched.advance_to(start + 36U * hl);             // the next poll, 2 * 10 half lines later
+    CHECK((t.r(0x38) & (si::SR_RDST << si::sisr_shift(0))) != 0U);
 }
 
 // ------------------------------------------------------------ AI

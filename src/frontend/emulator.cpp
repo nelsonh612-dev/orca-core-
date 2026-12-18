@@ -68,7 +68,11 @@ bool Emulator::make_system(bool wii, std::string& error) {
     wii_ = wii;
     for (unsigned p = 0; p < 4; ++p) pads_[p] = std::make_shared<hw::StandardController>();
     sys_->si().connect(0, pads_[0]); // one controller plugged in; others when they send input
-    sys_->set_field_listener([this](bool) { field_seen_ = true; ++fields_seen_; });
+    sys_->set_field_listener([this](bool bottom) {
+        field_seen_ = true;
+        field_bottom_ = bottom;
+        ++fields_seen_;
+    });
     sys_->mixer().set_sink([this](std::span<const s16> f) {
         std::lock_guard<std::mutex> lock(audio_mutex_);
         audio_.insert(audio_.end(), f.begin(), f.end());
@@ -102,7 +106,8 @@ bool Emulator::load_executable(std::vector<u8> file, bool wii, std::string& erro
 
 bool Emulator::capture_frame() {
     if (!sys_) return false;
-    const hw::XfbField f = sys_->vi().xfb_field(sys_->vi().bottom_field());
+    // the field the VI started last (Dolphin OutputField: odd = top, even = bottom)
+    const hw::XfbField f = sys_->vi().xfb_field(field_bottom_);
     char b[160];
     if (f.width == 0U || f.height == 0U) {
         std::snprintf(b, sizeof b, "the VI shows a %ux%u field", f.width, f.height);

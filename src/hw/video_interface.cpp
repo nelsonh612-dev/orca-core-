@@ -1,63 +1,65 @@
 #include "orca/hw/video_interface.hpp"
 
+#include <algorithm>
+
 namespace orca::hw {
+
+namespace {
+constexpr u32 kSiPollHalfLines = 7U * 2U + 1U; // Dolphin NUM_HALF_LINES_FOR_SI_POLL
+constexpr u16 kPoffHi = 0x1000U;               // TFBL bit 28 (in the high register)
+constexpr u16 kClrPoffHi = 0xE000U;            // bits 29-31: writing any of them clears POFF
+} // namespace
 
 VideoInterface::VideoInterface(core::Scheduler& scheduler, ProcessorInterface& pi, u64 cpu_hz)
     : scheduler_(scheduler), pi_(pi), cpu_hz_(cpu_hz) {}
 
+u32 VideoInterface::half_lines_odd() const {
+    const u32 vtr = reg(vi::VTR), vto = reg32(vi::VTO);
+    return 3U * (vtr & 0xFU) + (vto & 0x3FFU) + 2U * ((vtr >> 4U) & 0x3FFU) + ((vto >> 16U) & 0x3FFU);
+}
+
+u32 VideoInterface::half_lines_even() const {
+    const u32 vtr = reg(vi::VTR), vte = reg32(vi::VTE);
+    return 3U * (vtr & 0xFU) + (vte & 0x3FFU) + 2U * ((vtr >> 4U) & 0x3FFU) + ((vte >> 16U) & 0x3FFU);
+}
+
 VideoTiming VideoInterface::timing() const {
     VideoTiming t;
     t.half_line_pixels = reg32(vi::HTR0) & 0x1FFU;
-    const u32 vtr = reg(vi::VTR);
-    const u32 acv = (vtr >> 4U) & 0x3FFU, equ = vtr & 0xFU;
-    const u32 vto = reg32(vi::VTO), vte = reg32(vi::VTE);
-    t.odd_half_lines = 3U * equ + (vto & 0x3FFU) + 2U * acv + ((vto >> 16U) & 0x3FFU);
-    t.even_half_lines = 3U * equ + (vte & 0x3FFU) + 2U * acv + ((vte >> 16U) & 0x3FFU);
+    t.odd_half_lines = half_lines_odd();
+    t.even_half_lines = half_lines_even();
     t.interlaced = (reg(vi::DCR) & vi::DCR_NIN) == 0U;
-    t.pixel_hz = (reg(vi::VICLK) & 1U) != 0U ? 27000000ULL : 13500000ULL;
-    t.valid = running_ && t.half_line_pixels != 0U && t.odd_half_lines != 0U &&
-              (!t.interlaced || t.even_half_lines != 0U) && cpu_hz_ % t.pixel_hz == 0U;
+    t.pixel_hz = ((reg(vi::VICLK) & 1U) != 0U ? 54000000ULL : 27000000ULL) / 2U;
+    t.valid = t.half_line_pixels != 0U && t.odd_half_lines + t.even_half_lines != 0U;
     return t;
 }
 
-u64 VideoInterface::cycles_per_line() const {
-    const VideoTiming t = timing();
-    return t.valid ? cycles_for_pixels(2ULL * t.half_line_pixels) : 0U;
+// Dolphin GetTicksPerSample: 2 * ticks per second / clock; GetTicksPerHalfLine:
+// that times HLW.
+u64 VideoInterface::cycles_per_half_line() const {
+    const u64 clock = (reg(vi::VICLK) & 1U) != 0U ? 54000000ULL : 27000000ULL;
+    return 2U * cpu_hz_ / clock * (reg32(vi::HTR0) & 0x1FFU);
 }
 
-u64 VideoInterface::cycles_for_pixels(u64 pixels) const { return pixels * (cpu_hz_ / timing().pixel_hz); }
-
-u64 VideoInterface::pixels_since_start() const {
-    const VideoTiming t = timing();
-    if (!t.valid) return 0;
-    return (scheduler_.now() - start_cycle_) / (cpu_hz_ / t.pixel_hz);
-}
-
-namespace {
-u64 frame_pixels(const VideoTiming& t) {
-    return static_cast<u64>(t.interlaced ? t.odd_half_lines + t.even_half_lines : t.odd_half_lines) * t.half_line_pixels;
-}
-} // namespace
+u64 VideoInterface::cycles_per_line() const { return 2U * cycles_per_half_line(); }
 
 std::pair<u32, u32> VideoInterface::position() const {
-    const VideoTiming t = timing();
-    if (!t.valid) return {0, 0};
-    const u64 p = pixels_since_start() % frame_pixels(t);
-    const u64 hl = p / t.half_line_pixels, px = p % t.half_line_pixels;
-    return {static_cast<u32>(hl / 2U + 1U), static_cast<u32>((hl % 2U) * t.half_line_pixels + px + 1U)};
+    const u32 hlw = reg32(vi::HTR0) & 0x1FFU;
+    const u64 per = cycles_per_half_line();
+    u32 h = 1;
+    if (per != 0U) {
+        const u64 into = scheduler_.now() - last_line_start_;
+        h = static_cast<u32>(std::clamp<u64>(1U + hlw * into / per, 1U, std::max<u64>(1U, 2U * hlw)));
+    }
+    return {1U + count_ / 2U, h};
 }
 
-bool VideoInterface::bottom_field() const {
-    const VideoTiming t = timing();
-    if (!t.valid || !t.interlaced) return false;
-    const u64 hl = (pixels_since_start() % frame_pixels(t)) / t.half_line_pixels;
-    return hl >= t.odd_half_lines;
-}
+bool VideoInterface::bottom_field() const { return count_ >= half_lines_odd(); }
 
 u32 VideoInterface::xfb_address(bool bottom) const {
     const u32 fbb = reg32(bottom ? vi::BFBL : vi::TFBL) & 0x00FFFFFFU;
-    // PGOFF (address in 32-byte units): the bottom field uses the top register's bit
-    return (reg32(vi::TFBL) & 0x10000000U) != 0U ? (fbb << 5U) : fbb;
+    // Dolphin GetXFBAddressBottom: "POFF for XFB bottom is connected to POFF for XFB top"
+    return (reg(vi::TFBL) & kPoffHi) != 0U ? (fbb << 5U) : fbb;
 }
 
 XfbField VideoInterface::xfb_field(bool bottom) const {
@@ -79,58 +81,65 @@ void VideoInterface::update_interrupt() {
     if (any) pi_.raise(pi::CAUSE_VI); else pi_.lower(pi::CAUSE_VI);
 }
 
-void VideoInterface::restart_timing() {
-    running_ = true;
-    fresh_start_ = true;
-    start_cycle_ = scheduler_.now();
+// Dolphin UpdateParameters: the first and last active half line of each field;
+// the even field is moved by the difference of the PSBs so that both fields
+// are output at the same pace.
+void VideoInterface::update_parameters() {
+    const u32 vtr = reg(vi::VTR), vto = reg32(vi::VTO), vte = reg32(vi::VTE);
+    const u32 equ_hl = 3U * (vtr & 0xFU), acv_hl = 2U * ((vtr >> 4U) & 0x3FFU);
+    const u32 prb_odd = vto & 0x3FFU, psb_odd = (vto >> 16U) & 0x3FFU;
+    const u32 prb_even = vte & 0x3FFU, psb_even = (vte >> 16U) & 0x3FFU;
+    odd_first_ = equ_hl + prb_odd;
+    const u32 odd_end = odd_first_ + acv_hl;
+    odd_last_ = odd_end - 1U;
+    const auto diff = static_cast<s32>(psb_odd) - static_cast<s32>(psb_even);
+    even_first_ = static_cast<u32>(static_cast<s32>(odd_end + psb_odd + equ_hl + prb_even) - diff);
+    even_last_ = even_first_ + acv_hl - 1U;
+    schedule_update();
 }
 
-void VideoInterface::reschedule() {
-    for (auto& id : di_events_) { if (id != 0U) scheduler_.cancel(id); id = 0; }
-    if (field_event_ != 0U) { scheduler_.cancel(field_event_); field_event_ = 0; }
-    const VideoTiming t = timing();
-    if (!t.valid) return;
-    const u64 frame = frame_pixels(t);
-    const u64 cur = pixels_since_start();
-    // Only before anything has fired since the restart may an event be due at the
-    // current pixel; afterwards "now" counts as already passed (no re-firing loop).
-    const bool at_start = fresh_start_ && scheduler_.now() == start_cycle_;
-    // Next absolute pixel index (from timing start) at which frame position `p` occurs.
-    auto next_at = [&](u64 p) {
-        u64 cand = cur - cur % frame + p;
-        if (cand < cur || (cand == cur && !at_start)) cand += frame;
-        return cand;
-    };
+void VideoInterface::schedule_update() { schedule_update_from(scheduler_.now()); }
+
+// The next half line `cycles_per_half_line()` after `from` (Dolphin VICallback
+// schedules it from the due time of the current one).
+void VideoInterface::schedule_update_from(u64 from) {
+    if (update_event_ != 0U) return; // the pending half line keeps its time; the next one uses the new length
+    const u64 per = cycles_per_half_line();
+    if (per == 0U) return;           // no HLW yet (Dolphin presets it at boot)
+    update_event_ = scheduler_.schedule_at(from + per, "VI half line", [this](u64 due, u64) {
+        update_event_ = 0;
+        update(due);
+        schedule_update_from(due);
+    });
+}
+
+// Dolphin VideoInterfaceManager::Update, once per half line.
+void VideoInterface::update(u64 ticks) {
+    const u32 odd = half_lines_odd(), total = odd + half_lines_even();
+    const bool boundary = count_ == 0U || count_ == odd;
+    if (count_ == odd_first_) {
+        ++fields_;
+        if (field_listener_) field_listener_(false);
+    } else if (count_ == even_first_) {
+        ++fields_;
+        if (field_listener_) field_listener_(true);
+    }
+    if (count_ == next_si_poll_) {
+        if (si_poll_) si_poll_();
+        next_si_poll_ += 2U * (si_x_lines_ ? si_x_lines_() : 0U);
+    }
+    if (boundary) next_si_poll_ = count_ + kSiPollHalfLines;
+    ++count_;
+    if (count_ == total) count_ = 0;
+    if ((count_ & 1U) == 0U) last_line_start_ = ticks;
+    const u32 hlw = reg32(vi::HTR0) & 0x1FFU;
     for (u32 n = 0; n < 4; ++n) {
         const u32 di = reg32(vi::DI0 + n * 4U);
-        if ((di & vi::DI_ENB) == 0U) continue;
-        const u32 vct = (di >> 16U) & 0x3FFU, hct = di & 0x3FFU;
-        if (vct == 0U || hct == 0U || hct > 2U * t.half_line_pixels) continue;
-        const u64 p = (static_cast<u64>(vct - 1U) * 2U + ((hct - 1U) >= t.half_line_pixels ? 1U : 0U)) * t.half_line_pixels +
-                      (hct - 1U) % t.half_line_pixels;
-        if (p >= frame) continue; // position never reached in this mode
-        const u64 when = start_cycle_ + cycles_for_pixels(next_at(p));
-        di_events_[n] = scheduler_.schedule_at(when, "VI DI", [this, n](u64, u64) {
-            di_events_[n] = 0;
-            fresh_start_ = false;
-            const u32 off = vi::DI0 + n * 4U;
-            regs_[off / 2U] = static_cast<u16>(regs_[off / 2U] | 0x8000U); // INT
-            update_interrupt();
-            reschedule();
-        });
+        const u32 hct = di & 0x7FFU, vct = (di >> 16U) & 0x7FFU;
+        const u32 target = hct > hlw ? 1U : 0U;
+        if (1U + count_ / 2U == vct && (count_ & 1U) == target) regs_[(vi::DI0 + n * 4U) / 2U] |= 0x8000U;
     }
-    // Field starts: half line 0 (top/odd) and, when interlaced, half line `odd` (bottom/even).
-    const u64 top = 0, bottom = static_cast<u64>(t.odd_half_lines) * t.half_line_pixels;
-    u64 next = next_at(top);
-    bool next_bottom = false;
-    if (t.interlaced && next_at(bottom) < next) { next = next_at(bottom); next_bottom = true; }
-    field_event_ = scheduler_.schedule_at(start_cycle_ + cycles_for_pixels(next), "VI field", [this, next_bottom](u64, u64) {
-        field_event_ = 0;
-        fresh_start_ = false;
-        ++fields_;
-        if (field_listener_) field_listener_(next_bottom);
-        reschedule();
-    });
+    update_interrupt();
 }
 
 u16 VideoInterface::read16(u32 off) const {
@@ -140,56 +149,62 @@ u16 VideoInterface::read16(u32 off) const {
 }
 
 void VideoInterface::preset(bool pal) {
-    const auto w32 = [this](u32 off, u32 v) {
-        (void)write16(off, static_cast<u16>(v >> 16U));
-        (void)write16(off + 2U, static_cast<u16>(v));
+    // Dolphin VideoInterfaceManager::Preset
+    regs_.fill(0);
+    const auto set32 = [this](u32 off, u32 v) {
+        regs_[off / 2U] = static_cast<u16>(v >> 16U);
+        regs_[off / 2U + 1U] = static_cast<u16>(v);
     };
-    (void)write16(vi::DCR, 0);                              // stop while reprogramming
-    (void)write16(vi::VTR, 6U);                             // EQU 6, ACV 0
-    w32(vi::HTR0, 429U | 105U << 16U | 71U << 24U);         // HLW 429, HCE 105, HCS 71
-    w32(vi::HTR1, 64U | 162U << 7U | 373U << 17U);          // HSY 64, HBE640 162, HBS640 373
-    w32(vi::VTO, 502U | 5U << 16U);                         // PRB 502, PSB 5
-    w32(vi::VTE, 503U | 4U << 16U);                         // PRB 503, PSB 4
-    w32(vi::BBOI, 12U | 520U << 5U | 12U << 16U | 520U << 21U);
-    w32(vi::BBEI, 13U | 519U << 5U | 13U << 16U | 519U << 21U);
-    w32(vi::DI0, 430U | 263U << 16U | vi::DI_ENB);          // HCT 430, VCT 263
-    w32(vi::DI1, 1U | 1U << 16U | vi::DI_ENB);
-    w32(vi::DI2, 0);
-    w32(vi::DI3, 0);
-    (void)write16(vi::PICCONF, static_cast<u16>(40U | 40U << 8U)); // STD 40, WPL 40
-    // VICLK stays at 27 MHz: Dolphin presets the 54 MHz clock for NTSC, but games
-    // set it in VIConfigure and Orca's timing model would run this interlaced
-    // preset at twice the field rate until then.
-    (void)write16(vi::DCR, static_cast<u16>(vi::DCR_ENB | (pal ? 1U << 8U : 0U)));
+    regs_[vi::VTR / 2U] = 6U;                                          // EQU 6, ACV 0
+    regs_[vi::DCR / 2U] = static_cast<u16>(vi::DCR_ENB | (pal ? 1U << 8U : 0U)); // FMT
+    set32(vi::HTR0, 429U | 105U << 16U | 71U << 24U);                  // HLW 429, HCE 105, HCS 71
+    set32(vi::HTR1, 64U | 162U << 7U | 373U << 17U);                   // HSY 64, HBE640 162, HBS640 373
+    set32(vi::VTO, 502U | 5U << 16U);                                  // PRB 502, PSB 5
+    set32(vi::VTE, 503U | 4U << 16U);                                  // PRB 503, PSB 4
+    set32(vi::BBOI, 12U | 520U << 5U | 12U << 16U | 520U << 21U);
+    set32(vi::BBEI, 13U | 519U << 5U | 13U << 16U | 519U << 21U);
+    set32(vi::DI0, 430U | 263U << 16U | vi::DI_ENB);                   // HCT 430, VCT 263
+    set32(vi::DI1, 1U | 1U << 16U | vi::DI_ENB);
+    regs_[vi::PICCONF / 2U] = static_cast<u16>(40U | 40U << 8U);       // STD 40, WPL 40
+    regs_[vi::VICLK / 2U] = pal ? 0U : 1U;                             // m_clock = IsNTSC(region)
+    count_ = 0;
+    last_line_start_ = scheduler_.now();
+    next_si_poll_ = kSiPollHalfLines;
+    if (update_event_ != 0U) { scheduler_.cancel(update_event_); update_event_ = 0; }
+    update_interrupt();
+    update_parameters();
 }
 
 bool VideoInterface::write16(u32 off, u16 v) {
     if (off >= 0x80U) return fail("VI: register offset beyond 0x7F not implemented");
-    if (off == vi::DPV || off == vi::DPH) return true; // read-only position counters: writes ignored
+    if (off == vi::DPV || off == vi::DPH) return true; // Dolphin: not implemented, ignored with a warning
     u16& r = regs_[off / 2U];
     if (off >= vi::DI0 && off < vi::DI0 + 16U) {
-        if ((off & 2U) == 0U) {
-            const u16 int_bit = static_cast<u16>(r & v & 0x8000U); // INT can only be cleared by software
-            r = static_cast<u16>((v & 0x7FFFU) | int_bit);
-        } else {
-            r = v;
-        }
-        update_interrupt();
-        reschedule();
+        r = v; // Dolphin: the high half is stored as written (INT included), then UpdateInterrupts
+        if ((off & 2U) == 0U) update_interrupt();
         return true;
     }
     if (off == vi::DCR) {
-        const bool was = (r & vi::DCR_ENB) != 0U;
+        // Dolphin keeps ENB, NIN, DLR, LE0, LE1 and FMT; RST clears the display
+        // interrupt registers and is not kept
+        r = static_cast<u16>(v & ~vi::DCR_RST);
+        if ((v & vi::DCR_RST) != 0U) {
+            for (u32 n = 0; n < 8U; ++n) regs_[vi::DI0 / 2U + n] = 0;
+            update_interrupt();
+        }
+        update_parameters();
+        return true;
+    }
+    if (off == vi::TFBL || off == vi::BFBL || off == vi::TFBR || off == vi::BFBR) {
         r = v;
-        if ((v & vi::DCR_RST) != 0U || (v & vi::DCR_ENB) == 0U) running_ = false;
-        else if (!was || !running_) restart_timing();
-        reschedule();
+        if ((v & kClrPoffHi) != 0U) r = static_cast<u16>(r & ~kPoffHi);
         return true;
     }
     r = v;
     const bool timing_reg = off == vi::VTR || off == vi::HTR0 || off == vi::HTR0 + 2U || off == vi::VTO ||
-                            off == vi::VTO + 2U || off == vi::VTE || off == vi::VTE + 2U || off == vi::VICLK;
-    if (timing_reg && running_) { restart_timing(); reschedule(); }
+                            off == vi::VTO + 2U || off == vi::VTE || off == vi::VTE + 2U;
+    if (timing_reg) update_parameters();
+    else if (off == vi::VICLK) schedule_update(); // read live for the next half line (Dolphin: direct register)
     return true;
 }
 

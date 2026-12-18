@@ -284,7 +284,7 @@ Son comportamientos que el PEM deja indefinidos o que el manual del 750CL no det
 | VI: los registros de temporización se aplican al momento y reinician la posición (el hardware tiene doble buffer para algunos campos) | Aproximación |
 | VI: INT de DIn solo se activa con ENB=1 | YAGCD no aclara si se activa sin ENB |
 | VI: escribir DPV/DPH se ignora | Son contadores de solo lectura |
-| SI: bit EN del canal c = bit (7 − c) de SIPOLL; Y (sondeos por cuadro) y VBCPY no se modelan; el sondeo empieza en el siguiente campo de video | Sin verificar |
+| SI: sondeo automático como Dolphin (lo dispara el VI 15 medias líneas tras cada límite de campo y luego cada 2·X medias líneas; todos los canales; sin dispositivo = NOREP/ERRSTAT/ERRLATCH); VBCPY no se modela | Según Dolphin SI.cpp / VideoInterface.cpp |
 | AI: AISFR = 1 significa 48 kHz (YAGCD dice lo contrario; Dolphin documenta que los juegos lo usan así) | Se sigue a Dolphin |
 | Respuesta de 0x12 (identificación de la unidad) | Los valores que Dolphin tomó de una unidad de Wii (0x00000002, 0x20060526, 0x41000000); no sé los de una unidad de GameCube |
 | DTK: el canal del byte de cabecera 0 (nibbles bajos) sale por la derecha y el del byte 1 por la izquierda | Como lo reproduce Dolphin |

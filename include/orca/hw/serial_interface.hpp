@@ -14,16 +14,20 @@
 // Standard controller protocol (YAGCD chapter 9, libjoybus):
 //   0x00/0xFF identify: 1 -> 3 bytes: 0x09 0x00 status (bit5 need-origin,
 //             bits4:3 motor, bits2:0 analog mode)
-//   0x40 poll: 3 -> 8 bytes (byte1 = analog mode, byte2 = motor); analog mode 3:
+//   0x40 direct: 8 bytes in the current analog mode (Dolphin CMD_DIRECT: GetData):
 //             [0 0 NEEDORIGIN START Y X B A] [1 L R Z UP DOWN RIGHT LEFT]
-//             stickX stickY cstickX cstickY triggerL triggerR
-//   0x41 origin: 1 -> 10 bytes; 0x42 calibrate: 3 -> 10 bytes
-// Other analog modes and commands are reported as errors (clear CPU stop).
+//             stickX stickY, then the low word packed by mode (mode 3: cstickX
+//             cstickY triggerL triggerR)
+//   0x41 origin: 1 -> 10 bytes; 0x42 calibrate: 3 -> 10 bytes; 0x1D game ID: none
+// Other commands are reported as errors (Dolphin: "SI: Unknown command").
 //
-// Simplifications (documented in docs/ESTADO.md): transfers complete at the
-// next scheduler step; automatic polling (SIPOLL) runs every X video lines
-// while the VI is running (the Y count per frame is not modelled); the EN bit
-// for channel c is bit (7 - c) and VBCPY is not modelled.
+// Automatic polling follows Dolphin (SI.cpp UpdateDevices, driven by the VI):
+// at the half lines VideoInterface schedules, every channel's device gives its
+// data (a GameCube controller in its current analog mode, set by a 0x40 command
+// sent with SISR[WR] while the channel's SIPOLL[EN] is 0); no device = no
+// response (NOREP, ERRSTAT, ERRLATCH). RDSTINT is set while any RDST is.
+// SIPOLL starts with X = 492 as Dolphin's Init leaves it. Transfers
+// (SICOMCSR[TSTART]) complete at the next scheduler step.
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/hw/processor_interface.hpp"
@@ -36,14 +40,18 @@
 
 namespace orca::hw {
 
-class VideoInterface;
-
 class SiDevice {
 public:
     virtual ~SiDevice() = default;
     // Returns the response bytes, or nullopt with `error` set if the command is
     // not supported (the triggering MMIO write then fails with that reason).
     virtual std::optional<std::vector<u8>> transfer(const std::vector<u8>& out, std::string& error) = 0;
+    // Automatic polling (Dolphin ISIDevice::GetData): the input buffer words, or
+    // false for no response.
+    virtual bool get_data(u32& hi, u32& lo) = 0;
+    // SISR[WR] (Dolphin ISIDevice::SendCommand): the channel's output word; `poll`
+    // is the channel's SIPOLL[EN]. False with `error` for a command it does not know.
+    virtual bool send_command(u32 command, bool poll, std::string& error) = 0;
 };
 
 struct PadButtons {
@@ -66,6 +74,8 @@ public:
     u8 motor{0};
     u8 analog_mode{3};
     std::optional<std::vector<u8>> transfer(const std::vector<u8>& out, std::string& error) override;
+    bool get_data(u32& hi, u32& lo) override;
+    bool send_command(u32 command, bool poll, std::string& error) override;
     std::vector<u8> status_bytes() const;
 };
 
@@ -80,11 +90,12 @@ constexpr unsigned sisr_shift(unsigned channel) noexcept { return 24U - channel 
 
 class SerialInterface final : public mem::MmioDevice {
 public:
-    SerialInterface(core::Scheduler& scheduler, ProcessorInterface& pi, const VideoInterface* vi);
+    SerialInterface(core::Scheduler& scheduler, ProcessorInterface& pi);
 
     void connect(unsigned channel, std::shared_ptr<SiDevice> device) { devices_[channel & 3U] = std::move(device); }
-    // Called at every VI field start: starts automatic polling once video runs.
-    void on_video_field() { if (poll_event_ == 0U) schedule_poll(); }
+    // Automatic polling, called by the VI (Dolphin SerialInterface::UpdateDevices).
+    void poll();
+    u32 poll_x_lines() const noexcept { return (sipoll_ >> 16U) & 0x3FFU; }
 
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
     bool mmio_write(u32 offset, unsigned size, u64 value) override;
@@ -93,19 +104,15 @@ public:
 
 private:
     bool start_transfer();
-    void poll();
-    void schedule_poll();
     void update_interrupt();
     bool fail(std::string why) { last_error_ = std::move(why); return false; }
 
     core::Scheduler& scheduler_;
     ProcessorInterface& pi_;
-    const VideoInterface* vi_;
     std::array<std::shared_ptr<SiDevice>, 4> devices_{};
     std::array<u32, 4> outbuf_{}, inbuf_h_{}, inbuf_l_{};
-    u32 sipoll_{0}, comcsr_{0}, sisr_{0}, exilk_{0};
+    u32 sipoll_{492U << 16U}, comcsr_{0}, sisr_{0}, exilk_{0};
     std::array<u8, 128> io_{};
-    core::Scheduler::EventId poll_event_{0};
     std::string last_error_;
 };
 

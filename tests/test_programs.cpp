@@ -3,6 +3,7 @@
 // float programs are also compiled natively; both runs must emit identical
 // value sequences. The compiler, not our test encoder, generated this code.
 #include "orca/jit/code_buffer.hpp"
+#include "orca/hw/serial_interface.hpp"
 #include "orca/system/system.hpp"
 #include "test_framework.hpp"
 #include "test_port.hpp"
@@ -151,6 +152,9 @@ FullRun run_full(const char* path, bool jit, bool idle_skip = true, u64* skipped
     TestPort port;
     port.cpu = &sys.cpu();
     sys.bus().map_mmio("test-port", 0x0E000000U, 0x1000, port);
+    // a controller on port 1 (av_suite waits for its automatic polling: an empty
+    // port only reports "no response", as in Dolphin)
+    sys.si().connect(0, std::make_shared<hw::StandardController>());
     std::string err;
     if (!sys.load_executable(file, err)) return r;
     const auto t0 = std::chrono::steady_clock::now();

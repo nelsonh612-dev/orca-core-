@@ -1,31 +1,28 @@
 // Orca Core — Video Interface (VI), physical 0x0C002000.
 //
-// Sources: YAGCD chapter 5.3 and the NetBSD Wii driver register definitions
-// (vireg.h, itself derived from YAGCD). Registers are 16-bit; 32-bit accesses
-// cover two consecutive registers (big-endian). Offsets 0x00-0x7F are kept as
-// a register file; DPV/DPH are computed from the timing model, DI0-DI3 have
-// interrupt semantics.
+// Registers: YAGCD chapter 5.3 and the NetBSD Wii driver (vireg.h). Registers are
+// 16-bit; 32-bit accesses cover two consecutive registers (big-endian).
 //
-// Timing model (derived from the register values, not hard-coded per mode):
-//   * pixel clock = VI clock / 2: 13.5 MHz (VICLK=0, 27 MHz) or 27 MHz (54 MHz);
-//   * a half line lasts HLW pixels (HTR0[8:0]); a line lasts 2*HLW;
-//   * half lines per field = 3*EQU + PRB + 2*ACV + PSB, using VTO for odd and
-//     VTE for even fields (VTR: ACV[13:4], EQU[3:0]; VTO/VTE: PSB[25:16], PRB[9:0]).
-//   With the documented default NTSC values (HLW=429, EQU=6, ACV=240,
-//   PRB/PSB = 24/3 odd, 25/2 even) this gives 525 half lines per field and a
-//   59.94 Hz field rate; the PAL defaults give 625 half lines and exactly 50 Hz.
-//   * DPV (VCT) counts lines from 1 at the start of pre-equalization, on a
-//     frame basis (1-525 NTSC) when interlaced, on a field basis when DCR[NIN]=1;
-//     DPH (HCT) counts pixels 1..2*HLW and restarts every line.
-//   * DIn fires when (VCT, HCT) is reached while DIn[ENB]=1: DIn[INT] is set and
-//     the PI VI cause is raised while any enabled DIn has INT set. Writing 0
-//     to INT clears it (writing 1 does not set it).
-// Timing runs while DCR[ENB]=1 and restarts from position (1,1) whenever ENB
-// goes 0 -> 1 or a timing register changes (approximation: real hardware
-// double-buffers some fields). XFB addresses come from TFBL/BFBL; the page-offset bit
-// (address in 32-byte units) of TFBL also applies to BFBL, as Dolphin notes.
-// Picture configuration (0x48): STD bits 0-7 (stride, 16-byte units per half line),
-// WPL bits 8-14 (width, 16-pixel units).
+// Timing follows Dolphin's VideoInterface.cpp (VideoInterfaceManager::Update,
+// UpdateParameters and the VI MMIO handlers), the reference for this emulator:
+//   * one event per half line, all the time (SystemTimers' VICallback), lasting
+//     HLW samples of 2 * cpu_hz / clock ticks (clock 27 MHz, or 54 MHz with
+//     VICLK bit 0);
+//   * a free-running half-line counter that wraps after the odd plus the even
+//     field's half lines (3*EQU + PRB + 2*ACV + PSB each). Writing a timing
+//     register or DCR only recomputes the parameters: the beam is never reset;
+//   * the field output (BeginField with Dolphin's default early XFB output) at
+//     the first active half line of each field: odd = top (TFBL), even = bottom
+//     (BFBL); the page-offset bit of TFBL applies to both;
+//   * after each half line DIn[INT] is set when 1 + count/2 == VCT and the count's
+//     parity is 1 when HCT > HLW (half-line granularity), whatever DIn[ENB]; the PI
+//     VI cause is raised while any DIn has INT and ENB. Writes store INT as written;
+//   * DPV = 1 + count/2, DPH = 1 + HLW * ticks into the line / ticks per half line,
+//     clamped to 1..2*HLW;
+//   * the SI is polled at the half lines Dolphin uses: 15 half lines after each
+//     field boundary, then every 2 * SIPOLL[X] half lines.
+// Picture configuration (0x48): STD bits 0-7 (stride, 16-pixel units), WPL
+// bits 8-14 (width, 16-pixel units).
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/hw/processor_interface.hpp"
@@ -57,12 +54,12 @@ struct XfbField {
 };
 
 struct VideoTiming {
-    bool valid{false};
+    bool valid{false};         // HLW and the field lengths are not 0
     u32 half_line_pixels{0};   // HLW
     u32 odd_half_lines{0};
     u32 even_half_lines{0};
-    bool interlaced{true};
-    u64 pixel_hz{0};
+    bool interlaced{true};     // DCR[NIN] = 0
+    u64 pixel_hz{0};           // samples per second: clock / 2
 };
 
 class VideoInterface final : public mem::MmioDevice {
@@ -77,16 +74,23 @@ public:
     void preset(bool pal);
 
     VideoTiming timing() const;
-    // Current beam position (VCT, HCT), both 1-based; (0, 0) when timing is off.
+    // Current beam position (DPV, DPH), both 1-based.
     std::pair<u32, u32> position() const;
-    bool bottom_field() const;      // true while the even (second) field is scanned
-    u64 cycles_per_line() const;    // CPU cycles per video line, 0 when timing is off
+    bool bottom_field() const;      // the half-line counter is in the even (second) field
+    u64 cycles_per_line() const;    // CPU cycles per video line (two half lines), 0 without HLW
+    u64 cycles_per_half_line() const;
+    u32 half_line_count() const noexcept { return count_; }
     u32 xfb_address(bool bottom) const; // physical address of the field's frame buffer
     XfbField xfb_field(bool bottom) const;
 
-    // Called at the start of every field (for a frontend to present a frame).
+    // Called when a field's output starts (`bottom` = the even field).
     void set_field_listener(std::function<void(bool bottom)> f) { field_listener_ = std::move(f); }
     u64 fields_started() const noexcept { return fields_; }
+    // SI polling (Dolphin: SerialInterface UpdateDevices / GetPollXLines).
+    void set_si_poll(std::function<u32()> x_lines, std::function<void()> poll) {
+        si_x_lines_ = std::move(x_lines);
+        si_poll_ = std::move(poll);
+    }
 
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
     bool mmio_write(u32 offset, unsigned size, u64 value) override;
@@ -98,10 +102,12 @@ private:
     u32 reg32(u32 off) const { return (u32{regs_[off / 2U]} << 16U) | regs_[off / 2U + 1U]; }
     u16 read16(u32 off) const;
     bool write16(u32 off, u16 v);
-    u64 pixels_since_start() const;
-    u64 cycles_for_pixels(u64 pixels) const;
-    void restart_timing();
-    void reschedule();
+    u32 half_lines_odd() const;
+    u32 half_lines_even() const;
+    void update_parameters();
+    void update(u64 ticks);
+    void schedule_update();
+    void schedule_update_from(u64 from);
     void update_interrupt();
     bool fail(std::string why) { last_error_ = std::move(why); return false; }
 
@@ -109,12 +115,14 @@ private:
     ProcessorInterface& pi_;
     u64 cpu_hz_;
     std::array<u16, 0x40> regs_{};
-    bool running_{false};
-    bool fresh_start_{false}; // events exactly at the start position may still fire "now"
-    u64 start_cycle_{0};
-    std::array<core::Scheduler::EventId, 4> di_events_{};
-    core::Scheduler::EventId field_event_{0};
+    u32 count_{0};                   // half-line counter
+    u64 last_line_start_{0};         // ticks at the start of the current line
+    u32 next_si_poll_{15};           // half line of the next SI poll
+    u32 odd_first_{0}, odd_last_{0}, even_first_{0}, even_last_{0};
+    core::Scheduler::EventId update_event_{0};
     std::function<void(bool)> field_listener_;
+    std::function<u32()> si_x_lines_;
+    std::function<void()> si_poll_;
     u64 fields_{0};
     std::string last_error_;
 };
