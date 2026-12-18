@@ -46,6 +46,8 @@ struct Sink : CommandSink {
         return rec({'P', static_cast<u32>(p), vat, count, vs, {d.begin(), d.end()}}, e);
     }
     bool on_display_list(u32 addr, u32 size, std::string& e) override { return rec({'D', addr, size, 0, 0, {}}, e); }
+    void on_unknown(u8 opc) override { ev.push_back({'U', opc, 0, 0, 0, {}}); }
+    void on_recursive_display_list() override { ev.push_back({'R', 0, 0, 0, 0, {}}); }
     bool vertex_size(u8 vat, u32& size, std::string& e) override {
         if (fail_on == 'S') { e = "no size"; return false; }
         size = vsize[vat];
@@ -102,11 +104,12 @@ TEST_CASE(gpu_cmd_xf_count_limits) {
     CHECK(!r.error);
     CHECK_EQ(r.consumed, 69U);
     if (!s.ev.empty()) CHECK_EQ(s.ev[0].b, 64U); // 16 words
+    // Dolphin: a count field above 15 asserts, then its low 4 bits are used (0x10 -> 1 word)
     Sink t;
     r = run(t, {0x10, 0x00, 0x10, 0x00, 0x00, 0, 0, 0, 0});
-    CHECK(r.error);
-    CHECK_EQ(r.consumed, 0U);
-    CHECK(r.message.find("above 15") != std::string::npos);
+    CHECK(!r.error);
+    CHECK_EQ(r.consumed, 9U);
+    if (!t.ev.empty()) CHECK_EQ(t.ev[0].b, 4U);
 }
 
 TEST_CASE(gpu_cmd_primitives) {
@@ -178,26 +181,26 @@ TEST_CASE(gpu_cmd_display_lists_and_noops) {
         CHECK_EQ(s.ev[0].a, 0x80123440U);
         CHECK_EQ(s.ev[0].b, 0x00000120U);
     }
+    // Dolphin: a display list called inside a display list is skipped
     Sink t;
     r = run(t, {0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0}, true);
-    CHECK(r.error);
-    CHECK_EQ(r.consumed, 1U);
-    CHECK(r.message.find("inside a display list") != std::string::npos);
+    CHECK(!r.error);
+    CHECK_EQ(r.consumed, 10U);
+    CHECK_EQ(t.ev.size(), 1U);
+    if (!t.ev.empty()) CHECK_EQ(t.ev[0].kind, 'R');
 }
 
 TEST_CASE(gpu_cmd_errors) {
-    // unknown opcodes stop at their position
+    // Dolphin OnUnknown: other opcodes are reported and skipped as one byte
     const u8 unknown[] = {0x09, 0x18, 0x41, 0x50, 0x60, 0x62, 0x7F};
     unsigned bad = 0;
     for (u8 u : unknown) {
         Sink s;
         const ParseResult r = run(s, {0x00, 0x00, 0x00, u, 0x00});
-        if (!r.error || r.consumed != 3U || r.message.find("opcode") == std::string::npos) ++bad;
+        if (r.error || r.consumed != 5U || s.ev.size() != 1U || s.ev[0].kind != 'U' || s.ev[0].a != u) ++bad;
     }
     CHECK_EQ(bad, 0U);
-    Sink s;
-    ParseResult r = run(s, {0x00, 0x18});
-    CHECK(r.message.find("18") != std::string::npos);
+    ParseResult r;
     // a sink refusal stops parsing at that command with the sink's message
     Sink t;
     t.fail_on = 'B';
@@ -230,10 +233,12 @@ TEST_CASE(gpu_cp_loads) {
     CHECK(cp.load(0xAF, 0x80123456U, err)); CHECK_EQ(cp.array_base[15], 0x80123456U);
     CHECK(cp.load(0xB1, 0x00000123U, err)); CHECK_EQ(cp.array_stride[1], 0x23U);
     CHECK(cp.load(0x00, 1, err)); CHECK(cp.load(0x10, 1, err)); CHECK(cp.load(0x2F, 1, err));
-    CHECK(!cp.load(0x78, 0, err)); CHECK(err.find("format 8") != std::string::npos);
-    CHECK(!cp.load(0x9F, 0, err));
-    CHECK(!cp.load(0xC0, 0, err)); CHECK(err.find("not handled") != std::string::npos);
-    CHECK(!cp.load(0xF5, 0, err));
+    // Dolphin: VAT numbers above 7 use the low 3 bits; unknown registers are ignored (counted)
+    CHECK(cp.load(0x78, 0x11U, err)); CHECK_EQ(cp.vat[0][0], 0x11U);
+    CHECK(cp.load(0x9F, 0x22U, err)); CHECK_EQ(cp.vat[7][2], 0x22U);
+    CHECK(cp.load(0xC0, 0, err));
+    CHECK(cp.load(0xF5, 0, err));
+    CHECK_EQ(cp.quirk_loads, 4U);
 }
 
 TEST_CASE(gpu_cp_vertex_sizes) {
@@ -318,13 +323,12 @@ TEST_CASE(gpu_xf_memory_loads) {
     CHECK_EQ(xf.word(0x1001), 0xDEADBEEFU);
     CHECK(xf.load(0x0800, w, err)); // undocumented area is stored
     CHECK_EQ(xf.word(0x0801), 0x12345678U);
-    // runs past the end: words up to 0x1057 kept, error reported
-    CHECK(!xf.load(0x1056, w, err));
+    // Dolphin LoadXFReg: runs past the end -> cut at 0x1057; starts past it -> ignored
+    CHECK(xf.load(0x1056, w, err));
     CHECK_EQ(xf.word(0x1056), 0x3F800000U);
     CHECK_EQ(xf.word(0x1057), 0x12345678U);
-    CHECK(err.find("runs past") != std::string::npos);
-    CHECK(!xf.load(0x1058, w, err));
-    CHECK(err.find("past the XF address space") != std::string::npos);
+    CHECK(xf.load(0x1058, w, err));
+    CHECK_EQ(xf.out_of_range_loads(), 2U);
     CHECK_EQ(xf.word(0x2000), 0U);
     CHECK(xf.load(0x1057, std::vector<u8>{1, 2, 3, 4}, err)); // last word exactly
     CHECK_EQ(xf.word(0x1057), 0x01020304U);
@@ -686,13 +690,13 @@ TEST_CASE(gpu_tmem_preload) {
 }
 
 TEST_CASE(gpu_stops_are_reported) {
-    // an unhandled draw-done value: the system run stops with the reason
+    // a display list outside RAM (Dolphin: panic alert): the system run stops with the reason
     FifoRig t;
     t.setup(0x00700000U, 0x00700100U);
-    t.gp(bp_cmd(0x45, 0x000001));
+    t.gp(std::vector<u8>{0x40, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20});
     t.gp_pad();
     CHECK(t.sys.command_processor().stopped());
-    CHECK(t.sys.command_processor().stop_reason().find("draw done") != std::string::npos);
+    CHECK(t.sys.command_processor().stop_reason().find("outside RAM") != std::string::npos);
     const auto r = t.sys.run(10);
     CHECK(r.device_stop);
     CHECK(r.device_error.find("GPU:") != std::string::npos);
@@ -703,8 +707,7 @@ TEST_CASE(gpu_stops_are_reported) {
     hw::PixelEngine pe{sched, pi};
     const std::vector<std::pair<std::vector<u8>, const char*>> cases = {
         {[] { auto a = bp_cmd(0x43, 5); const auto c = bp_cmd(0x52, 0); a.insert(a.end(), c.begin(), c.end()); return a; }(), "pixel format 5"}, {bp_cmd(0x65, 1U << 10), "TLUT load"}, {bp_cmd(0x63, 1), "TMEM preload reads 32 bytes at 00000000 outside RAM"},
-        {bp_cmd(0x45, 0x000001), "draw done"}, {{0x40, 0, 0, 0, 0, 0, 0, 0, 0x20}, "outside RAM"},
-        {{0x08, 0xC0, 0, 0, 0, 0}, "not handled"}, {{0x18}, "opcode 18"},
+        {{0x40, 0, 0, 0, 0, 0, 0, 0, 0x20}, "outside RAM"},
     };
     unsigned bad = 0;
     for (const auto& [bytes, what] : cases) {
@@ -713,10 +716,18 @@ TEST_CASE(gpu_stops_are_reported) {
         if (g.feed(std::vector<u8>{0x00})) ++bad; // stays stopped
     }
     CHECK_EQ(bad, 0U);
-    // draw done looks only at the low byte: 0x000102 is accepted
+    // draw done looks only at the low byte: 0x000102 is accepted; other values are
+    // ignored as in Dolphin, and so are unknown CP loads and opcodes (all counted)
     {
         gpu::Gpu g{bus, pe};
         CHECK(g.feed(bp_cmd(0x45, 0x000102)));
+        CHECK(g.feed(bp_cmd(0x45, 0x000001)));
+        CHECK(g.feed(std::vector<u8>{0x08, 0xC0, 0, 0, 0, 0, 0x18, 0, 0, 0}));
+        CHECK(!g.failed());
+        CHECK_EQ(g.ignored_draw_done(), 1U);
+        CHECK_EQ(g.cp_quirk_loads(), 1U);
+        CHECK_EQ(g.unknown_opcodes(), 1U);
+        CHECK_EQ(g.last_unknown_opcode(), 0x18U);
     }
     // a display list whose last command is cut is an error
     CHECK(bus.map_ram("MEM1", 0, 0x100000U));

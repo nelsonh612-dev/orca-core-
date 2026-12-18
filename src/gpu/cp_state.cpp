@@ -40,8 +40,11 @@ VatFields decode_vat(const std::array<u32, 3>& g) {
 }
 
 bool CpState::load(u8 reg, u32 value, std::string& error) {
+    (void)error;
+    // Dolphin CPState::LoadCPReg: 0x00/0x10/0x20 are perf commands (ignored); the
+    // matrix-index and descriptor groups take any low nibble; a VAT number above 7
+    // uses its low 3 bits; unknown registers are ignored (warnings there, counted here).
     const u32 sub = reg & 0xF0U, n = reg & 0x0FU;
-    char b[80];
     switch (sub) {
     case 0x00: case 0x10: case 0x20: return true;
     case 0x30: matrix_index_a = value; return true;
@@ -49,19 +52,14 @@ bool CpState::load(u8 reg, u32 value, std::string& error) {
     case 0x50: vcd_lo = value; return true;
     case 0x60: vcd_hi = value; return true;
     case 0x70: case 0x80: case 0x90:
-        if (n >= 8U) {
-            std::snprintf(b, sizeof b, "CP load %02X: vertex format %u does not exist", reg, n);
-            error = b;
-            return false;
-        }
-        vat[n][(sub - 0x70U) >> 4] = value;
+        if (n >= 8U) ++quirk_loads;
+        vat[n & 7U][(sub - 0x70U) >> 4] = value;
         return true;
     case 0xA0: array_base[n] = value; return true;
     case 0xB0: array_stride[n] = value & 0xFFU; return true;
     default:
-        std::snprintf(b, sizeof b, "CP load %02X (value %08X) is not handled", reg, value);
-        error = b;
-        return false;
+        ++quirk_loads;
+        return true;
     }
 }
 

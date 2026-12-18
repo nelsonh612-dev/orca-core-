@@ -8,6 +8,10 @@
 // GPU time follows Dolphin's estimate, in CPU cycles: NOP / 0x44 / 0x48 = 6,
 // 0x01-0x07 and 0x3F = 1, CP = 12, BP = 12, XF = 18 + 6 per word, indexed = 6,
 // display list call = 6 (plus its contents), primitive = 12 per vertex + 6.
+// As in Dolphin, these are skipped and counted, not errors: unknown opcodes (1
+// byte), a display list called inside a display list, draw done (BP 0x45) with a
+// low byte other than 2, unknown CP registers (and VAT numbers above 7 use their
+// low 3 bits), XF loads past the XF address space (cut at its end).
 // Primitives are decoded, transformed and drawn by the software renderer
 // (sw/vertex.hpp, sw/renderer.hpp), which lists what it does not do yet. A vertex whose
 // indexed position is 0xFF / 0xFFFF is dropped and the primitive is built from the rest,
@@ -155,6 +159,16 @@ public:
     bool on_display_list(u32 address, u32 size, std::string& error) override;
     bool vertex_size(u8 vat, u32& size, std::string& error) override { return cp_.vertex_size(vat, size, error); }
     void on_nop(u8 opcode) override { cycles_ += (opcode == 0x00U || opcode == 0x44U || opcode == 0x48U) ? 6U : 1U; }
+    void on_unknown(u8 opcode) override { cycles_ += 1U; ++unknown_opcodes_; last_unknown_opcode_ = opcode; }
+    void on_recursive_display_list() override { cycles_ += 6U; ++recursive_display_lists_; }
+    // Diagnostics: opcodes Dolphin reports as unknown (skipped) and display lists
+    // called from inside a display list (skipped).
+    u64 unknown_opcodes() const noexcept { return unknown_opcodes_; }
+    u8 last_unknown_opcode() const noexcept { return last_unknown_opcode_; }
+    u64 recursive_display_lists() const noexcept { return recursive_display_lists_; }
+    u64 ignored_draw_done() const noexcept { return ignored_draw_done_; }
+    u64 cp_quirk_loads() const noexcept { return cp_.quirk_loads; }
+    u64 xf_out_of_range_loads() const noexcept { return xf_.out_of_range_loads(); }
 
 private:
     // A BP write replaces half of the box (or all counters): the other half must be the
@@ -191,6 +205,8 @@ private:
     CopyPaths paths_;
     bool gpu_copy(u32 trigger, std::string& error, bool& done);
     bool defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::string& error);
+    u64 unknown_opcodes_{0}, recursive_display_lists_{0}, ignored_draw_done_{0};
+    u8 last_unknown_opcode_{0};
     u64 cycles_{0};       // total GPU time
     u64 batch_start_{0};  // cycles_ at the start of the current feed()
     bool failed_{false};

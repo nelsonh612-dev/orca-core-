@@ -36,6 +36,7 @@ struct CpState {
     u32 vcd_lo{0}, vcd_hi{0};
     std::array<std::array<u32, 3>, 8> vat{}; // [format][group]
     std::array<u32, 16> array_base{}, array_stride{};
+    u64 quirk_loads{0}; // unknown registers or VAT numbers above 7 (Dolphin warnings)
 
     bool load(u8 reg, u32 value, std::string& error);
 

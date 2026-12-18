@@ -10,12 +10,6 @@ u32 be16(const u8* p) { return (static_cast<u32>(p[0]) << 8) | p[1]; }
 u32 be24(const u8* p) { return (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) | p[2]; }
 u32 be32(const u8* p) { return (be16(p) << 16) | be16(p + 2); }
 
-std::string hex8(u32 v) {
-    char b[16];
-    std::snprintf(b, sizeof b, "%08X", v);
-    return b;
-}
-
 } // namespace
 
 ParseResult parse_commands(std::span<const u8> bytes, CommandSink& sink, bool in_display_list) {
@@ -46,7 +40,7 @@ ParseResult parse_commands(std::span<const u8> bytes, CommandSink& sink, bool in
         } else if (opc == op::LOAD_XF) {
             if (avail < 5) break;
             const u32 w = be32(p + 1);
-            if ((w >> 16) > 0xFU) return fail("XF load with count field " + hex8(w >> 16) + " (above 15) is not handled");
+            // Dolphin asserts on a count field above 15 and then uses its low 4 bits
             const u32 words = ((w >> 16) & 0xFU) + 1U;
             if (avail < 5U + words * 4U) break;
             if (!sink.on_xf(static_cast<u16>(w & 0xFFFFU), std::span<const u8>(p + 5, words * 4U), err)) return fail(err);
@@ -61,8 +55,8 @@ ParseResult parse_commands(std::span<const u8> bytes, CommandSink& sink, bool in
             len = 5;
         } else if (opc == op::CALL_DL) {
             if (avail < 9) break;
-            if (in_display_list) return fail("display list called from inside a display list is not handled");
-            if (!sink.on_display_list(be32(p + 1) & ~31U, be32(p + 5) & ~31U, err)) return fail(err);
+            if (in_display_list) sink.on_recursive_display_list();
+            else if (!sink.on_display_list(be32(p + 1) & ~31U, be32(p + 5) & ~31U, err)) return fail(err);
             len = 9;
         } else if (opc == op::LOAD_BP) {
             if (avail < 5) break;
@@ -81,9 +75,8 @@ ParseResult parse_commands(std::span<const u8> bytes, CommandSink& sink, bool in
                 return fail(err);
             len = 3U + data;
         } else {
-            char b[64];
-            std::snprintf(b, sizeof b, "unknown GPU command opcode %02X", opc);
-            return fail(b);
+            sink.on_unknown(opc);
+            len = 1;
         }
         pos += len;
     }

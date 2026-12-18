@@ -655,6 +655,19 @@ std::string Emulator::diagnostics() {
                               g.last_fallback().empty() ? "" : " (last: ", g.last_fallback().empty() ? "" : g.last_fallback().c_str());
                 out += b;
                 if (!g.last_fallback().empty()) out += ")";
+                // command-stream cases Dolphin warns about and skips (totals since boot)
+                if (g.unknown_opcodes() + g.recursive_display_lists() + g.ignored_draw_done() + g.cp_quirk_loads() +
+                        g.xf_out_of_range_loads() != 0U) {
+                    std::snprintf(b, sizeof b,
+                                  "\nGPU stream skipped as Dolphin: unknown opcodes %llu (last %02X), nested display lists %llu, "
+                                  "draw done other than 02 %llu, unknown CP loads %llu, XF loads out of range %llu",
+                                  static_cast<unsigned long long>(g.unknown_opcodes()), g.last_unknown_opcode(),
+                                  static_cast<unsigned long long>(g.recursive_display_lists()),
+                                  static_cast<unsigned long long>(g.ignored_draw_done()),
+                                  static_cast<unsigned long long>(g.cp_quirk_loads()),
+                                  static_cast<unsigned long long>(g.xf_out_of_range_loads()));
+                    out += b;
+                }
             }
             {
                 const gpu::Gpu::CopyPaths p = sys_->gpu().copy_paths(), &q = host_mark_.paths;

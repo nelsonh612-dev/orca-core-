@@ -64,6 +64,11 @@ public:
     virtual bool vertex_size(u8 vat, u32& size, std::string& error) = 0;
     // One-byte commands with no effect (NOP, 0x01-0x07, 0x3F, 0x44, 0x48).
     virtual void on_nop(u8 opcode) { (void)opcode; }
+    // Dolphin OnUnknown: any other opcode is reported (HandleUnknownOpcode) and
+    // skipped as one byte; a display list called inside a display list is
+    // skipped (Dolphin: "recursive display list detected").
+    virtual void on_unknown(u8 opcode) { (void)opcode; }
+    virtual void on_recursive_display_list() {}
 };
 
 struct ParseResult {

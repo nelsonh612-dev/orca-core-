@@ -35,9 +35,12 @@ public:
     u32 word(u32 address) const { return address < xf::REGISTERS_END ? mem_[address] : 0U; }
     float as_float(u32 address) const;
     void reset() { mem_.fill(0); }
+    // Loads that started past, or ran past, the XF address space (Dolphin warnings).
+    u64 out_of_range_loads() const noexcept { return out_of_range_loads_; }
 
 private:
     std::array<u32, xf::REGISTERS_END> mem_{};
+    u64 out_of_range_loads_{0};
 };
 
 } // namespace orca::gpu

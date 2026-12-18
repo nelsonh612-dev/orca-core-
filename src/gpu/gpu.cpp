@@ -214,11 +214,8 @@ bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
     char b[96];
     switch (reg) {
     case bp::SET_DRAW_DONE:
-        if ((v & 0xFFU) != 0x02U) {
-            std::snprintf(b, sizeof b, "BP 45 (draw done) with value %06X is not handled", v);
-            error = b;
-            return false;
-        }
+        // Dolphin: only 0x02 in the low byte signals finish; other values are ignored (warning)
+        if ((v & 0xFFU) != 0x02U) { ++ignored_draw_done_; return true; }
         pe_.set_finish(into);
         return true;
     case bp::CLEAR_BBOX1: case bp::CLEAR_BBOX2: {
