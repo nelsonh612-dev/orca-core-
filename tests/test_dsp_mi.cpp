@@ -450,7 +450,9 @@ TEST_CASE(ai_dma_blocks_interrupts_and_relatch) {
 
 TEST_CASE(system_ai_dma_rate_follows_aicr_bit6) {
     system::System gc({});
-    CHECK_EQ(gc.dsp().aid_block_cycles(), 80928U); // AICR = 0: 48 kHz
+    CHECK_EQ(gc.dsp().aid_block_cycles(), 121392U); // power-on AIDFR = 1 (Dolphin Init): 32 kHz
+    CHECK(gc.bus().write32(0x0C006C00U, 0) == mem::BusStatus::Ok);
+    CHECK_EQ(gc.dsp().aid_block_cycles(), 80928U);  // bit 6 clear: 48 kHz
     CHECK(gc.bus().write32(0x0C006C00U, hw::ai::DSPRATE) == mem::BusStatus::Ok);
     CHECK_EQ(gc.dsp().aid_block_cycles(), 121392U); // bit 6 set: 32 kHz
 }

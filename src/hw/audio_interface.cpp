@@ -43,7 +43,7 @@ void AudioInterface::reschedule() {
     const u64 target_samples = static_cast<u64>(now_count - base_count_) + delta;
     event_ = scheduler_.schedule_at(base_cycle_ + cycles_for(target_samples), "AI AIIT", [this](u64, u64) {
         event_ = 0;
-        if ((aicr_ & ai::AIINTVLD) == 0U) aicr_ |= ai::AIINT;
+        aicr_ |= ai::AIINT; // Dolphin GenerateAudioInterrupt: AIINTVLD is stored but does not gate it
         update_interrupt();
         reschedule();
     });

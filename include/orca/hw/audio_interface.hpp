@@ -1,6 +1,6 @@
 // Orca Core — Audio Interface (AI), physical 0x0C006C00.
 //   0x00 AICR: PSTAT(0: streaming plays) AISFR(1: streaming rate) AIINTMSK(2)
-//              AIINT(3, w1c) AIINTVLD(4: 1 = AIINT holds its value)
+//              AIINT(3, w1c) AIINTVLD(4: stored; Dolphin raises AIINT whatever its value)
 //              SCRESET(5: write 1 -> AISCNT = 0) AIDFR(6: DMA rate)
 //   0x04 AIVR: streaming volume, left in bits 0-7, right in bits 8-15
 //   0x08 AISCNT: streaming samples played while PSTAT = 1 (read-only)
@@ -12,6 +12,8 @@
 // The sample counter advances in exact proportion to CPU time. While PSTAT = 1
 // the streaming source (the drive's DTK audio) is read in blocks of 28 samples
 // at the streaming rate and handed, with AIVR, to the streaming sink (mixer).
+// Power-on state as Dolphin's AudioInterfaceManager::Init: AISFR = 48 kHz,
+// AIDFR = 32 kHz, the rest 0.
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/hw/processor_interface.hpp"
@@ -68,7 +70,7 @@ private:
     ProcessorInterface& pi_;
     u64 cpu_hz_;
     bool wii_;
-    u32 aicr_{0}, aivr_{0}, aiit_{0};
+    u32 aicr_{ai::AISFR | ai::AIDFR}, aivr_{0}, aiit_{0};
     u32 base_count_{0};
     u64 base_cycle_{0};
     u64 base_elapsed_{0}; // samples from base_cycle_ already handed to the stream

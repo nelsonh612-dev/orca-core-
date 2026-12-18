@@ -372,6 +372,7 @@ TEST_CASE(ai_sample_counter_rates_and_interrupt) {
     auto r = [&](u32 o) { u64 v = 0; CHECK(ai.mmio_read(o, 4, v)); return static_cast<u32>(v); };
     sched.advance_to(1000);
     CHECK_EQ(r(0x08), 0U);
+    CHECK_EQ(r(0x00), ai::AISFR | ai::AIDFR);         // Dolphin Init: streaming 48 kHz, DMA 32 kHz
     // GameCube "48 kHz" = 108 MHz / 2248: one sample every 486e6 * 2248 / 108e6 = 10115.999.. cycles
     w(0x00, ai::PSTAT | ai::AISFR);
     sched.advance_to(1000 + 4855680 - 1);              // 480 samples = 480 * 2248 * 4.5 cycles = 4,855,680
@@ -395,11 +396,12 @@ TEST_CASE(ai_sample_counter_rates_and_interrupt) {
     CHECK((r(0x00) & ai::AIINT) != 0U);
     w(0x00, ai::PSTAT | ai::AIINTMSK | ai::AIINT);    // ack
     CHECK(!pi.line());
-    // AIINTVLD: AIINT holds its value
+    // AIINTVLD is stored; the match still raises AIINT (Dolphin)
     w(0x00, ai::PSTAT | ai::AIINTMSK | ai::AIINTVLD);
     w(0x0C, r(0x08) + 10);
     sched.advance_to(sched.now() + 15187 * 20);
-    CHECK_EQ(r(0x00) & ai::AIINT, 0U);
+    CHECK((r(0x00) & ai::AIINTVLD) != 0U);
+    CHECK((r(0x00) & ai::AIINT) != 0U);
     CHECK(ai.mmio_write(0x08, 4, 1000));               // AISCNT can be set; it counts on from there
     CHECK(r(0x08) >= 1000U && r(0x08) < 1010U);
 }
