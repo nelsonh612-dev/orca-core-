@@ -86,8 +86,8 @@ bool DiscInterface::mmio_write(u32 offset, unsigned size, u64 value) {
     const auto v = static_cast<u32>(value);
     switch (offset) {
     case 0x00: {
-        if ((v & di::DISR_BRK) != 0U) return fail("DI: break requests are not implemented");
-        const u32 masks = di::DISR_DEINTMASK | di::DISR_TCINTMASK | di::DISR_BRKINTMASK;
+        // Dolphin: the masks and BREAK are stored as written (a break is not acted on)
+        const u32 masks = di::DISR_DEINTMASK | di::DISR_TCINTMASK | di::DISR_BRKINTMASK | di::DISR_BRK;
         const u32 ints = di::DISR_DEINT | di::DISR_TCINT | di::DISR_BRKINT;
         disr_ = (disr_ & ~masks) | (v & masks);
         disr_ &= ~(v & ints); // write 1 to clear
@@ -103,18 +103,20 @@ bool DiscInterface::mmio_write(u32 offset, unsigned size, u64 value) {
     case 0x14: dimar_ = v & (wii_ ? ~0x1FU : di::kAddressMask); return true;
     case 0x18: dilength_ = v & ~0x1FU; return true;
     case 0x1C:
-        if (busy()) return fail("DI: DICR written while a transfer is in progress");
+        // Dolphin: DICR = val & 7; TSTART executes the command in CMDBUF (DMA and RW
+        // are not looked at)
         dicr_ = v & (di::DICR_TSTART | di::DICR_DMA | di::DICR_RW);
         if ((dicr_ & di::DICR_TSTART) != 0U && !start_command()) { dicr_ = 0; return false; }
         return true;
     case 0x20: diimmbuf_ = v; return true;
-    case 0x24: return fail("DI: DICFG (0x24) is read-only; write not supported");
+    case 0x24: return true; // DICFG is read only (Dolphin InvalidWrite: ignored)
     default: return fail("DI: register not implemented");
     }
 }
 
 bool DiscInterface::read_preconditions() {
     if (!disc_) { error_ = DriveError::MediumNotPresent; return false; }
+    if (state_ == DriveState::DiscChangeDetected) { error_ = DriveError::MediumChanged; return false; }
     if (state_ == DriveState::MotorStopped) { error_ = DriveError::MotorStopped; return false; }
     if (state_ == DriveState::DiscIdNotRead) { error_ = DriveError::NoDiscId; return false; }
     return true;
@@ -122,31 +124,43 @@ bool DiscInterface::read_preconditions() {
 
 bool DiscInterface::start_command() {
     const u32 command = cmd_[0] >> 24U, sub = cmd_[0] & 0xFFU, sub16 = (cmd_[0] >> 16U) & 0xFFU;
-    char buf[112];
-    if ((dicr_ & di::DICR_RW) != 0U) return fail("DI: writes to the drive are not implemented");
     if (command != 0xE0U) error_ = DriveError::None; // 0xE0 reports the previous command's error
+    // Dolphin writes the data of DMA commands to RAM whatever DICR says; a destination
+    // outside RAM is a panic there and an error here.
     auto dma_only = [&]() -> bool {
-        if ((dicr_ & di::DICR_DMA) == 0U) return fail("DI: immediate-mode transfer of a DMA command is not implemented");
         if (dilength_ != 0U && !bus_.is_ram(dimar_, dilength_)) return fail("DI: DMA destination is not RAM");
         return true;
     };
+
     auto done = [&](bool ok, u32 from_disc = 0, u64 off = 0) {
         scheduler_.schedule_in(latency_, "DI command", [this, ok, from_disc, off](u64, u64) { finish(ok, from_disc, off); });
         return true;
     };
+    // Dolphin: commands a retail drive rejects end with "invalid command" and DEINT
+    auto invalid = [&]() { error_ = DriveError::InvalidCommand; return done(false); };
     switch (command) {
     case 0x12: { // inquiry: revision level/device code, release date, version (a drive's report)
         if (!dma_only()) return false;
         const u32 words[3] = {0x00000002U, 0x20060526U, 0x41000000U};
-        for (unsigned k = 0; k < 3 && 4U * k + 4U <= dilength_; ++k) (void)bus_.write32(dimar_ + 4U * k, words[k]);
+        if (!bus_.is_ram(dimar_, 12U)) return fail("DI: inquiry destination is not RAM");
+        for (unsigned k = 0; k < 3; ++k) (void)bus_.write32(dimar_ + 4U * k, words[k]); // Dolphin writes all 12 bytes
         return done(true);
     }
     case di::kCommandRead: break;
     case 0xAB: return done(true); // seek: no drive model, nothing else to do
     case 0xA4: // report key: a retail drive rejects it (games use it to tell retail
                // hardware from a development drive; Dolphin DVDInterface.cpp)
-        error_ = DriveError::InvalidCommand;
-        return done(false);
+    case 0x55: // SetExtension (patched-drive command used by libogc)
+    case 0xAD: case 0xD0: case 0xD1: case 0xD2: case 0xD9: case 0xDB: case 0xDC: case 0xDD: case 0xDF:
+    case 0xEE: case 0xFE: // DVD metadata/read/config, stop laser, offset, disc status, retry
+                          // number, max rotation, SerMeasControl, SetStatus, debug
+        return invalid();
+    case 0xDA: { // ReadBCA: 0x40 bytes of zeros with byte 0x33 = 1 (Dolphin)
+        if (!bus_.is_ram(dimar_, 0x40U)) return fail("DI: BCA destination is not RAM");
+        for (u32 k = 0; k < 0x40U; ++k) (void)bus_.write8(dimar_ + k, k == 0x33U ? 1U : 0U);
+        return done(true);
+    }
+    case 0xFF: return done(true); // debug unlock: accepted, nothing to do (Dolphin)
     case 0xE0: { // request error
         const u32 st = state_ == DriveState::Ready ? 0U : static_cast<u32>(state_) - 1U;
         diimmbuf_ = (st << 24) | static_cast<u32>(error_);
@@ -193,9 +207,10 @@ bool DiscInterface::start_command() {
         return done(true);
     }
     case 0xE3: // stop motor (bit 17 = eject, bit 20 = "kill")
-        if ((cmd_[0] & (1U << 17)) != 0U && (cmd_[0] & (1U << 20)) == 0U) return fail("DI: disc eject is not implemented");
         if (state_ == DriveState::Ready || state_ == DriveState::ReadyNoReadsMade || state_ == DriveState::DiscIdNotRead)
             state_ = DriveState::MotorStopped;
+        if ((cmd_[0] & (1U << 17)) != 0U && (cmd_[0] & (1U << 20)) == 0U) // Dolphin EjectDisc: removed at once
+            scheduler_.schedule_in(0, "DI eject", [this](u64, u64) { eject(); });
         return done(true);
     case 0xE4: // audio buffer config: only right after reading the disc ID
         if (!read_preconditions()) return done(false);
@@ -204,8 +219,10 @@ bool DiscInterface::start_command() {
         dtk_buffer_ = static_cast<u8>(cmd_[0] & 0xFU);
         return done(true);
     default:
-        std::snprintf(buf, sizeof buf, "DI: command 0x%02X not implemented (CMDBUF0=%08X)", command, cmd_[0]);
-        return fail(buf);
+        // Dolphin: "Unknown DVD command - fatal error" (panic alert), then invalid
+        // command / DEINT; counted here and kept in the command history.
+        ++unknown_commands_;
+        return invalid();
     }
     // 0xA8 read
     if (!dma_only()) return false;
@@ -216,15 +233,12 @@ bool DiscInterface::start_command() {
         else if (state_ == DriveState::ReadyNoReadsMade) state_ = DriveState::Ready;
         return done(true, std::min<u32>(0x20U, dilength_), 0);
     }
-    if (sub != 0x00U) {
-        std::snprintf(buf, sizeof buf, "DI: read sub-command 0x%02X not implemented (CMDBUF0=%08X)", sub, cmd_[0]);
-        return fail(buf);
-    }
+    if (sub != 0x00U) return done(true); // Dolphin: other read sub-commands do nothing (TCINT)
     if (!read_preconditions()) return done(false);
     if (state_ == DriveState::ReadyNoReadsMade) state_ = DriveState::Ready;
     const u64 offset = u64{cmd_[1]} << 2;
     const u32 length = std::min(cmd_[2], dilength_);
-    if (offset + length > disc_->size()) { error_ = DriveError::BlockOutOfBounds; return done(false); }
+    if (offset + length > disc_end_offset()) { error_ = DriveError::BlockOutOfBounds; return done(false); }
     return done(true, length, offset);
 }
 
@@ -277,16 +291,37 @@ bool DiscInterface::begin_host_read() {
 }
 
 void DiscInterface::reset_drive(bool spinup) {
-    disr_ = 0;
-    dicvr_ = 0;
-    cmd_[0] = cmd_[1] = cmd_[2] = 0;
-    dimar_ = dilength_ = dicr_ = diimmbuf_ = 0;
-    error_ = DriveError::None;
+    // Dolphin ResetDrive: the drive's own state only, not the DI registers
     stream_ = false;
     stop_at_track_end_ = false;
+    audio_position_ = next_start_ = current_start_ = 0;
+    next_length_ = current_length_ = 0;
     dtk_enabled_ = false; // configured again after the disc ID is read
-    if (disc_) state_ = spinup ? DriveState::DiscIdNotRead : DriveState::MotorStopped;
+    dtk_buffer_ = 0;
+    if (!disc_) state_ = DriveState::CoverOpened;
+    else if (!spinup) state_ = DriveState::DiscChangeDetected;
+    else state_ = DriveState::DiscIdNotRead;
+    error_ = DriveError::None;
+}
+
+void DiscInterface::eject() {
+    // Dolphin SetDisc(nullptr): the disc goes, the cover reads open (CVRINT on the
+    // change), and the drive is reset without spin-up.
+    const bool had = static_cast<bool>(disc_);
+    disc_.reset();
+    if (had) dicvr_ |= di::DICVR_CVRINT;
+    reset_drive(false);
     update_interrupt();
+}
+
+u64 DiscInterface::disc_end_offset() const {
+    // Dolphin GetDiscEndOffset: nominal sizes of the disc type, not the image size
+    constexpr u64 kMiniDvd = 1459978240ULL, kSlDvd = 4699979776ULL, kSlDvdR = 4707319808ULL, kDlDvd = 8511160320ULL;
+    if (!disc_) return 0;
+    const u64 size = disc_->size();
+    if (!wii_ && size <= kMiniDvd) return kMiniDvd;
+    if (size <= kSlDvdR) return kSlDvd;
+    return kDlDvd;
 }
 
 std::size_t DiscInterface::dtk_pull(std::span<s16> out, std::size_t frames) {

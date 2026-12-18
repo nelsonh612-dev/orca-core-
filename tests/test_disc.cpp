@@ -331,36 +331,74 @@ TEST_CASE(di_errors_are_explicit) {
     t.sched.advance_to(1);
     CHECK_EQ(t.r(0x00) & hw::di::DISR_DEINT, hw::di::DISR_DEINT);
     CHECK_EQ(t.r(0x00) & hw::di::DISR_TCINT, 0U);
-    t.w(0x08, 0x5A000000U);                // an undocumented command
-    CHECK(!t.di.mmio_write(0x1C, 4, 1));
-    CHECK(t.di.last_error().find("0x5A") != std::string::npos);
+    // Dolphin: an unknown command is rejected (invalid command, DEINT), not a stop
+    t.w(0x00, hw::di::DISR_DEINT);
+    t.w(0x08, 0x5A000000U);
+    CHECK(t.di.mmio_write(0x1C, 4, 1));
+    t.sched.advance_to(t.sched.now() + 1);
+    CHECK_EQ(t.r(0x00) & hw::di::DISR_DEINT, hw::di::DISR_DEINT);
+    CHECK(t.di.drive_error() == hw::di::DriveError::InvalidCommand);
+    CHECK_EQ(t.di.unknown_commands(), 1U);
     CHECK(!t.di.busy());
+    // Dolphin ignores DICR's DMA/RW bits: an "immediate" read still lands in RAM
+    t.w(0x00, hw::di::DISR_DEINT);
     t.read_cmd(0x2000, 0x20, 0);
-    CHECK(!t.di.mmio_write(0x1C, 4, 1));   // immediate mode
-    CHECK(!t.di.mmio_write(0x1C, 4, 7));   // write to drive
-    CHECK(!t.di.mmio_write(0x00, 4, hw::di::DISR_BRK));
-    t.read_cmd(0x00FFFFE0, 0x40, 0);       // destination runs past RAM
+    CHECK(t.di.mmio_write(0x1C, 4, 1));
+    t.sched.advance_to(t.sched.now() + 1);
+    CHECK_EQ(t.r(0x00) & hw::di::DISR_TCINT, hw::di::DISR_TCINT);
+    // BREAK is stored as written, nothing else happens
+    CHECK(t.di.mmio_write(0x00, 4, hw::di::DISR_BRK | hw::di::DISR_TCINT));
+    CHECK_EQ(t.r(0x00) & (hw::di::DISR_BRK | hw::di::DISR_TCINT), hw::di::DISR_BRK);
+    t.w(0x00, 0);
+    t.read_cmd(0x00FFFFE0, 0x40, 0);       // destination runs past RAM (a panic in Dolphin)
     CHECK(!t.di.mmio_write(0x1C, 4, 3));
-    t.read_cmd(0x2000, 0x20, 0);
-    t.w(0x1C, 3);
-    CHECK(!t.di.mmio_write(0x1C, 4, 3));   // DICR while busy
-    CHECK(t.di.last_error().find("in progress") != std::string::npos);
-    // DICFG (0x24): read-only configuration, CONFIG = 1 after the boot ROM
+    // DICFG (0x24): read-only configuration, CONFIG = 1 after the boot ROM; writes ignored
     u64 cfg = 0xFFFFFFFFU;
     CHECK(t.di.mmio_read(0x24, 4, cfg));
     CHECK_EQ(cfg, 1U);
-    CHECK(!t.di.mmio_write(0x24, 4, 0));
-    CHECK(t.di.last_error().find("read-only") != std::string::npos);
+    CHECK(t.di.mmio_write(0x24, 4, 0));
+    CHECK(t.di.mmio_read(0x24, 4, cfg));
+    CHECK_EQ(cfg, 1U);
     u64 none = 0;
     CHECK(!t.di.mmio_read(0x28, 4, none)); // past DICFG: no register
     u64 v = 0;
     CHECK(!t.di.mmio_read(0x00, 2, v));
     t.sched.advance_to(t.sched.now() + 1);
-    t.w(0x08, 0xA8000080U);                // read sub-command not documented
-    CHECK(!t.di.mmio_write(0x1C, 4, 3));
-    t.w(0x08, 0xE3020000U);                // stop motor with eject
-    CHECK(!t.di.mmio_write(0x1C, 4, 1));
-    CHECK(t.di.last_error().find("eject") != std::string::npos);
+    t.w(0x08, 0xA8000080U);                // other read sub-command: nothing done, TCINT
+    t.w(0x14, 0x2000);
+    t.w(0x18, 0x20);
+    CHECK(t.di.mmio_write(0x1C, 4, 3));
+    t.sched.advance_to(t.sched.now() + 1);
+    CHECK_EQ(t.r(0x00) & hw::di::DISR_TCINT, hw::di::DISR_TCINT);
+    // rejected commands, BCA, debug unlock
+    for (u32 c : {0x55U, 0xADU, 0xD0U, 0xD1U, 0xD2U, 0xD9U, 0xDBU, 0xDCU, 0xDDU, 0xDFU, 0xEEU, 0xFEU}) {
+        t.w(0x00, hw::di::DISR_DEINT | hw::di::DISR_TCINT);
+        t.w(0x08, c << 24);
+        CHECK(t.di.mmio_write(0x1C, 4, 1));
+        t.sched.advance_to(t.sched.now() + 1);
+        CHECK_EQ(t.r(0x00) & hw::di::DISR_DEINT, hw::di::DISR_DEINT);
+    }
+    CHECK_EQ(t.di.unknown_commands(), 1U);
+    t.w(0x00, hw::di::DISR_DEINT | hw::di::DISR_TCINT);
+    t.bus.write8(0x3033, 0xEE);
+    t.w(0x08, 0xDA000000U);
+    t.w(0x14, 0x3000);
+    t.w(0x18, 0x40);
+    CHECK(t.di.mmio_write(0x1C, 4, 3));
+    t.sched.advance_to(t.sched.now() + 1);
+    u8 bca = 0;
+    t.bus.read8(0x3033, bca);
+    CHECK_EQ(bca, 1U);
+    t.bus.read8(0x3000, bca);
+    CHECK_EQ(bca, 0U);
+    // stop motor with eject: the disc goes, the cover opens (CVRINT), reads fail
+    t.w(0x04, hw::di::DICVR_CVRINTMASK);
+    t.w(0x08, 0xE3020000U);
+    CHECK(t.di.mmio_write(0x1C, 4, 1));
+    t.sched.advance_to(t.sched.now() + 1);
+    CHECK(t.di.disc() == nullptr);
+    CHECK_EQ(t.r(0x04), hw::di::DICVR_CVR | hw::di::DICVR_CVRINTMASK | hw::di::DICVR_CVRINT);
+    CHECK(t.di.drive_state() == hw::di::DriveState::CoverOpened);
     // no disc: the drive answers "medium not present" (DEINT), the cover reads open
     hw::DiscInterface empty(t.bus, t.sched, t.pi);
     u64 cvr = 0;
@@ -540,12 +578,12 @@ TEST_CASE(cpu_stop_reason_names_the_device) {
     sys.bus().write32(0x3004, A::ori(3, 3, 0x6000));
     sys.bus().write32(0x3008, A::addi(4, 0, 3));
     sys.bus().write32(0x300C, A::stw(4, 0x1C, 3));  // DICR = TSTART|DMA with CMDBUF0 = 0 -> command 0x00
-    sys.bus().write32(0x3010, A::lwz(5, 0x400, 3)); // SI (not implemented)
+    sys.bus().write32(0x3010, A::lwz(5, 0x28, 3));  // DI offset 0x28: no register
     const auto r = sys.run(100);
     CHECK(r.stop == StepResult::MemoryFault);
     const std::string& why = sys.cpu().last_stop().reason;
     CHECK(why.find("DI") != std::string::npos);
-    CHECK(why.find("command 0x00 not implemented") != std::string::npos);
+    CHECK(why.find("register not implemented") != std::string::npos);
 }
 
 // Dolphin's default slot A: a GameCube game finds a formatted 2043-block card

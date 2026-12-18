@@ -17,15 +17,20 @@
 //        sub 0x40 disc ID (0x20 bytes from offset 0)     0xE0 request error
 //   0xE1 audio stream (sub 0 play/queue, 1 stop)          0xE2 audio status
 //   0xE3 stop motor                                        0xE4 audio buffer config
+// Also as Dolphin: 0x55, 0xA4, 0xAD, 0xD0-0xD2, 0xD9, 0xDB-0xDD, 0xDF, 0xEE, 0xFE
+// are rejected (invalid command); 0xDA returns the BCA (0x40 bytes, byte 0x33 = 1);
+// 0xFF debug unlock is accepted; other read sub-commands do nothing; unknown
+// commands are rejected (and counted). DICR is val & 7 and TSTART runs the command
+// whatever DMA/RW say; DISR stores BREAK without acting on it; DICFG ignores writes.
 // The drive keeps a state (disc ID not read -> ready without reads -> ready;
-// motor stopped) and an error code that 0xE0 returns as (state << 24) | error and
-// clears. Reads need a disc, a running motor and the disc ID read; past the end of
-// the disc they fail with "block out of bounds". A failing command sets DEINT, a
-// successful one TCINT (DMA commands advance DIMAR by DILENGTH and clear it).
+// motor stopped; disc change detected after a reset without spin-up) and an error
+// code that 0xE0 returns as (state << 24) | error and clears. Reads need a disc, a
+// running motor and the disc ID read; past the nominal end of the disc (Dolphin
+// GetDiscEndOffset: 1.46 GB GameCube, 4.7/8.5 GB Wii) they fail with "block out
+// of bounds". A failing command sets DEINT, a successful one TCINT (DMA commands
+// advance DIMAR by DILENGTH and clear it). Stop motor with eject removes the disc.
 // Streaming audio (DTK): 32-byte blocks of 28 stereo ADPCM samples read from the
 // disc while the AI plays (decoded by dtk_pull()).
-// Stops with a reason (no invented behaviour): other commands and sub-commands,
-// break requests, writes to the drive, immediate-mode reads, eject.
 //
 // Timing: there is no drive model; a command completes `latency_cycles` after
 // TSTART (default 0 = at the next scheduler step, still asynchronous).
@@ -58,7 +63,7 @@ enum class DriveState : u8 { Ready = 0, ReadyNoReadsMade = 1, CoverOpened = 2, D
 // Sense key (nibble) + ASC/ASCQ, as the drive reports them
 enum class DriveError : u32 { None = 0x00000, MotorStopped = 0x20400, NoDiscId = 0x20401, MediumNotPresent = 0x23A00,
                               InvalidCommand = 0x52000, NoAudioBuffer = 0x52001, BlockOutOfBounds = 0x52100,
-                              InvalidAudioCommand = 0x52401, InvalidPeriod = 0x52402 };
+                              InvalidAudioCommand = 0x52401, InvalidPeriod = 0x52402, MediumChanged = 0x62800 };
 } // namespace di
 
 class DiscInterface final : public mem::MmioDevice {
@@ -96,10 +101,13 @@ public:
     // A read that IOS serves itself (decrypted partition data): the same drive
     // checks and state change as a 0xA8 read; false sets the drive error.
     bool begin_host_read();
-    // Drive reset (IOS DVDLowReset): registers cleared; with `spinup` the drive
-    // must read the disc ID again, otherwise its motor is stopped.
+    // Drive reset (Dolphin ResetDrive, IOS DVDLowReset, PI RESET_CODE): the drive's
+    // state only, not the DI registers; with `spinup` the drive must read the disc
+    // ID again, otherwise it reports a disc change (no disc: cover open).
     void reset_drive(bool spinup);
     const std::string& last_error() const noexcept { return last_error_; }
+    // Commands Dolphin does not know (a panic alert there): rejected with DEINT.
+    u64 unknown_commands() const noexcept { return unknown_commands_; }
     // A read inside the disc that the image could not deliver (corrupt or
     // missing data): the emulation stops with this reason.
     bool image_failed() const noexcept { return !image_failure_.empty(); }
@@ -114,6 +122,8 @@ private:
     bool start_command();
     void finish(bool ok, u32 dma_bytes_from_disc, u64 disc_offset);
     bool read_preconditions();
+    void eject();
+    u64 disc_end_offset() const;
     void update_interrupt();
     bool fail(std::string why) { last_error_ = std::move(why); return false; }
 
@@ -137,6 +147,7 @@ private:
     bool wii_{false};
     std::string last_error_;
     std::string image_failure_;
+    u64 unknown_commands_{0};
 };
 
 // DTK ADPCM: one 32-byte block (header byte 0 left, 1 right; 28 data bytes, low
