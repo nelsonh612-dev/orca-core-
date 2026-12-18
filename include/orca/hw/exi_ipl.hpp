@@ -21,9 +21,11 @@
 //     writing it is a device error.
 //   * The RTC advances with emulated time (CPU cycles / CPU clock), from a
 //     value set by the host (default 0) or by a guest write.
-//   * SRAM starts as 64 zero bytes unless the host provides contents; no
-//     checksums are computed by the device (the chip does not either; the
-//     IPL/OS maintain them).
+//   * SRAM starts as Dolphin's default (Sram.cpp sram_dump, then the IPL device
+//     sets the language and a 0 counter bias and fixes the checksums): flags
+//     0x2C (OOBE done, stereo), memory card flash IDs "DOLPHINSLOTA" / "DOLPHINSLOTB"
+//     with their checksums 0x6E / 0x6D. The host can replace it (set_sram). The
+//     chip computes no checksums; the IPL/OS maintain them.
 //   * Streaming past the end of the RTC or SRAM block, other addresses, and
 //     data sent before a full command word are device errors.
 #pragma once
@@ -41,6 +43,9 @@ inline constexpr u32 kRomSize = 0x200000U;
 inline constexpr u32 kRtcAddress = 0x800000U;   // command 0x20000000
 inline constexpr u32 kSramAddress = 0x800004U;  // command 0x20000100
 inline constexpr u32 kSramSize = 64U;
+// Dolphin's default SRAM (the 64 bytes after the RTC) for a GameCube language
+// (0 English ... 5 Dutch), checksums fixed (Dolphin FixSRAMChecksums).
+std::array<u8, kSramSize> default_sram(u8 language = 0);
 constexpr u32 command(u32 address, bool write) noexcept { return (write ? kWriteBit : 0U) | (address << 6); }
 } // namespace exi_ipl
 
@@ -72,7 +77,7 @@ private:
     core::Scheduler& scheduler_;
     u64 cpu_hz_;
     std::vector<u8> rom_;
-    std::array<u8, exi_ipl::kSramSize> sram_{};
+    std::array<u8, exi_ipl::kSramSize> sram_ = exi_ipl::default_sram();
     u32 rtc_base_{0};
     u64 rtc_base_cycle_{0};
     bool romdis_{false};

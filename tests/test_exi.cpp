@@ -332,6 +332,20 @@ TEST_CASE(ipl_rtc_counts_emulated_seconds_and_accepts_writes) {
     CHECK(t.exi.mmio_error().find("RTC") != std::string::npos);
 }
 
+// Dolphin's default SRAM: its dump's checksums 0x002C / 0xFFD0 for English,
+// flags OOBE done + stereo, the flash IDs and their checksums.
+TEST_CASE(ipl_sram_default_is_dolphins) {
+    const auto s = exi_ipl::default_sram(0);
+    CHECK_EQ(s[0], 0x00U); CHECK_EQ(s[1], 0x2CU); CHECK_EQ(s[2], 0xFFU); CHECK_EQ(s[3], 0xD0U);
+    CHECK_EQ(s[0x13], 0x2CU);
+    CHECK_EQ(s[0x14], static_cast<u8>('D')); CHECK_EQ(s[0x1F], static_cast<u8>('A'));
+    CHECK_EQ(s[0x2B], static_cast<u8>('B'));
+    CHECK_EQ(s[0x3A], 0x6EU); CHECK_EQ(s[0x3B], 0x6DU);
+    core::Scheduler sched;
+    IplRtcSram ipl(sched, kCpuHz);
+    CHECK(ipl.sram() == s);
+}
+
 TEST_CASE(ipl_sram_immediate_and_dma_access) {
     Rig t;
     // Linux rtc-gamecube: bias register 0x200004 << 8 = SRAM byte 0x0C
@@ -626,16 +640,29 @@ TEST_CASE(memcard_id_byte_buffer_wrap_and_interrupt_switch) {
     CHECK_EQ(bad, 0U);
 }
 
-TEST_CASE(memcard_errors_are_reported) {
+// Dolphin's command set: 0x85 reads the card ID, commands it does not handle
+// answer 0xFF; 0x89 drops the interrupt line that a finished command set.
+TEST_CASE(memcard_commands_as_dolphin) {
     CardRig t;
     t.sel();
     CHECK(t.w(0x10, 0x85000000U));
-    CHECK(!t.w(0x0C, 0x05U)); // read ID 0x85: not implemented
-    CHECK(t.exi.mmio_error().find("command 85 is not implemented") != std::string::npos);
+    CHECK(t.w(0x0C, 0x05U)); // command byte
+    t.finish();
+    CHECK_EQ(t.get(4), 0xC2C221C2U);                  // Dolphin: position 1 high byte, then even = high, odd = low
     t.desel();
     t.sel();
-    CHECK(!t.w(0x0C, 0x01U)); // read before a command
-    CHECK(t.exi.mmio_error().find("before a command") != std::string::npos);
+    t.put(0x8B000000U, 1);                             // a command Dolphin does not handle
+    CHECK_EQ(t.get(2) >> 16, 0xFFFFU);
+    t.desel();
+    // erase: the line stays set until 0x89
+    t.sel(); t.put(0x81010000U, 2); t.desel();         // interrupts on
+    t.sel(); t.put(0xF1000000U, 3); t.desel();
+    t.sched.advance_to(t.sched.now() + memcard::kCommandDoneCycles);
+    CHECK(t.card->interrupt_set());
+    CHECK(t.w(0x00, 0x0B2U));                          // ack EXIINT (w1c) with the card selected...
+    CHECK((t.r(0x00) & exi::CSR_EXIINT) != 0U);        // ...set again: the line is still up
+    t.put(0x89000000U, 1);
+    CHECK(!t.card->interrupt_set());
     t.desel();
     std::string err;
     core::Scheduler s2;
@@ -646,6 +673,41 @@ TEST_CASE(memcard_errors_are_reported) {
     auto blank = MemoryCard::create(s2, kCpuHz, 4, {}, err);
     CHECK(blank != nullptr);
     if (blank) CHECK_EQ(blank->image()[12345], 0xFFU);
+}
+
+// Dolphin's GCMemcard::Format with its default SRAM flash ID for slot A
+// ("DOLPHINSLOTA"): header serial, size, checksums; empty directories and
+// block maps with their checksums.
+TEST_CASE(memcard_format_as_dolphin) {
+    std::vector<u8> img(16U * memcard::kBytesPerMbit, 0x00);
+    const std::array<u8, 12> id{'D', 'O', 'L', 'P', 'H', 'I', 'N', 'S', 'L', 'O', 'T', 'A'};
+    memcard::format(img, id, 16, false, 0, 0, 0x12345678ULL);
+    auto be16 = [&](std::size_t o) { return static_cast<u32>((img[o] << 8) | img[o + 1U]); };
+    u64 rand = 0x12345678ULL;
+    for (std::size_t i = 0; i < 12U; ++i) {
+        rand = ((rand * 0x41C64E6DULL) + 0x3039ULL) >> 16U;
+        CHECK_EQ(img[i], static_cast<u8>(id[i] + static_cast<u32>(rand)));
+        rand = (((rand * 0x41C64E6DULL) + 0x3039ULL) >> 16U) & 0x7FFFU;
+    }
+    CHECK_EQ(be16(0x22), 16U);                        // size in Mbit
+    CHECK_EQ(img[0x26], 0xFFU);                       // unused area
+    u16 sum = 0, inv = 0;
+    for (std::size_t i = 0; i < 0x1FCU; i += 2U) { sum = static_cast<u16>(sum + be16(i)); inv = static_cast<u16>(inv + (be16(i) ^ 0xFFFFU)); }
+    CHECK_EQ(be16(0x1FC), sum == 0xFFFFU ? 0U : sum);
+    CHECK_EQ(be16(0x1FE), inv == 0xFFFFU ? 0U : inv);
+    for (std::size_t blk = 1; blk <= 2; ++blk) {
+        CHECK_EQ(img[blk * 0x2000U], 0xFFU);          // no files
+        CHECK_EQ(be16(blk * 0x2000U + 0x1FFC), 0xF003U);
+    }
+    for (std::size_t blk = 3; blk <= 4; ++blk) {
+        CHECK_EQ(be16(blk * 0x2000U + 6), 16U * 16U - 5U); // free blocks
+        CHECK_EQ(be16(blk * 0x2000U + 8), 4U);             // last allocated
+        u16 s2 = 0, i2 = 0;
+        for (std::size_t i = blk * 0x2000U + 4U; i < (blk + 1U) * 0x2000U; i += 2U) { s2 = static_cast<u16>(s2 + be16(i)); i2 = static_cast<u16>(i2 + (be16(i) ^ 0xFFFFU)); }
+        CHECK_EQ(be16(blk * 0x2000U), s2 == 0xFFFFU ? 0U : s2);
+        CHECK_EQ(be16(blk * 0x2000U + 2), i2 == 0xFFFFU ? 0U : i2);
+    }
+    CHECK_EQ(img[5U * 0x2000U], 0x00U);               // data blocks untouched
 }
 
 TEST_CASE(system_memory_card_slots) {

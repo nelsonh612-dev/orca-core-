@@ -138,7 +138,9 @@ public:
     // RTC/SRAM/IPL-ROM chip on EXI channel 0, CS1 (ROM image supplied by the user).
     hw::IplRtcSram& ipl() noexcept { return *ipl_; }
     // Inserts a memory card in slot 0 (A, EXI0) or 1 (B, EXI1); empty image = blank card.
-    bool insert_memory_card(unsigned slot, u32 size_mbit, std::vector<u8> image, std::string& error);
+    // `hotplug`: inserted while running (EXTINT); false for a card present at power-on.
+    bool insert_memory_card(unsigned slot, u32 size_mbit, std::vector<u8> image, std::string& error,
+                            bool hotplug = true);
     hw::MemoryCard* memory_card(unsigned slot) noexcept { return slot < 2U ? cards_[slot].get() : nullptr; }
     // Called at every VI field start (top = false / bottom = true), after the SI hook.
     void set_field_listener(std::function<void(bool)> f) { field_listener_ = std::move(f); }

@@ -52,6 +52,14 @@ ExiDevice* ExternalInterface::selected(u32 channel) const noexcept {
 }
 
 void ExternalInterface::update_interrupt() {
+    // Dolphin CEXIChannel::IsCausingInterrupt: the device on CS0 of channels 0 and 1
+    // (the memory card slots), or the selected device, sets EXIINT while its line is set
+    for (u32 n = 0; n < exi::kChannels; ++n) {
+        Channel& c = ch_[n];
+        const ExiDevice* slot = n != 2U ? c.devices[0] : nullptr;
+        const ExiDevice* sel = selected(n);
+        if ((slot != nullptr && slot->interrupt_set()) || (sel != nullptr && sel->interrupt_set())) c.csr |= exi::CSR_EXIINT;
+    }
     bool any = false;
     for (const Channel& c : ch_) {
         const u32 s = c.csr;
@@ -65,7 +73,7 @@ void ExternalInterface::update_interrupt() {
 
 void ExternalInterface::set_device_interrupt(u32 channel) {
     if (channel >= exi::kChannels) return;
-    ch_[channel].csr |= exi::CSR_EXIINT;
+    ch_[channel].csr |= exi::CSR_EXIINT; // a device raised its line
     update_interrupt();
 }
 

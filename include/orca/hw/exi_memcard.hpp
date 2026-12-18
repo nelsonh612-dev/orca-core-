@@ -1,29 +1,32 @@
 // Orca Core — GameCube memory card (EXI channel 0 or 1, CS0).
 //
-// Sources: gc-memcard-adapter (J. Chamberlain, MIT; captures of a real card
-// bus) for command codes and the 4-byte address packing; Dolphin's
-// EXI_DeviceMemoryCard.cpp (read as information only, no code copied) for the
-// command semantics, status bits, EXI ID and timing. Implemented commands:
+// Command semantics, status bits, EXI ID, interrupt and timing follow Dolphin's
+// EXI_DeviceMemoryCard.cpp (the reference); the 4-byte address packing matches
+// gc-memcard-adapter's captures of a real card bus:
 //   0x00 EXI ID      : byte 1 = 0x80, then the size in Mbit as a big-endian u32
 //   0x52 read array  : AD1 AD2 AD3 BA; address = AD1<<17 | AD2<<9 | (AD3&3)<<7 | (BA&0x7F);
 //                      bytes from position 2 return card data; from position 9 the
 //                      address advances inside its 512-byte sector
 //   0xF1 sector erase: AD1 AD2; on CS release the 8 KiB block is set to 0xFF, BUSY
 //   0xF2 page program: AD1 AD2 AD3 BA + data (128-byte buffer); written on CS release
+//   0xF4 chip erase  : on CS release (after 3 bytes) the whole card is 0xFF
 //   0x83 read status : status byte
-//   0x89 clear status: clears the erase/program error bits, sets READY
+//   0x85 read ID     : card ID 0xC221: position 1 and even positions the high byte,
+//                      odd positions from 3 the low byte (Dolphin ReadID)
+//   0x89 clear status: clears the erase/program error bits and the interrupt, sets READY
 //   0x81 set interrupt: next byte enables (non-zero) the card's interrupt line
+//   other commands (Dolphin lists 0x8B, 0x53, 0x82, 0x87, 0x88, 0x84, 0xF3 without
+//   handling them): every byte answers 0xFF
 // Status: BUSY 0x80, UNLOCKED 0x40, SLEEP 0x20, ERASE ERROR 0x10, PROGRAM ERROR
 // 0x08, READY 0x01. The card starts BUSY | UNLOCKED | READY like Dolphin's,
 // i.e. the official unlock handshake is not emulated. Erase/program finish
-// 5000 CPU cycles after CS release (READY, not BUSY, interrupt if enabled).
-// The interrupt is modelled as an edge: each completed command sets EXIINT
-// once (Dolphin polls a level that 0x89 clears; not modelled).
+// 5000 CPU cycles after CS release (READY, not BUSY) and set the interrupt line,
+// which stays set (while enabled by 0x81) until 0x89 (Dolphin m_interrupt_set).
 // DMA reads/writes act on the address set up by the command, as one block;
 // TCINT comes after size * (CPU Hz / 524288) cycles for reads and
 // size * (CPU Hz / 98432) for writes (Dolphin's transfer rates).
-// Any other command, a read before a command byte or an access outside the card
-// is a device error. A blank card is all 0xFF (games offer to format it).
+// A blank card is all 0xFF; memcard::format() writes a formatted empty card the
+// way Dolphin's GCMemcard::Format does.
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/hw/external_interface.hpp"
@@ -44,17 +47,27 @@ inline constexpr u64 kCommandDoneCycles = 5000;
 constexpr bool valid_size(u32 mbit) noexcept {
     return mbit == 4 || mbit == 8 || mbit == 16 || mbit == 32 || mbit == 64 || mbit == 128;
 }
+inline constexpr u32 kMbit2043 = 128;  // Dolphin's default card: 2043 blocks
+// Dolphin Memcard::InitializeHeaderData + GCMemcard::Format: header block
+// (serial from the SRAM flash ID of the slot and the format time, SRAM bias and
+// language, size, encoding, checksums), two empty directory blocks and two empty
+// block allocation maps. `image` must hold size_mbit Mbit.
+void format(std::vector<u8>& image, const std::array<u8, 12>& flash_id, u32 size_mbit, bool shift_jis, u32 rtc_bias,
+            u32 language, u64 format_time);
 } // namespace memcard
 
 class MemoryCard final : public ExiDevice {
 public:
+    static constexpr u16 kCardId = 0xC221; // Dolphin CEXIMemoryCard m_card_id
     // `image` empty = blank card; otherwise it must be mbit * 128 KiB long.
     static std::unique_ptr<MemoryCard> create(core::Scheduler& scheduler, u64 cpu_hz, u32 size_mbit,
                                               std::vector<u8> image, std::string& error);
 
     void set_interrupt_callback(std::function<void()> cb) { on_interrupt_ = std::move(cb); }
     const std::vector<u8>& image() const noexcept { return data_; }
+    bool interrupt_set() const override { return interrupt_switch_ != 0U && interrupt_set_; }
     bool dirty() const noexcept { return dirty_; }
+    void clear_dirty() noexcept { dirty_ = false; }
     u8 status() const noexcept { return status_; }
     u32 size_mbit() const noexcept { return mbit_; }
 
@@ -79,6 +92,7 @@ private:
     u32 mbit_;
     std::vector<u8> data_;
     bool dirty_{false};
+    bool interrupt_set_{false};
     std::function<void()> on_interrupt_;
     u8 command_{0};
     u8 status_{memcard::STATUS_BUSY | memcard::STATUS_UNLOCKED | memcard::STATUS_READY};

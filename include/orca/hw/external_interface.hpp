@@ -89,6 +89,9 @@ public:
     }
     // Called when channel 0's CSR.ROMDIS becomes 1.
     virtual void on_romdis() {}
+    // Interrupt line level (Dolphin IEXIDevice::IsInterruptSet): while it is set,
+    // the channel's EXIINT is set again at every interrupt update.
+    virtual bool interrupt_set() const { return false; }
 };
 
 class ExternalInterface final : public mem::MmioDevice {

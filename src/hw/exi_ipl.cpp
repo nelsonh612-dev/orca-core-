@@ -12,6 +12,33 @@ bool IplRtcSram::load_rom(std::vector<u8> rom) {
     return true;
 }
 
+namespace exi_ipl {
+std::array<u8, kSramSize> default_sram(u8 language) {
+    std::array<u8, kSramSize> s{};
+    // 0x00 checksum, 0x02 inverse, 0x04 ead0, 0x08 ead1, 0x0C counter bias,
+    // 0x10 VI horizontal offset, 0x11 ntd, 0x12 language, 0x13 flags
+    s[0x12] = language;
+    s[0x13] = 0x20U | 0x08U | 0x04U; // kOobeDone | kStereo
+    const char a[] = "DOLPHINSLOTA", b[] = "DOLPHINSLOTB";
+    for (std::size_t i = 0; i < 12U; ++i) {
+        s[0x14U + i] = static_cast<u8>(a[i]);
+        s[0x20U + i] = static_cast<u8>(b[i]);
+    }
+    s[0x3A] = 0x6E; // flash ID checksums
+    s[0x3B] = 0x6D;
+    // FixSRAMChecksums: big-endian u16 words from the counter bias to the flags
+    u16 sum = 0, inv = 0;
+    for (std::size_t i = 0x0C; i < 0x14U; i += 2U) {
+        const auto w = static_cast<u16>((s[i] << 8) | s[i + 1U]);
+        sum = static_cast<u16>(sum + w);
+        inv = static_cast<u16>(inv + static_cast<u16>(~w));
+    }
+    s[0] = static_cast<u8>(sum >> 8); s[1] = static_cast<u8>(sum);
+    s[2] = static_cast<u8>(inv >> 8); s[3] = static_cast<u8>(inv);
+    return s;
+}
+} // namespace exi_ipl
+
 void IplRtcSram::set_rtc(u32 seconds) {
     rtc_base_ = seconds;
     rtc_base_cycle_ = scheduler_.now();

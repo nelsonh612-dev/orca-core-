@@ -1,8 +1,68 @@
 #include "orca/hw/exi_memcard.hpp"
 
+#include <algorithm>
+
 #include <cstdio>
 
 namespace orca::hw {
+
+namespace memcard {
+namespace {
+void put16(std::vector<u8>& d, std::size_t o, u16 v) { d[o] = static_cast<u8>(v >> 8); d[o + 1U] = static_cast<u8>(v); }
+// Dolphin CalculateMemcardChecksums: sum and inverted sum of big-endian u16
+// words; 0xFFFF is stored as 0.
+void checksums(std::vector<u8>& d, std::size_t from, std::size_t to, std::size_t at) {
+    u16 sum = 0, inv = 0;
+    for (std::size_t i = from; i < to; i += 2U) {
+        const auto w = static_cast<u16>((d[i] << 8) | d[i + 1U]);
+        sum = static_cast<u16>(sum + w);
+        inv = static_cast<u16>(inv + static_cast<u16>(w ^ 0xFFFFU));
+    }
+    put16(d, at, sum == 0xFFFFU ? 0U : sum);
+    put16(d, at + 2U, inv == 0xFFFFU ? 0U : inv);
+}
+} // namespace
+
+void format(std::vector<u8>& image, const std::array<u8, 12>& flash_id, u32 size_mbit, bool shift_jis, u32 rtc_bias,
+            u32 language, u64 format_time) {
+    constexpr std::size_t B = kSectorSize;
+    std::fill(image.begin(), image.begin() + static_cast<std::ptrdiff_t>(5U * B), u8{0xFF});
+    // header (block 0)
+    u64 rand = format_time;
+    for (std::size_t i = 0; i < 12U; ++i) {
+        rand = ((rand * 0x41C64E6DULL) + 0x3039ULL) >> 16U;
+        image[i] = static_cast<u8>(flash_id[i] + static_cast<u32>(rand));
+        rand = ((rand * 0x41C64E6DULL) + 0x3039ULL) >> 16U;
+        rand &= 0x7FFFU;
+    }
+    for (std::size_t i = 0; i < 8U; ++i) image[0x0CU + i] = static_cast<u8>(format_time >> (56U - 8U * i));
+    // m_sram_bias is a plain u32 in Dolphin's struct (host order); the SDK and the
+    // SRAM hold it big-endian, which is how it is written here
+    for (std::size_t i = 0; i < 4U; ++i) image[0x14U + i] = static_cast<u8>(rtc_bias >> (24U - 8U * i));
+    for (std::size_t i = 0; i < 4U; ++i) image[0x18U + i] = static_cast<u8>(language >> (24U - 8U * i));
+    for (std::size_t i = 0; i < 4U; ++i) image[0x1CU + i] = 0;            // DTV status
+    put16(image, 0x20U, 0);                                                // device ID (slot A)
+    put16(image, 0x22U, static_cast<u16>(size_mbit));
+    put16(image, 0x24U, shift_jis ? 1U : 0U);
+    checksums(image, 0x00U, 0x1FCU, 0x1FCU);
+    // directories (blocks 1, 2): entries 0xFF, update counter 0, checksums 0xF003 / 0
+    for (std::size_t blk = 1; blk <= 2U; ++blk) {
+        const std::size_t o = blk * B;
+        put16(image, o + 0x1FFAU, 0);
+        put16(image, o + 0x1FFCU, 0xF003U);
+        put16(image, o + 0x1FFEU, 0);
+    }
+    // block allocation maps (blocks 3, 4)
+    const auto free_blocks = static_cast<u16>(size_mbit * ((1024U * 1024U) / (B * 8U)) - 5U);
+    for (std::size_t blk = 3; blk <= 4U; ++blk) {
+        const std::size_t o = blk * B;
+        std::fill(image.begin() + static_cast<std::ptrdiff_t>(o), image.begin() + static_cast<std::ptrdiff_t>(o + B), u8{0});
+        put16(image, o + 6U, free_blocks);
+        put16(image, o + 8U, 4U);
+        checksums(image, o + 4U, o + B, o);
+    }
+}
+} // namespace memcard
 
 std::unique_ptr<MemoryCard> MemoryCard::create(core::Scheduler& scheduler, u64 cpu_hz, u32 size_mbit,
                                                std::vector<u8> image, std::string& error) {
@@ -27,6 +87,7 @@ MemoryCard::MemoryCard(core::Scheduler& scheduler, u64 cpu_hz, u32 mbit, std::ve
 
 void MemoryCard::command_done() {
     status_ = static_cast<u8>((status_ | memcard::STATUS_READY) & ~memcard::STATUS_BUSY);
+    interrupt_set_ = true; // Dolphin CmdDone: the line stays set until 0x89
     if (interrupt_switch_ != 0U && on_interrupt_) on_interrupt_();
 }
 
@@ -37,6 +98,10 @@ void MemoryCard::deselect() {
         dirty_ = true;
         status_ = static_cast<u8>((status_ | memcard::STATUS_BUSY) & ~memcard::STATUS_READY);
         scheduler_.schedule_in(memcard::kCommandDoneCycles, "memcard erase", [this](u64, u64) { command_done(); });
+    } else if (command_ == 0xF4 && position_ > 2U) { // chip erase (Dolphin: immediate, not BUSY)
+        std::fill(data_.begin(), data_.end(), u8{0xFF});
+        dirty_ = true;
+        status_ = static_cast<u8>(status_ & ~memcard::STATUS_BUSY);
     } else if (command_ == 0xF2 && position_ >= 5U) { // page program from the buffer
         u32 count = position_ - 5U;
         u32 i = 0;
@@ -53,20 +118,17 @@ void MemoryCard::deselect() {
 }
 
 bool MemoryCard::transfer(u8 in, u8& out, std::string& error) {
+    (void)error; // every command byte is accepted, as in Dolphin
     out = 0xFF;
     if (position_ == 0U) {
-        switch (in) {
-        case 0x00: case 0x52: case 0xF1: case 0xF2: case 0x83: case 0x81: break;
-        case 0x89: // clear status
+        if (in == 0x89) { // clear status (Dolphin: also drops the interrupt line)
             status_ = static_cast<u8>((status_ & ~(memcard::STATUS_PROGRAM_ERROR | memcard::STATUS_ERASE_ERROR)) |
                                       memcard::STATUS_READY);
-            break;
-        default: {
-            char buf[64];
-            std::snprintf(buf, sizeof buf, "command %02X is not implemented", in);
-            error = buf;
-            return false;
-        }
+            interrupt_set_ = false;
+            command_ = in;
+            position_ = 0; // Dolphin restarts at position 0 (and then counts this byte)
+            ++position_;
+            return true;
         }
         command_ = in;
         ++position_;
@@ -88,6 +150,10 @@ bool MemoryCard::transfer(u8 in, u8& out, std::string& error) {
         }
         break;
     case 0x83: out = status_; break;
+    case 0x85: // read ID: Dolphin m_card_id 0xC221
+        out = pos == 1U ? static_cast<u8>(kCardId >> 8U)
+                        : static_cast<u8>((pos & 1U) != 0U ? kCardId : (kCardId >> 8U));
+        break;
     case 0xF1:
         if (pos == 1U) address_ = static_cast<u32>(in) << 17;
         else if (pos == 2U) address_ |= static_cast<u32>(in) << 9;
@@ -102,7 +168,7 @@ bool MemoryCard::transfer(u8 in, u8& out, std::string& error) {
         else if (pos == 4U) address_ |= in & 0x7FU;
         else program_buffer_[(pos - 5U) & 0x7FU] = in;
         break;
-    default: break; // 0x89: further bytes return 0xFF
+    default: break; // 0x89, 0xF4 and commands Dolphin does not handle: 0xFF
     }
     ++position_;
     return true;
@@ -116,10 +182,6 @@ bool MemoryCard::write(std::span<const u8> bytes, std::string& error) {
 }
 
 bool MemoryCard::read(std::span<u8> bytes, std::string& error) {
-    if (position_ == 0U) {
-        error = "read before a command byte";
-        return false;
-    }
     for (u8& b : bytes)
         if (!transfer(0x00, b, error)) return false;
     return true;

@@ -609,7 +609,8 @@ bool System::press_console_button(bool power) {
     return stm_hook_->trigger(*ios_, power ? ios::kStmEventPower : ios::kStmEventReset, 0);
 }
 
-bool System::insert_memory_card(unsigned slot, u32 size_mbit, std::vector<u8> image, std::string& error) {
+bool System::insert_memory_card(unsigned slot, u32 size_mbit, std::vector<u8> image, std::string& error,
+                                bool hotplug) {
     if (slot > 1U) { error = "memory card slot must be 0 (A) or 1 (B)"; return false; }
     if (cards_[slot]) { error = "that slot already has a card"; return false; }
     auto card = hw::MemoryCard::create(scheduler_, clocks_.cpu_hz, size_mbit, std::move(image), error);
@@ -617,7 +618,7 @@ bool System::insert_memory_card(unsigned slot, u32 size_mbit, std::vector<u8> im
     card->set_interrupt_callback([this, slot] { exi_->set_device_interrupt(slot); });
     if (!exi_->attach(slot, 0, *card)) { error = "EXI slot is occupied"; return false; }
     cards_[slot] = std::move(card);
-    exi_->notify_slot_change(slot); // EXTINT
+    if (hotplug) exi_->notify_slot_change(slot); // EXTINT
     return true;
 }
 
