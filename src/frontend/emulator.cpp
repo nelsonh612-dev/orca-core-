@@ -1,4 +1,6 @@
 #include "orca/frontend/emulator.hpp"
+#include <filesystem>
+#include <ctime>
 
 #include "orca/video/xfb.hpp"
 
@@ -20,7 +22,81 @@ constexpr std::size_t kMaxAudio = 48000U * 2U / 2U; // half a second of stereo s
 } // namespace
 
 Emulator::Emulator(Settings settings) : settings_(std::move(settings)) {}
-Emulator::~Emulator() = default;
+Emulator::~Emulator() { flush_memory_cards(); }
+
+namespace {
+// Seconds since 2000-01-01 in local time (Dolphin: GetLocalTimeSinceJan1970 - GC_EPOCH).
+u32 local_seconds_since_2000() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{}, utc{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+    gmtime_s(&utc, &now);
+#else
+    localtime_r(&now, &local);
+    gmtime_r(&now, &utc);
+#endif
+    local.tm_isdst = 0;
+    utc.tm_isdst = 0;
+    const auto offset = static_cast<long long>(std::difftime(std::mktime(&local), std::mktime(&utc)));
+    return static_cast<u32>(static_cast<long long>(now) + offset - 946684800LL);
+}
+} // namespace
+
+// Dolphin's default slot A device: a memory card formatted with the SRAM's flash
+// ID for slot A, its counter bias and language (EXI.cpp, GCMemcard::Format).
+bool Emulator::insert_default_memory_card(std::string& error) {
+    const u32 mbit = hw::memcard::kMbit2043;
+    std::vector<u8> image;
+    if (!settings_.memcard_dir.empty() && game_id_.size() >= 4U) {
+        const char r = game_id_[3];
+        const char* region = r == 'P' || r == 'D' || r == 'F' || r == 'S' || r == 'I' || r == 'X' || r == 'Y' ? "EUR"
+                             : r == 'J' ? "JAP" : "USA";
+        std::error_code ec;
+        std::filesystem::create_directories(settings_.memcard_dir, ec);
+        memcard_path_ = settings_.memcard_dir + "/MemoryCardA." + region + ".raw";
+        std::ifstream in(memcard_path_, std::ios::binary);
+        if (in) image.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (!image.empty() && image.size() != static_cast<std::size_t>(mbit) * hw::memcard::kBytesPerMbit) {
+            error = "memory card file " + memcard_path_ + " does not hold a 2043-block card";
+            return false;
+        }
+    }
+    const bool fresh = image.empty();
+    if (fresh) {
+        image.assign(static_cast<std::size_t>(mbit) * hw::memcard::kBytesPerMbit, 0xFF);
+        const auto& sram = sys_->ipl().sram();
+        std::array<u8, 12> flash_id{};
+        for (std::size_t i = 0; i < 12U; ++i) flash_id[i] = sram[0x14U + i];
+        const u32 bias = (u32{sram[0x0C]} << 24) | (u32{sram[0x0D]} << 16) | (u32{sram[0x0E]} << 8) | sram[0x0F];
+        const bool shift_jis = game_id_.size() >= 4U && game_id_[3] == 'J';
+        hw::memcard::format(image, flash_id, mbit, shift_jis, bias, sram[0x12], local_seconds_since_2000());
+    }
+    if (!sys_->insert_memory_card(0, mbit, std::move(image), error, false)) return false;
+    if (fresh && !memcard_path_.empty()) {
+        if (auto* c = sys_->memory_card(0)) {
+            // written now so the card the game sees is the one kept
+            std::ofstream out(memcard_path_, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(c->image().data()), static_cast<std::streamsize>(c->image().size()));
+        }
+    }
+    return true;
+}
+
+void Emulator::flush_memory_cards() {
+    if (!sys_ || memcard_path_.empty()) return;
+    hw::MemoryCard* c = sys_->memory_card(0);
+    if (c == nullptr || !c->dirty()) return;
+    const std::string tmp = memcard_path_ + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(c->image().data()), static_cast<std::streamsize>(c->image().size()));
+        if (!out) return; // kept dirty: tried again later
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, memcard_path_, ec);
+    if (!ec) c->clear_dirty();
+}
 
 u64 Emulator::cpu_hz() const noexcept { return sys_ ? sys_->clocks().cpu_hz : 0; }
 
@@ -59,6 +135,10 @@ bool Emulator::make_system(bool wii, std::string& error) {
         if (!settings_.wii_key_file.empty() && !disc::load_wii_key_file(settings_.wii_key_file, cfg.wii_keys, 0, error)) return false;
     }
     sys_ = std::make_unique<system::System>(cfg);
+    // Dolphin's IPL device: the SRAM language from the settings, the RTC at the
+    // host's local time (GetEmulatedTime with GC_EPOCH)
+    sys_->ipl().set_sram(hw::exi_ipl::default_sram(settings_.gc_language));
+    sys_->ipl().set_rtc(local_seconds_since_2000());
     if (roms && !(sys_->dsp().core().load_irom(irom) && sys_->dsp().core().load_coef(coef))) {
         error = "DSP: the ROM dumps were rejected";
         sys_.reset();
@@ -92,6 +172,8 @@ bool Emulator::load_disc(std::unique_ptr<disc::DiscReader> file, std::string& er
     if (!wii && word(0x1C) != disc::kGameCubeMagic) { error = "not a GameCube or Wii disc image (no magic word)"; return false; }
     if (!make_system(wii, error)) return false;
     game_id_.assign(reinterpret_cast<const char*>(id.data()), 6);
+    memcard_path_.clear();
+    if (!wii && !insert_default_memory_card(error)) { sys_.reset(); return false; }
     sys_->insert_disc(std::move(d));
     if (!(wii ? sys_->boot_wii_disc(error) : sys_->boot_disc(error))) { sys_.reset(); return false; }
     return true;
@@ -190,7 +272,13 @@ bool Emulator::run_frame() {
         if (r.cycles == 0U) { error_ = "no progress"; return false; }
         if (halted_by_guest()) return false;
     }
-    if (field_seen_) (void)capture_frame();
+    if (field_seen_) {
+        (void)capture_frame();
+        if (++fields_since_flush_ >= 300U) { // about every 5 s of emulated video
+            fields_since_flush_ = 0;
+            flush_memory_cards();
+        }
+    }
     return true;
 }
 

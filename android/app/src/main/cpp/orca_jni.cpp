@@ -332,7 +332,10 @@ JNIEXPORT jlong JNICALL Java_org_orca_emu_NativeLib_create(JNIEnv* env, jclass, 
     s.nand_dir = str(env, nand_dir);
     s.wii_key_file = str(env, key_file);
     // the app's files directory (the NAND's parent) is one of OrcaIOSC's automatic key places
-    if (const auto slash = s.nand_dir.find_last_of('/'); slash != std::string::npos) s.key_dirs.push_back(s.nand_dir.substr(0, slash));
+    if (const auto slash = s.nand_dir.find_last_of('/'); slash != std::string::npos) {
+        s.key_dirs.push_back(s.nand_dir.substr(0, slash));
+        s.memcard_dir = s.nand_dir.substr(0, slash) + "/GC"; // Dolphin's GC user folder
+    }
     s.dsp_irom_file = str(env, dsp_rom);
     s.dsp_coef_file = str(env, dsp_coef);
     switch (region) {

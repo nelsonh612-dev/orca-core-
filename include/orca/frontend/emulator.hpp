@@ -48,6 +48,12 @@ struct Settings {
     // files (besides $ORCA_WII_KEYS, $ORCA_KEYS_DIR and ~/.config/orca).
     std::vector<std::string> key_dirs;
     ios::NandSetup new_nand;   // used when the NAND has no SYSCONF yet
+    // GameCube: directory of the memory card files (Dolphin's GC user folder). A
+    // GameCube game gets a formatted 2043-block card in slot A, as Dolphin's
+    // default; MemoryCardA.<USA|EUR|JAP>.raw there keeps it between runs (empty:
+    // the card lives only in memory).
+    std::string memcard_dir;
+    u8 gc_language{0};         // SRAM language (Dolphin MAIN_GC_LANGUAGE, 0 = English)
 };
 
 struct Frame {
@@ -109,6 +115,8 @@ public:
 private:
     bool make_system(bool wii, std::string& error);
     bool decode_field();
+    bool insert_default_memory_card(std::string& error);
+    void flush_memory_cards();
 
     Settings settings_;
     std::unique_ptr<system::System> sys_;
@@ -148,6 +156,8 @@ private:
     // VI fields seen by run_frame, fields captured, and why the last capture failed
     u64 fields_seen_{0}, captured_{0};
     bool field_bottom_{false};
+    std::string memcard_path_;
+    u64 fields_since_flush_{0};
     std::string capture_failure_;
     std::string error_;
     std::mutex audio_mutex_;

@@ -2,6 +2,7 @@
 // real apploader (compiled with clang) on synthetic GameCube discs.
 #include "orca/disc/blob.hpp"
 #include "orca/disc/disc_image.hpp"
+#include "orca/frontend/emulator.hpp"
 #include "orca/hw/disc_interface.hpp"
 #include "orca/hw/mmio_splitter.hpp"
 #include "orca/system/system.hpp"
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -545,6 +547,47 @@ TEST_CASE(cpu_stop_reason_names_the_device) {
     CHECK(why.find("DI") != std::string::npos);
     CHECK(why.find("command 0x00 not implemented") != std::string::npos);
 }
+
+// Dolphin's default slot A: a GameCube game finds a formatted 2043-block card
+// (flash ID from the default SRAM), kept in MemoryCardA.<region>.raw.
+#ifdef ORCA_PROGRAMS_DIR
+TEST_CASE(frontend_gamecube_game_gets_a_formatted_memory_card) {
+    const auto app = read_file(ORCA_PROGRAMS_DIR "/apploader.bin");
+    const auto dol = read_file(ORCA_PROGRAMS_DIR "/hardware_suite.dol");
+    const auto dir = std::filesystem::temp_directory_path() / "orca_test_memcards";
+    std::filesystem::remove_all(dir);
+    frontend::Settings s;
+    s.jit = false;
+    s.memcard_dir = dir.string();
+    std::vector<u8> header;
+    {
+        frontend::Emulator emu(s);
+        std::string error;
+        auto image = build_disc(app, dol);
+        image[3] = 'E'; // ORCE01: USA
+        CHECK(emu.load_disc(std::make_unique<disc::MemoryDisc>(image), error));
+        hw::MemoryCard* card = emu.system() ? emu.system()->memory_card(0) : nullptr;
+        CHECK(card != nullptr);
+        if (card == nullptr) return;
+        CHECK_EQ(card->image().size(), 128U * hw::memcard::kBytesPerMbit);
+        CHECK_EQ(card->image()[0x23], 128U);              // size in Mbit
+        CHECK_EQ(card->image()[0x2000 + 0x1FFC], 0xF0U); // empty directory checksum 0xF003
+        header.assign(card->image().begin(), card->image().begin() + 0x200);
+        CHECK(std::filesystem::exists(dir / "MemoryCardA.USA.raw"));
+    }
+    {
+        frontend::Emulator emu(s); // the same card again
+        std::string error;
+        auto image = build_disc(app, dol);
+        image[3] = 'E';
+        CHECK(emu.load_disc(std::make_unique<disc::MemoryDisc>(image), error));
+        hw::MemoryCard* card = emu.system() ? emu.system()->memory_card(0) : nullptr;
+        CHECK(card != nullptr);
+        if (card != nullptr) CHECK(std::equal(header.begin(), header.end(), card->image().begin()));
+    }
+    std::filesystem::remove_all(dir);
+}
+#endif
 
 // ------------------------------------------------------------ HLE disc boot
 #ifdef ORCA_PROGRAMS_DIR
