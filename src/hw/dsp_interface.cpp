@@ -139,7 +139,9 @@ bool DspInterface::write16(u32 offset, u16 v) {
     case dsp::DSPMBL: core_.cpu_write_cmb_low(v); return true; // mail ready for the DSP
     case dsp::CPUMBH: case dsp::CPUMBL: return fail("DSP: the CPU mailbox is read-only");
     case dsp::CSR: {
-        const u16 rw = dsp::CSR_HALT | dsp::CSR_AIDINTMASK | dsp::CSR_ARINTMASK | dsp::CSR_DSPINTMASK | dsp::CSR_BIT11;
+        // Dolphin DSPHLE::DSP_WriteControlRegister keeps the written DSPAssertInt (PIINT) bit
+        const u16 rw = static_cast<u16>(dsp::CSR_HALT | dsp::CSR_AIDINTMASK | dsp::CSR_ARINTMASK | dsp::CSR_DSPINTMASK |
+                                        dsp::CSR_BIT11 | (hle_ ? dsp::CSR_PIINT : 0U));
         const u16 w1c = dsp::CSR_AIDINT | dsp::CSR_ARINT | dsp::CSR_DSPINT;
         const bool init_cleared = (csr_ & dsp::CSR_BIT11) != 0U && (v & dsp::CSR_BIT11) == 0U;
         csr_ = static_cast<u16>((csr_ & ~rw) | (v & rw));
@@ -181,7 +183,8 @@ bool DspInterface::write16(u32 offset, u16 v) {
     case dsp::AR_MODE: return true; // read-only register: the write has no effect
     case dsp::AR_REFRESH: ar_refresh_ = static_cast<u16>(v & 0x07FFU); return true;
     case dsp::MMADDR_H: case dsp::MMADDR_L: case dsp::ARADDR_H: case dsp::ARADDR_L: case dsp::CNT_H:
-        if (aram_busy()) return fail("DSP: ARAM DMA registers written during a transfer");
+        // plain registers (Dolphin: directly mapped with write masks), also while a
+        // transfer's completion is pending
         if (offset == dsp::MMADDR_H) mmaddr_ = (mmaddr_ & 0xFFFFU) | (static_cast<u32>(v & 0x03FFU) << 16);
         else if (offset == dsp::MMADDR_L) mmaddr_ = (mmaddr_ & 0xFFFF0000U) | (v & 0xFFE0U);
         else if (offset == dsp::ARADDR_H) araddr_ = (araddr_ & 0xFFFFU) | (static_cast<u32>(v & 0x03FFU) << 16);
@@ -189,7 +192,6 @@ bool DspInterface::write16(u32 offset, u16 v) {
         else cnt_ = (cnt_ & 0xFFFFU) | (static_cast<u32>(v & 0x83FFU) << 16);
         return true;
     case dsp::CNT_L:
-        if (aram_busy()) return fail("DSP: ARAM DMA registers written during a transfer");
         cnt_ = (cnt_ & 0xFFFF0000U) | (v & 0xFFE0U);
         return start_aram_dma();
     case dsp::AIDMA_H: aidma_h_ = static_cast<u16>(v & (wii_ ? 0x1FFFU : 0x03FFU)); return true;
@@ -243,54 +245,51 @@ void DspInterface::audio_block() {
     });
 }
 
+// Dolphin DSPManager::Do_ARAM_DMA: the data moves when CNT_L is written (both
+// addresses advance, the count drops to 0, the direction bit stays) and DMABUSY
+// (DMAState) is set; (count / 32) * 246 cycles later it clears and ARINT is
+// raised (CompleteARAM). Addresses are taken modulo 64 MiB. GameCube: an AR
+// address inside the 16 MiB of ARAM is indexed with its size mask; above it the
+// high-speed port, with nothing attached here. Wii: the "ARAM" is MEM2.
 bool DspInterface::start_aram_dma() {
     char buf[160];
     const u32 len = cnt_ & 0x7FFFFFE0U;
-    if (len == 0U) return fail("DSP: ARAM DMA with length 0 (behaviour undocumented)");
-    if (wii_) {
-        // Wii: no ARAM chip; the "ARAM" side of this DMA is MEM2 (Dolphin's wii_mode:
-        // the ARAM pointer is the 64 MiB EXRAM). AR address = offset into MEM2.
-        if (!bus_.is_ram(dsp::kWiiAramBase + araddr_, len)) {
-            std::snprintf(buf, sizeof buf, "DSP: ARAM DMA range %08X+%X is outside MEM2 (Wii)", araddr_, len);
-            return fail(buf);
-        }
-    }
-    // GameCube: an AR address at or above the 16 MiB of ARAM goes to the high-speed
-    // port (HSP) under the console, where nothing is attached here; one that starts
-    // inside ARAM and runs past its end wraps within it (Dolphin DSP.cpp: the AR
-    // address is mirrored every 64 MiB, ARAM is indexed with its size mask, and an
-    // address past the ARAM size goes to the HSP device, the null one by default).
-    if (!bus_.is_ram(mmaddr_, len)) {
+    mmaddr_ &= 0x03FFFFFFU;
+    araddr_ &= 0x03FFFFFFU;
+    if (len != 0U && !bus_.is_ram(mmaddr_, len)) {
         std::snprintf(buf, sizeof buf, "DSP: ARAM DMA main-memory range %08X+%X is not RAM", mmaddr_, len);
         return fail(buf);
     }
-    csr_ |= dsp::CSR_DMABUSY;
-    scheduler_.schedule_in(aram_cycles_per_unit_ * (len / 32U), "ARAM DMA", [this](u64, u64) { complete_aram_dma(); });
-    return true;
-}
-
-void DspInterface::complete_aram_dma() {
-    const u32 len = cnt_ & 0x7FFFFFE0U;
-    if (wii_) {
-        std::vector<u8> data(len);
-        const bool to_main = (cnt_ & dsp::kCntToMain) != 0U;
-        const u32 ar = dsp::kWiiAramBase + araddr_;
-        (void)bus_.dma_read(to_main ? ar : mmaddr_, data);
-        (void)bus_.dma_write(to_main ? mmaddr_ : ar, data);
-        if (!to_main && (ar_size_ & 0xFU) == 4U) // same mirroring of the low 4 MiB as on GameCube
-            for (u32 off = 0; off < len; off += 32U)
-                if (araddr_ + off < 0x400000U)
-                    (void)bus_.dma_write(ar + off + 0x400000U, std::span<const u8>(data.data() + off, 32U));
-    } else if (araddr_ >= aram_.size()) {
+    const bool to_main = (cnt_ & dsp::kCntToMain) != 0U;
+    if (len != 0U && wii_) {
+        const u32 mask = dsp::kWiiAramSize - 1U;
+        if (!bus_.is_ram(dsp::kWiiAramBase, dsp::kWiiAramSize)) {
+            std::snprintf(buf, sizeof buf, "DSP: ARAM DMA range %08X+%X is outside MEM2 (Wii)", araddr_, len);
+            return fail(buf);
+        }
+        std::array<u8, 32> chunk{};
+        for (u32 off = 0; off < len; off += 32U) {
+            const u32 ar = dsp::kWiiAramBase + ((araddr_ + off) & mask);
+            if (to_main) {
+                (void)bus_.dma_read(ar, chunk);
+                (void)bus_.dma_write(mmaddr_ + off, chunk);
+            } else {
+                (void)bus_.dma_read(mmaddr_ + off, chunk);
+                (void)bus_.dma_write(ar, chunk);
+                if ((ar_size_ & 0xFU) == 4U && araddr_ + off < 0x400000U) // same mirroring as on GameCube
+                    (void)bus_.dma_write(dsp::kWiiAramBase + ((araddr_ + off + 0x400000U) & mask), chunk);
+            }
+        }
+    } else if (len != 0U && araddr_ >= aram_.size()) {
         // Expansion (HSP) port with no device: a write is not stored anywhere and a
         // read drives no data, so main memory keeps what it held (Dolphin's null HSP
         // device). The SDK's ARAM size check (ARCheckSize) probes here.
         ++hsp_empty_transfers_;
-    } else if ((cnt_ & dsp::kCntToMain) != 0U) {
+    } else if (len != 0U && to_main) {
         std::vector<u8> data(len);
         for (u32 i = 0; i < len; ++i) data[i] = aram_[(araddr_ + i) & (dsp::kAramSize - 1U)];
         (void)bus_.dma_write(mmaddr_, data);
-    } else {
+    } else if (len != 0U) {
         std::vector<u8> data(len);
         (void)bus_.dma_read(mmaddr_, data);
         for (u32 i = 0; i < len; ++i) aram_[(araddr_ + i) & (dsp::kAramSize - 1U)] = data[i];
@@ -303,9 +302,15 @@ void DspInterface::complete_aram_dma() {
             }
         }
     }
-    mmaddr_ += len;
-    araddr_ = (araddr_ + len) & 0x03FFFFFFU; // the register holds 26 bits
-    cnt_ &= dsp::kCntToMain; // count reaches 0; the direction bit is kept (model)
+    mmaddr_ = (mmaddr_ + len) & 0x03FFFFFFU;
+    araddr_ = (araddr_ + len) & 0x03FFFFFFU;
+    cnt_ &= dsp::kCntToMain;
+    csr_ |= dsp::CSR_DMABUSY;
+    scheduler_.schedule_in(aram_cycles_per_unit_ * (len / 32U), "ARAM DMA", [this](u64, u64) { complete_aram_dma(); });
+    return true;
+}
+
+void DspInterface::complete_aram_dma() {
     csr_ = static_cast<u16>((csr_ & ~dsp::CSR_DMABUSY) | dsp::CSR_ARINT);
     update_interrupt();
 }

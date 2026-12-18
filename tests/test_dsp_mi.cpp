@@ -219,8 +219,9 @@ TEST_CASE(aram_dma_both_directions_with_register_updates) {
     CHECK(t.dsp.aram_busy());
     CHECK_EQ(t.dr(hw::dsp::CSR) & hw::dsp::CSR_DMABUSY, hw::dsp::CSR_DMABUSY);
     CHECK(!t.cause(pi::CAUSE_DSP));
-    CHECK(!t.dw(hw::dsp::MMADDR_L, 0)); // registers locked while busy
-    t.settle();
+    CHECK_EQ(t.dsp.aram()[0x400000], 0xA0U);   // Dolphin: the data moves at once...
+    CHECK_EQ(t.dr(hw::dsp::CNT_L), 0U);
+    t.settle();                                // ...ARINT and the end of DMABUSY come later
     CHECK(!t.dsp.aram_busy());
     CHECK(t.cause(pi::CAUSE_DSP));
     CHECK_EQ(t.dr(hw::dsp::CSR) & hw::dsp::CSR_ARINT, hw::dsp::CSR_ARINT);
@@ -253,11 +254,13 @@ TEST_CASE(aram_dma_alignment_timing_and_errors) {
     CHECK_EQ(t.dr(hw::dsp::MMADDR_L), 0x1220U);
     CHECK(t.dw(hw::dsp::ARADDR_L, 0x001F));
     CHECK_EQ(t.dr(hw::dsp::ARADDR_L), 0U);
-    // length 0
+    // length 0: nothing moves, ARINT at once (Dolphin: 0 * 246 cycles)
     CHECK(t.dw(hw::dsp::CNT_H, 0));
-    CHECK(!t.dw(hw::dsp::CNT_L, 0x001F));
-    CHECK(t.dsp.mmio_error().find("length 0") != std::string::npos);
+    CHECK(t.dw(hw::dsp::CNT_L, 0x001F));
+    CHECK(t.dsp.aram_busy());
+    t.settle();
     CHECK(!t.dsp.aram_busy());
+    CHECK_EQ(t.dr(hw::dsp::CSR) & hw::dsp::CSR_ARINT, hw::dsp::CSR_ARINT);
     // outside RAM
     CHECK(t.dw32(hw::dsp::ARADDR_H, 0));
     CHECK(t.dw32(hw::dsp::MMADDR_H, 0x017FFFE0U));
@@ -277,9 +280,11 @@ TEST_CASE(aram_dma_alignment_timing_and_errors) {
     DspInterface wii{bus2, s2, pi2, false};
     CHECK(wii.aram().empty());
     CHECK(wii.mmio_write(hw::dsp::CNT_H, 2, 0));
-    CHECK(!wii.mmio_write(hw::dsp::CNT_L, 2, 0x20)); // no MEM2 mapped in this rig yet
-    CHECK(wii.mmio_error().find("outside MEM2") != std::string::npos);
+    CHECK(!wii.mmio_write(hw::dsp::CNT_L, 2, 0x20)); // nothing mapped in this rig yet
+    CHECK(wii.mmio_error().find("not RAM") != std::string::npos);
     CHECK(bus2.map_ram("MEM1", 0, 0x01800000U));
+    CHECK(!wii.mmio_write(hw::dsp::CNT_L, 2, 0x20)); // MEM1 but no MEM2
+    CHECK(wii.mmio_error().find("outside MEM2") != std::string::npos);
     CHECK(bus2.map_ram("MEM2", 0x10000000U, 0x04000000U));
     for (u32 i = 0; i < 0x40; i += 4) CHECK(bus2.write32(0x2000 + i, 0xA0B0C000U + i) == mem::BusStatus::Ok);
     const auto ww = [&](u32 reg, u32 v32) { // a 32-bit pair write (H, L)
