@@ -714,19 +714,19 @@ TEST_CASE(dsp_accelerator_pcm_formats) {
     CHECK(g2.run({SI(ifx::FORMAT), 0x002A, SI(ifx::GAIN), 0x4000, SI(ifx::ACEAH), 0, SI(ifx::ACEAL), 0x0100,
                   SI(ifx::ACCAH), 0, SI(ifx::ACCAL), 0x0010, LR(AX0L), ifx::ACDSAMP, HALT}));
     CHECK_EQ(g2.s().ax_l[0], 0x1000U);
-    // gain scale 3 is a host stop
+    // gain scale 3: Dolphin leaves the shift at 0 (x * GAIN)
     Rig x;
-    x.load({SI(ifx::FORMAT), 0x003A, LR(AX0L), ifx::ACDSAMP, HALT});
-    x.dsp.reset(0);
-    x.dsp.set_halted(false);
-    x.dsp.run(10);
-    CHECK(x.dsp.failed());
-    CHECK(x.dsp.error().find("gain scale 3") != std::string::npos);
+    x.host.aram[0x20] = 0x00; x.host.aram[0x21] = 0x03;
+    CHECK(x.run({SI(ifx::FORMAT), 0x003A, SI(ifx::GAIN), 0x0002, SI(ifx::ACEAH), 0, SI(ifx::ACEAL), 0x0100,
+                 SI(ifx::ACCAH), 0, SI(ifx::ACCAL), 0x0010, LR(AX0L), ifx::ACDSAMP, HALT}));
+    CHECK(!x.dsp.failed());
+    CHECK_EQ(x.s().ax_l[0], 0x0006U);
 }
 
 TEST_CASE(dsp_accelerator_raw_reads_writes_and_overflow) {
     Rig t;
     t.load({0x029F, 0x0050}, 0x0006); // ACRROV vector
+    t.load({0x02FF}, 0x0008);         // ACRWOV vector: return (every raw write raises it)
     t.load({LRI(AC1M), 0x00BB, 0x02FF}, 0x0050);
     CHECK(run_main(t, {SI(ifx::FORMAT), 0x0002, SI(ifx::ACSAH), 0, SI(ifx::ACSAL), 0x0008,
                        SI(ifx::ACEAH), 0xFFFF, SI(ifx::ACEAL), 0xFFFF,
@@ -759,24 +759,25 @@ TEST_CASE(dsp_accelerator_raw_reads_writes_and_overflow) {
     CHECK(v.run({SI(ifx::ACCAH), 0, SI(ifx::ACCAL), 0x0010, SI(ifx::ACDRAW), 0x5555, LR(AX0L), ifx::ACCAL, HALT}));
     CHECK_EQ(v.host.aram[0x20], 0x00U);
     CHECK_EQ(v.s().ax_l[0], 0x0010U);
-    // raw write overflow: writing at ACEA reloads ACSA with bit 31 kept (ACRWOV), so writing goes on
+    // Dolphin WriteRaw: no end address check; each write goes up by one and raises ACRWOV
     Rig z;
     CHECK(z.run({SI(ifx::FORMAT), 0x0002, SI(ifx::ACSAH), 0, SI(ifx::ACSAL), 0x0008, SI(ifx::ACEAH), 0, SI(ifx::ACEAL), 0x0011,
                  SI(ifx::ACCAH), 0x8000, SI(ifx::ACCAL), 0x0010, SI(ifx::ACDRAW), 0x1111, SI(ifx::ACDRAW), 0x2222,
                  SI(ifx::ACDRAW), 0x3333, LR(AX0L), ifx::ACCAH, LR(AX0H), ifx::ACCAL, HALT}));
     CHECK_EQ(z.host.aram[0x22], 0x22U);
-    CHECK_EQ(z.host.aram[0x10], 0x33U); // third write landed at ACSA (word 8)
+    CHECK_EQ(z.host.aram[0x24], 0x33U);
+    CHECK_EQ(z.host.aram[0x10], 0x00U);
     CHECK_EQ(z.s().ax_l[0], 0x8000U);
-    CHECK_EQ(z.s().ax_h[0], 0x0009U);
+    CHECK_EQ(z.s().ax_h[0], 0x0013U);
     CHECK_EQ(z.dsp.pending_exceptions() & (1U << 4), 1U << 4);
-    // FORMAT size 3 and missing ARAM are host stops
+    // FORMAT size 3: reads 0 and the address steps within its group of 4 (Dolphin)
     Rig w;
-    w.load({SI(ifx::FORMAT), 0x0003, LR(AC0M), ifx::ACDRAW, HALT});
-    w.dsp.reset(0);
-    w.dsp.set_halted(false);
-    w.dsp.run(10);
-    CHECK(w.dsp.failed());
-    CHECK(w.dsp.error().find("size 3") != std::string::npos);
+    CHECK(w.run({SI(ifx::FORMAT), 0x0003, SI(ifx::ACEAH), 0, SI(ifx::ACEAL), 0x0FFF, SI(ifx::ACCAH), 0, SI(ifx::ACCAL), 0x0013,
+                 LR(AC0M), ifx::ACDRAW, LR(AX0L), ifx::ACCAL, HALT}));
+    CHECK(!w.dsp.failed());
+    CHECK_EQ(w.s().ac_m[0], 0U);
+    CHECK_EQ(w.s().ax_l[0], 0x0010U);
+    // a host without ARAM is a host stop (the test host; the system's never fails)
     Rig y;
     y.host.aram.clear();
     y.load({SI(ifx::FORMAT), 0, LR(AC0M), ifx::ACDSAMP, HALT});
@@ -804,8 +805,11 @@ TEST_CASE(dsp_accelerator_reads_the_system_aram) {
     for (std::size_t i = 0; i < std::size(prog); ++i) wc.iram()[i] = prog[i];
     wc.reset(0);
     wc.set_halted(false);
+    // Wii (Dolphin ReadARAM): without bit 28 the accelerator reads MEM1
+    CHECK(wii.bus().write8(0x1001U, 0x70) == mem::BusStatus::Ok);
     wc.run(100);
-    CHECK(wc.failed()); // Wii has no ARAM; what the accelerator reads there is not documented
+    CHECK(!wc.failed());
+    CHECK_EQ(wc.state().ac_m[0], 7U);
 }
 
 // ------------------------------------------------------------------ IFX: mailboxes, DMA, IRQ
@@ -878,7 +882,6 @@ TEST_CASE(dsp_undocumented_behaviour_stops_clearly) {
         {{LR(AC0M), 0x1000, HALT}, "COEF"},
         {{SR(AC0M), 0x1000, HALT}, "read-only"},
         {{LR(AC0M), 0x2000, HALT}, "data memory address 2000"},
-        {{SI(ifx::FORMAT), 0x0003, LR(AC0M), ifx::ACDSAMP, HALT}, "size 3"},
         {{LR(AC0M), 0xFF00, HALT}, "IFX register FF00"},
         {{0x02DF}, "underflow"},
         {{0x1002, 0x0080, 0x0001, HALT}, "2-word"},

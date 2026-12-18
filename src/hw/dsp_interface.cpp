@@ -1,6 +1,7 @@
 #include "orca/hw/dsp_interface.hpp"
 #include "orca/core/host_timer.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 
@@ -27,14 +28,23 @@ bool DspInterface::dsp_dma_write(u32 pa, std::span<const u8> in) {
 }
 
 bool DspInterface::dsp_aram_read8(u32 a, u8& v) {
-    if (a >= aram_.size()) return false; // also covers Wii (no ARAM)
-    v = aram_[a];
+    // Dolphin DSPManager::ReadARAM: GameCube ARAM wraps at its size; on Wii bit 28
+    // selects MEM2 (64 MiB mask), otherwise MEM1 (RAM mask 32 MiB; an address with
+    // no RAM reads 0, as Memory::Read_U8 does there).
+    if (!wii_) { v = aram_[a & (static_cast<u32>(aram_.size()) - 1U)]; return true; }
+    const u32 pa = (a & 0x10000000U) != 0U ? 0x10000000U + (a & (dsp::kWiiAramSize - 1U)) : (a & 0x01FFFFFFU);
+    std::array<u8, 1> b{};
+    v = bus_.dma_read(pa, b) == mem::BusStatus::Ok ? b[0] : 0U;
     return true;
 }
 bool DspInterface::dsp_aram_write16(u32 a, u16 v) {
-    if (aram_.size() < 2U || a > aram_.size() - 2U) return false;
-    aram_[a] = static_cast<u8>(v >> 8);
-    aram_[a + 1U] = static_cast<u8>(v);
+    // Dolphin WriteARAM: ptr[address & mask] (Wii: MEM2), one byte at a time
+    const std::array<u8, 2> b{static_cast<u8>(v >> 8), static_cast<u8>(v)};
+    for (u32 i = 0; i < 2U; ++i) {
+        if (!wii_) { aram_[(a + i) & (static_cast<u32>(aram_.size()) - 1U)] = b[i]; continue; }
+        const std::array<u8, 1> one{b[i]};
+        (void)bus_.dma_write(0x10000000U + ((a + i) & (dsp::kWiiAramSize - 1U)), one);
+    }
     return true;
 }
 

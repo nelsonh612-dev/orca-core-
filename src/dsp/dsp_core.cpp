@@ -432,15 +432,17 @@ bool DspCore::acc_current_sample(u16& v) {
         if (!host_.dsp_aram_read8(ca * 2U, b0) || !host_.dsp_aram_read8(ca * 2U + 1U, b1)) break;
         v = static_cast<u16>((static_cast<u16>(b0) << 8) | b1);
         return true;
-    default:
-        return fail("accelerator FORMAT size 3 (the hardware returns garbage)");
+    default: // Dolphin: "produces garbage, but affects the current address" -> 0 here
+        v = 0;
+        return true;
     }
     return fail("accelerator ARAM read failed (no ARAM or out of range)");
 }
 
 bool DspCore::acc_read_raw(u16& v) {
     if (!acc_current_sample(v)) return false;
-    const u32 next = acc_ca() + 1U;
+    // Dolphin ReadRaw: size 3 steps only within the 4-address group
+    const u32 next = (format_ & 3U) != 3U ? acc_ca() + 1U : ((acc_ca() & ~3U) | ((acc_ca() + 1U) & 3U));
     if (next - 1U == acc_ea()) { // just read the end address: back to the start (ACRROV)
         acc_set_ca(acc_sa());
         exc_pending_ = static_cast<u8>(exc_pending_ | (1U << 3));
@@ -451,17 +453,15 @@ bool DspCore::acc_read_raw(u16& v) {
 }
 
 bool DspCore::acc_write_raw(u16 v) {
-    // "Writes require that the uppermost bit of the current address is set";
-    // without it the write is not accepted (no data written, ACCA unchanged).
+    // Dolphin WriteRaw: accepted only with the uppermost bit of the current address
+    // set; written as 16 bits at (address * 2), the address goes up by one and the
+    // raw-write exception (ACRWOV, 4) is raised on every write. Without the bit
+    // nothing happens.
     const u32 ca = acc_ca();
     if ((ca & 0x80000000U) == 0U) return true;
     if (!host_.dsp_aram_write16(ca * 2U, v)) return fail("accelerator ARAM write failed (no ARAM or out of range)");
-    if ((ca & 0x3FFFFFFFU) == acc_ea()) { // model: same end rule as raw reads (ACRWOV)
-        acc_set_ca(acc_sa() | 0x80000000U);
-        exc_pending_ = static_cast<u8>(exc_pending_ | (1U << 4));
-    } else {
-        acc_set_ca(ca + 1U);
-    }
+    acc_set_ca(ca + 1U);
+    exc_pending_ = static_cast<u8>(exc_pending_ | (1U << 4));
     return true;
 }
 
@@ -497,8 +497,8 @@ bool DspCore::acc_read_sample(u16& v) {
             step += 2U;
         }
     } else { // PCM: (GAIN * x >> g) + (A1*YN1 >> g) + (A2*YN2 >> g), truncated to 16 bits
-        if (gain_scale == 3U) return fail("accelerator gain scale 3 is not a valid setting");
-        const unsigned g = gain_scale == 0U ? 11U : (gain_scale == 1U ? 0U : 16U);
+        // Dolphin: 0 -> >> 11, 1 -> >> 0, 2 -> >> 16, 3 (undefined) -> >> 0
+        const unsigned g = gain_scale == 0U ? 11U : (gain_scale == 2U ? 16U : 0U);
         const s32 x = static_cast<s16>(raw);
         out = static_cast<s16>(static_cast<u16>(static_cast<u32>(((static_cast<s16>(gain_) * x) >> g) + ((c1 * y1) >> g) + ((c2 * y2) >> g))));
         if (decode != 1U) ca += 1U;
