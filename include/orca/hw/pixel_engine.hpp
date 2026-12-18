@@ -17,8 +17,9 @@
 //   0x10-0x16 bounding box, 0x18-0x2A quad counters as low/high halves (see
 //   gpu/pixel_stats.hpp), read only; they stop while a GPU backend that does
 //   not track them draws.
-// Errors (clear stop): 0x2C/0x2E EFB copy clocks (no model of the copy
-// timing), writes to read-only registers, accesses that are not 16/32 bits.
+//   0x2C/0x2E EFB copy clocks read 0 (Dolphin's backends never count them).
+// Writes to the read-only registers are ignored (Dolphin InvalidWrite).
+// Errors (clear stop): offsets with no register, accesses that are not 16/32 bits.
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/gpu/pixel_stats.hpp"

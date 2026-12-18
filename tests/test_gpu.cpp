@@ -370,8 +370,8 @@ TEST_CASE(gpu_pe_registers) {
     u64 v = 0;
     CHECK(t.pe.mmio_read(0x00, 4, v));
     CHECK_EQ(v, 0x11001102ULL);
-    CHECK(!t.pe.mmio_write(hw::pe::TOKEN, 2, 5));
-    CHECK(t.pe.mmio_error().find("read-only") != std::string::npos);
+    CHECK(t.pe.mmio_write(hw::pe::TOKEN, 2, 5));        // read only: ignored (Dolphin InvalidWrite)
+    CHECK_EQ(t.r(hw::pe::TOKEN), 0U);
     // Bounding box and quad counters (M018): readable, read-only
     t.pe.stats().bbox = {1, 2, 3, 4};
     t.pe.stats().quads[gpu::PixelStats::BlendInput] = 0x00012345U;
@@ -379,9 +379,11 @@ TEST_CASE(gpu_pe_registers) {
     CHECK_EQ(t.r(0x28), 0x2345U); CHECK_EQ(t.r(0x2A), 0x0001U);
     CHECK(t.pe.mmio_read(0x10, 4, v));
     CHECK_EQ(v, 0x00010002ULL);
-    CHECK(!t.pe.mmio_write(0x10, 2, 5));
-    CHECK(!t.pe.mmio_read(0x2C, 2, v)); // EFB copy clocks: no timing model
-    CHECK(t.pe.mmio_error().find("copy clock") != std::string::npos);
+    CHECK(t.pe.mmio_write(0x10, 2, 5));                 // read only: ignored
+    CHECK_EQ(t.r(0x10), 1U);
+    CHECK(t.pe.mmio_read(0x2C, 4, v));                  // EFB copy clocks: Dolphin's backends report 0
+    CHECK_EQ(v, 0U);
+    CHECK(!t.pe.mmio_write(0x30, 2, 0));                // no register
     t.pe.stats().tracked = false;       // a GPU backend that does not track them
     CHECK(!t.pe.mmio_read(0x10, 2, v));
     CHECK(t.pe.mmio_error().find("not tracked") != std::string::npos);
@@ -481,8 +483,12 @@ TEST_CASE(gpu_cp_register_masks) {
     CHECK_EQ(t.cpr(0x40), 0U); CHECK_EQ(t.cpr(0x5A), 0U); CHECK_EQ(t.cpr(0x64), 4U);
     u16 v = 0;
     CHECK(t.bus().read16(0x0C000062U, v) != mem::BusStatus::Ok);
-    CHECK(t.bus().write16(0x0C000000U, 1) != mem::BusStatus::Ok); // status is read only
-    CHECK(t.bus().write16(0x0C000040U, 1) != mem::BusStatus::Ok);
+    // read-only status and metric constants: writes ignored (Dolphin InvalidWrite)
+    CHECK(t.bus().write16(0x0C000000U, 1) == mem::BusStatus::Ok);
+    CHECK(t.bus().write16(0x0C000040U, 1) == mem::BusStatus::Ok);
+    CHECK(t.bus().write16(0x0C000064U, 1) == mem::BusStatus::Ok);
+    CHECK_EQ(t.cpr(0x40), 0U); CHECK_EQ(t.cpr(0x64), 4U);
+    CHECK(t.bus().write16(0x0C000062U, 1) != mem::BusStatus::Ok);  // not a register
     // reset status: idle, below watermark (lo wm 0, so not below)
     CHECK_EQ(t.cpr(hw::cp::STATUS), hw::cp::ST_READ_IDLE | hw::cp::ST_CMD_IDLE);
     // Wii keeps 13 high bits

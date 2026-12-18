@@ -306,7 +306,7 @@ TEST_CASE(di_interrupt_and_latency) {
     t.sched.advance_to(500);
     CHECK(!t.di.busy());
     CHECK(t.pi.line());                    // TCINT & TCINTMASK -> PI DI cause -> CPU line
-    CHECK_EQ(t.pi.causes(), hw::pi::CAUSE_DI);
+    CHECK_EQ(t.pi.causes() & hw::pi::CAUSE_DI, hw::pi::CAUSE_DI);
     t.w(0x00, hw::di::DISR_TCINTMASK | hw::di::DISR_TCINT); // ack, keep mask
     CHECK(!t.pi.line());
     CHECK_EQ(t.r(0x00), hw::di::DISR_TCINTMASK);

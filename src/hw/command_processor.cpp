@@ -77,7 +77,11 @@ bool CommandProcessor::write16(u32 offset, u16 v) {
     case cp::CLEAR: run_gpu(); return stopped() ? fail(stop_reason()) : true;
     case cp::PERF_SELECT: perf_select_ = static_cast<u16>(v & 0x7U); return true;
     case cp::UNK_0A: unk_0a_ = static_cast<u16>(v & 0xFFU); return true;
-    default: break;
+    case cp::STATUS: return true; // read only (Dolphin: InvalidWrite, ignored)
+    case 0x64: return true;       // CLKS_PER_VTX_OUT constant (Dolphin: InvalidWrite, ignored)
+    default:
+        if (offset >= 0x40U && offset <= 0x5AU && (offset & 1U) == 0U) return true; // XF/vertex-cache metric constants
+        break;
     }
     char b[80];
     std::snprintf(b, sizeof b, "CP: write to offset %02X (read-only or unimplemented)", offset);
@@ -99,6 +103,15 @@ bool CommandProcessor::mmio_write(u32 offset, unsigned size, u64 value) {
     if (size == 2U) return write16(offset, static_cast<u16>(value));
     if (size == 4U) return write16(offset, static_cast<u16>(value >> 16)) && write16(offset + 2U, static_cast<u16>(value));
     return fail("CP: only 16- and 32-bit accesses are implemented");
+}
+
+void CommandProcessor::reset_fifo() {
+    ctrl_ = 0x0010U;
+    perf_select_ = 0;
+    unk_0a_ = 0;
+    lo_wm_ = 0;
+    hi_wm_ = ((static_cast<u32>(hi_mask_) << 16) | 0xFFFFU) & ~31U;
+    update_status_and_interrupt();
 }
 
 void CommandProcessor::on_gather_burst() {

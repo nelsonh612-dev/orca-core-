@@ -61,27 +61,29 @@ bool ProcessorInterface::mmio_read(u32 offset, unsigned size, u64& value) {
 }
 
 bool ProcessorInterface::mmio_write(u32 offset, unsigned size, u64 value) {
-    if (size != 4U) return fail("only 32-bit writes are implemented");
+    if (size == 2U) return true; // Dolphin: InvalidWrite<u16> for the whole PI (ignored)
+    if (size != 4U) return fail("only 16/32-bit writes are implemented");
     const auto v = static_cast<u32>(value);
     switch (offset) {
-    case 0x00: // only the reset-switch cause is acknowledged by software
-        if ((v & pi::CAUSE_RSW) != 0U) lower(pi::CAUSE_RSW);
+    case 0x00: // Dolphin: the written bits are cleared (m_interrupt_cause &= ~val)
+        causes_ &= ~v;
+        update_line();
         return true;
     case 0x04: mask_ = v; update_line(); return true;
     case 0x0C: fifo_base_ = v & pi::FIFO_ADDR_MASK; return true;
     case 0x10: fifo_end_ = v & pi::FIFO_ADDR_MASK; return true;
     case 0x14: fifo_wp_ = v & (pi::FIFO_ADDR_MASK | pi::FIFO_WRAP); return true;
     case 0x18:
-        if ((v & 1U) != 0U) return fail("PI_FIFO_RESET (GXAbortFrame): resetting the gather pipe and CP FIFO is not implemented");
+        if ((v & 1U) != 0U && fifo_reset_) fifo_reset_();
         return true;
     case 0x1C: error_cause_ = v & 7U; return true;
-    case 0x20: return fail("PI_ERROR_ADDRESS (0x20) is read-only");
+    case 0x20: return true; // read-only (Dolphin: InvalidWrite, ignored)
     case 0x24:
-        if (gamecube_ && (v & 4U) == 0U) return fail("PI_RESET_CODE: drive reset (bit 2 = 0) is not implemented");
         reset_code_ = v;
+        if (gamecube_ && (v & 4U) == 0U && drive_reset_) drive_reset_();
         return true;
     case 0x28: unknown_ = v & 0x3FFU; return true;
-    case 0x2C: return fail("PI_FLIPPER_REV (0x2C) is read-only");
+    case 0x2C: return true; // read-only constant (Dolphin: InvalidWrite, ignored)
     case 0x30: bus_strength_ = v & 0x07FFFFFFU; return true;
     default: return fail("register 0x" + hex_offset(offset) + " not implemented");
     }

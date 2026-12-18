@@ -24,6 +24,7 @@
 // way. The CP interrupt (PI cause 0x800) is (breakpoint && its enable) ||
 // (above high watermark && enable) || (below low watermark && enable),
 // gated by GP read enable. The GPU runs immediately (no GPU timing yet).
+// Writes to STATUS and to the metric constants are ignored (Dolphin InvalidWrite).
 // Accesses to undocumented offsets or that are not 16/32 bits are errors.
 #pragma once
 #include "orca/gpu/gpu.hpp"
@@ -57,6 +58,9 @@ public:
 
     // Gather-pipe burst hook (installed on the PI).
     void on_gather_burst();
+    // Dolphin CommandProcessorManager::ResetFifo: CTRL = 0x0010 (link), perf select
+    // and 0x0A cleared, low watermark 0, high watermark the address mask.
+    void reset_fifo();
 
     u32 base() const noexcept { return base_; }
     u32 end() const noexcept { return end_; }

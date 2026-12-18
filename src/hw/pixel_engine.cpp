@@ -24,10 +24,10 @@ bool PixelEngine::read16(u32 offset, u16& v) {
         v = static_cast<u16>((offset & 2U) != 0U ? q >> 16 : q & 0xFFFFU);
         return true;
     }
-    if (offset == 0x2CU || offset == 0x2EU)
-        std::snprintf(b, sizeof b, "PE: EFB copy clock counter %02X has no timing model", offset);
-    else
-        std::snprintf(b, sizeof b, "PE: no register at offset %02X", offset);
+    // EFB copy clocks (0x2C low, 0x2E high): Dolphin's backends never count PQG_EFB_COPY_CLOCKS,
+    // so the query result it returns is always 0.
+    if (offset == 0x2CU || offset == 0x2EU) { v = 0; return true; }
+    std::snprintf(b, sizeof b, "PE: no register at offset %02X", offset);
     return fail(b);
 }
 
@@ -40,8 +40,10 @@ bool PixelEngine::write16(u32 offset, u16 v) {
         update_interrupts();
         return true;
     }
+    // TOKEN, bounding box and performance counters are read only (Dolphin: InvalidWrite, ignored)
+    if (offset == pe::TOKEN || (offset >= 0x10U && offset <= 0x2EU && (offset & 1U) == 0U)) return true;
     char b[80];
-    std::snprintf(b, sizeof b, "PE: write to offset %02X (read-only or unimplemented)", offset);
+    std::snprintf(b, sizeof b, "PE: no register at offset %02X", offset);
     return fail(b);
 }
 

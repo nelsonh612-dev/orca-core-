@@ -37,7 +37,9 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     }
     bus_.map_mmio("EFB", gpu::kEfbPhysicalBase, gpu::kEfbPhysicalSize, *efb_access_);
     pi_->set_burst_listener([this](u32) { cp_->on_gather_burst(); });
+    pi_->set_fifo_reset([this] { gather_pipe_->reset(); cp_->reset_fifo(); });
     di_ = std::make_unique<hw::DiscInterface>(bus_, scheduler_, *pi_);
+    pi_->set_drive_reset([this] { di_->reset_drive(true); });
     page_0c006_ = std::make_unique<hw::MmioSplitter>();
     vi_ = std::make_unique<hw::VideoInterface>(scheduler_, *pi_, clocks_.cpu_hz);
     si_ = std::make_unique<hw::SerialInterface>(scheduler_, *pi_);

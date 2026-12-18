@@ -80,7 +80,7 @@ struct Rig {
         auto d = std::make_unique<TestDevice>();
         dev = d.get();
         kernel.add_device(std::move(d));
-        pi.mmio_write(0x04, 4, 0xFFFFFFFFU); // PI mask: everything
+        pi.mmio_write(0x04, 4, hw::pi::CAUSE_HOLLYWOOD); // PI mask: the IPC source this rig drives
     }
     void ticks(u64 n) { sched.advance_to(sched.now() + n * kTick); }
     u32 reg(u32 off) { u32 v = 0; CHECK(bus.read32(kBase + off, v) == mem::BusStatus::Ok); return v; }

@@ -64,25 +64,34 @@ TEST_CASE(pi_interrupt_line_follows_cause_and_mask) {
     bus.map_ram("ram", 0, 0x10000);
     std::vector<bool> edges;
     hw::ProcessorInterface pi(bus, [&](bool l) { edges.push_back(l); });
-    pi.raise(hw::pi::CAUSE_VI);
+    // Dolphin Init: reset button released (bit 16) and VI
+    CHECK_EQ(pi.causes(), hw::pi::CAUSE_RST_BUTTON | hw::pi::CAUSE_VI);
     CHECK(!pi.line());                                   // masked
     u64 v = 0;
     CHECK(pi.mmio_write(0x04, 4, hw::pi::CAUSE_VI | hw::pi::CAUSE_SI));
     CHECK(pi.line());
-    CHECK(pi.mmio_read(0x00, 4, v)); CHECK_EQ(v, hw::pi::CAUSE_VI);
+    CHECK(pi.mmio_read(0x00, 4, v)); CHECK_EQ(v, hw::pi::CAUSE_RST_BUTTON | hw::pi::CAUSE_VI);
     CHECK(pi.mmio_read(0x04, 4, v)); CHECK_EQ(v, hw::pi::CAUSE_VI | hw::pi::CAUSE_SI);
     pi.lower(hw::pi::CAUSE_VI);
     CHECK(!pi.line());
     CHECK(edges == (std::vector<bool>{true, false}));
-    pi.raise(hw::pi::CAUSE_RSW);
-    CHECK(pi.mmio_write(0x00, 4, hw::pi::CAUSE_VI));     // writing other bits does not acknowledge
-    CHECK_EQ(pi.causes(), hw::pi::CAUSE_RSW);
+    pi.raise(hw::pi::CAUSE_RSW | hw::pi::CAUSE_SI);
+    CHECK(pi.line());
+    CHECK(pi.mmio_write(0x00, 4, hw::pi::CAUSE_SI));     // Dolphin: the written bits are cleared
+    CHECK_EQ(pi.causes(), hw::pi::CAUSE_RST_BUTTON | hw::pi::CAUSE_RSW);
+    CHECK(!pi.line());
     CHECK(pi.mmio_write(0x00, 4, hw::pi::CAUSE_RSW));
+    CHECK_EQ(pi.causes(), hw::pi::CAUSE_RST_BUTTON);
+    pi.set_reset_button(true);                           // pressed: bit 16 reads 0
     CHECK_EQ(pi.causes(), 0U);
+    pi.set_reset_button(false);
+    CHECK_EQ(pi.causes(), hw::pi::CAUSE_RST_BUTTON);
     // registers Dolphin also has: Flipper revision, reset code, bus strength
     CHECK(pi.mmio_read(0x2C, 4, v));
     CHECK_EQ(v, hw::pi::kFlipperRevision);
-    CHECK(!pi.mmio_write(0x2C, 4, 0));                   // read-only
+    CHECK(pi.mmio_write(0x2C, 4, 0));                    // read-only: ignored (Dolphin InvalidWrite)
+    CHECK(pi.mmio_read(0x2C, 4, v));
+    CHECK_EQ(v, hw::pi::kFlipperRevision);
     CHECK(pi.mmio_read(0x24, 4, v));
     CHECK_EQ(v, 0U);                                     // cold reset
     CHECK(pi.mmio_read(0x30, 4, v));
@@ -90,16 +99,23 @@ TEST_CASE(pi_interrupt_line_follows_cause_and_mask) {
     CHECK(pi.mmio_write(0x30, 4, 0xFFFFFFFFU));
     CHECK(pi.mmio_read(0x30, 4, v));
     CHECK_EQ(v, 0x07FFFFFFU);
-    CHECK(!pi.mmio_write(0x24, 4, 0));                   // GameCube drive reset: not implemented
-    CHECK(pi.mmio_error().find("drive reset") != std::string::npos);
-    CHECK(!pi.mmio_write(0x18, 4, 1));                   // FIFO reset: not implemented, said so
-    CHECK(pi.mmio_error().find("GXAbortFrame") != std::string::npos);
+    int drive_resets = 0, fifo_resets = 0;
+    pi.set_drive_reset([&] { ++drive_resets; });
+    pi.set_fifo_reset([&] { ++fifo_resets; });
+    CHECK(pi.mmio_write(0x24, 4, 0));                    // GameCube: bit 2 = 0 resets the drive (Dolphin)
+    CHECK_EQ(drive_resets, 1);
+    CHECK(pi.mmio_write(0x24, 4, 4));
+    CHECK_EQ(drive_resets, 1);
+    CHECK(pi.mmio_write(0x18, 4, 1));                    // GXAbortFrame: gather pipe + CP FIFO reset
+    CHECK_EQ(fifo_resets, 1);
     // 16-bit reads give one half of the 32-bit register
     CHECK(pi.mmio_read(0x2C, 2, v));
     CHECK_EQ(v, 0x2465U);
     CHECK(pi.mmio_read(0x2E, 2, v));
     CHECK_EQ(v, 0x00B1U);
-    CHECK(!pi.mmio_write(0x04, 2, 0));                   // 16-bit writes: not implemented
+    CHECK(pi.mmio_write(0x04, 2, 0));                    // 16-bit writes: ignored (Dolphin InvalidWrite<u16>)
+    CHECK(pi.mmio_read(0x04, 4, v));
+    CHECK_EQ(v, hw::pi::CAUSE_VI | hw::pi::CAUSE_SI);
     CHECK(!pi.mmio_read(0x34, 4, v));                    // no register: device error
 }
 
