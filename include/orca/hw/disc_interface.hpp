@@ -83,6 +83,9 @@ public:
     // Dolphin's drive timing (CPU ticks per second): commands complete 300 us later,
     // reads as ScheduleReads/DVDMath model them. 0 = `latency_cycles` for everything.
     void set_ticks_per_second(u64 tps) noexcept { ticks_per_second_ = tps; }
+    // Dolphin's "Speed Up Disc Transfer Rate" (Core/FastDiscSpeed, off by default):
+    // every read is timed as coming from the buffer (32 MiB/s).
+    void set_fast_disc_speed(bool on) noexcept { fast_disc_speed_ = on; }
     // A read IOS serves from a Wii partition (Dolphin PerformDecryptingRead): the
     // same drive model on the raw disc offset; returns the CPU ticks until it is done.
     u64 schedule_partition_read(u64 partition_offset, u32 length, u64 partition_data_offset);
@@ -166,6 +169,7 @@ private:
     u64 ticks_per_second_{0};
     u64 read_buffer_start_offset_{0}, read_buffer_end_offset_{0}, read_buffer_start_time_{0}, read_buffer_end_time_{0};
     bool read_failed_{false};
+    bool fast_disc_speed_{false};
 };
 
 // DTK ADPCM: one 32-byte block (header byte 0 left, 1 right; 28 data bytes, low

@@ -1,5 +1,6 @@
 // Minimal self-contained test framework (no external dependencies).
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,8 +25,11 @@ inline int run_all(const char* suite) {
     auto& r = Registry::get();
     for (auto& [name, fn] : r.tests) {
         const int before = r.failures;
+        const auto t0 = std::chrono::steady_clock::now();
         fn();
-        std::printf("[%s] %-60s %s\n", suite, name.c_str(), r.failures == before ? "ok" : "FAILED");
+        const long long ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[%s] %-60s %s %lld ms\n", suite, name.c_str(), r.failures == before ? "ok" : "FAILED", ms);
     }
     std::printf("[%s] %zu tests, %d checks, %d failures\n", suite, r.tests.size(), r.checks, r.failures);
     return r.failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

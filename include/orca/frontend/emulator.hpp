@@ -37,6 +37,9 @@ namespace orca::frontend {
 
 struct Settings {
     bool jit{true};
+    // Dolphin's "Speed Up Disc Transfer Rate" (off by default): disc reads at the
+    // drive's buffer rate instead of the seek/rotation model.
+    bool fast_disc_speed{false};
     // DSP: with both ROM dumps (the user's dsp_rom.bin 8 KiB, dsp_coef.bin 4 KiB)
     // the DSP runs its real code (every ucode); otherwise the known ucodes run
     // at a high level and an unknown one stops with its hash.

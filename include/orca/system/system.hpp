@@ -88,6 +88,9 @@ struct SystemConfig {
     // Skip exact repeats of busy-wait loops (see System::run). Results and timing
     // are those of executing every iteration.
     bool idle_skip{true};
+    // Dolphin's "Speed Up Disc Transfer Rate" (FastDiscSpeed, default off): disc
+    // reads are timed at the drive's buffer rate instead of seeking and reading.
+    bool fast_disc_speed{false};
 };
 
 struct RunResult {

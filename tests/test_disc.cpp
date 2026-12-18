@@ -359,6 +359,17 @@ TEST_CASE(di_drive_timing_as_dolphin) {
     CHECK(t.di.busy());
     t.sched.advance_to(second + 292063U);
     CHECK(!t.di.busy());
+    // FastDiscSpeed: even the first read is timed from the buffer
+    DiRig f;
+    f.di.set_ticks_per_second(486000000U);
+    f.di.set_fast_disc_speed(true);
+    const u64 fs = f.sched.now();
+    f.read_cmd(0x2000, 0x20, 0);
+    f.w(0x1C, 3);
+    f.sched.advance_to(fs + 292062U);
+    CHECK(f.di.busy());
+    f.sched.advance_to(fs + 292063U);
+    CHECK(!f.di.busy());
 }
 
 TEST_CASE(di_errors_are_explicit) {
@@ -677,7 +688,11 @@ BootRun boot_and_run(const char* dol_name, Wrap wrap = Wrap::Raw, u8 bi2_region 
     const auto app = read_file(ORCA_PROGRAMS_DIR "/apploader.bin");
     const auto dol = read_file((std::string(ORCA_PROGRAMS_DIR) + "/" + dol_name).c_str());
     CHECK(!app.empty() && !dol.empty());
-    system::System sys({});
+    // these programs check what they read, not when: the disc is timed at the
+    // buffer rate (Dolphin FastDiscSpeed); di_drive_timing_as_dolphin covers the model
+    system::SystemConfig cfg;
+    cfg.fast_disc_speed = true;
+    system::System sys(cfg);
     test::TestPort port;
     port.cpu = &sys.cpu();
     sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);

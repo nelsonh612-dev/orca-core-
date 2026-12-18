@@ -1478,6 +1478,7 @@ TEST_CASE(wii_program_reads_the_disc_through_ios_at_run_time) {
     make_menu_nand(dir.p);
     for (const bool wbfs : {false, true}) { // the same disc raw and as a WBFS image
         system::SystemConfig cfg;
+        cfg.fast_disc_speed = true; // what is read, not when (Dolphin FastDiscSpeed)
         cfg.console = system::Console::Wii;
         cfg.nand_root = dir.p.string();
         cfg.wii_keys = test_wii::test_keys();
@@ -1530,6 +1531,7 @@ TEST_CASE(wii_disc_boots_with_keys_imported_once) {
     make_menu_nand(nand.p);
     const auto boot = [&](bool with_store, std::string& error, std::vector<u32>& log) {
         system::SystemConfig cfg;
+        cfg.fast_disc_speed = true; // what is read, not when (Dolphin FastDiscSpeed)
         cfg.console = system::Console::Wii;
         cfg.nand_root = nand.p.string();
         if (with_store) cfg.key_dirs = {store.p.string()}; // cfg.wii_keys stays empty

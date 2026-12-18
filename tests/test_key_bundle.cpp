@@ -114,6 +114,7 @@ TEST_CASE(wii_program_boots_with_no_key_from_the_user) {
         nand.close(h);
     }
     system::SystemConfig cfg;
+        cfg.fast_disc_speed = true; // what is read, not when (Dolphin FastDiscSpeed)
     cfg.console = system::Console::Wii;
     cfg.nand_root = root.string();
     cfg.auto_keys = false; // no key file, no key directory: only the built-in default values

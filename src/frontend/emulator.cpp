@@ -105,6 +105,7 @@ bool Emulator::make_system(bool wii, std::string& error) {
     cfg.console = wii ? system::Console::Wii : system::Console::GameCube;
     cfg.pvr = wii ? kBroadwayPvr : kGekkoPvr;
     cfg.use_jit = settings_.jit;
+    cfg.fast_disc_speed = settings_.fast_disc_speed;
     // DSP ROM dumps (big-endian 16-bit words)
     std::vector<u16> irom, coef;
     const auto words = [](const std::string& path, std::size_t n, std::vector<u16>& out) {

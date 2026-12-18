@@ -297,7 +297,12 @@ std::vector<DiscInterface::ReadChunk> DiscInterface::schedule_reads(u64 offset, 
     u64 dvd_offset = partition ? data_offset + offset / kWiiBlockData * kWiiBlockTotal + offset % kWiiBlockData : offset;
     dvd_offset = align_down(dvd_offset, kEcc);
     const u64 first_block = dvd_offset;
-    if (read_buffer_start_time_ != read_buffer_end_time_) {
+    if (fast_disc_speed_) {
+        // Dolphin "Speed Up Disc Transfer Rate" (FastDiscSpeed): every read acts as buffered
+        buffer_start = 0;
+        buffer_end = ~u64{0};
+        head = 0;
+    } else if (read_buffer_start_time_ != read_buffer_end_time_) {
         buffer_start = read_buffer_end_offset_ > kStreamingBuffer ? read_buffer_end_offset_ - kStreamingBuffer : 0U;
         if (now >= read_buffer_end_time_) {
             buffer_end = read_buffer_end_offset_;
