@@ -970,15 +970,22 @@ TEST_CASE(jit_directed_msr_changes_beyond_ee_and_problem_state) {
 
 TEST_CASE(jit_directed_cache_block_ops_stay_in_the_block) {
     if (!jit::host_can_execute()) return;
-    // dcbf / dcbi / dcbst over RAM: a translation-cache hit, no interpreter call
+    // dcbf / dcbst over RAM: a translation-cache hit, no interpreter call (dcbi, which
+    // needs a write entry, is compared with the interpreter below)
     auto init = [](Machine& m) {
-        m.code(kCode, {X31(86, 0, 0, 3), X31(470, 0, 0, 3), X31(54, 0, 0, 3), D(14, 3, 3, 32), B(-0x10)});
+        m.code(kCode, {X31(86, 0, 0, 3), X31(54, 0, 0, 3), D(14, 3, 3, 32), B(-0xC)});
         m.s().pc = kCode;
         m.s().gpr[3] = 0x1000U;
     };
     Jit::Stats st{};
     CHECK(lockstep_same(init, 3000, 500, nothing, &st));
-    CHECK(st.helper_steps <= 32U); // only the first ones on each page, which fill the translation cache (1800 before)
+    CHECK(st.helper_steps <= 16U); // only the first one on each page, which fills the translation cache
+    auto with_dcbi = [](Machine& m) {
+        m.code(kCode, {X31(86, 0, 0, 3), X31(470, 0, 0, 3), X31(54, 0, 0, 3), D(14, 3, 3, 32), B(-0x10)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0x1000U;
+    };
+    CHECK(lockstep_same(with_dcbi, 3000, 500, nothing));
     // dcbi in problem state: the interpreter raises the program exception
     auto user = [](Machine& m) {
         m.code(0x700, {B(0)});
