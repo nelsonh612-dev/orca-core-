@@ -36,6 +36,7 @@ struct Session {
     std::thread thread;
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
+    std::atomic<bool> show_diagnostics{false}; // full report while running (tap the status line)
     std::mutex window_mutex;
     ANativeWindow* window{nullptr};
     AAudioStream* audio{nullptr};
@@ -304,7 +305,8 @@ void run_loop(Session* s) {
             }
 #endif
             // nothing shown yet: say where the game waits (for a screenshot)
-            if (s->emu.frame().number == 0U) s->status += "\n" + s->emu.diagnostics();
+            // (or whenever the user asked for it by tapping the status line)
+            if (s->emu.frame().number == 0U || s->show_diagnostics.load()) s->status += "\n" + s->emu.diagnostics();
         }
     }
 }
@@ -475,6 +477,10 @@ JNIEXPORT void JNICALL Java_org_orca_emu_NativeLib_connectRemote(JNIEnv*, jclass
 
 JNIEXPORT void JNICALL Java_org_orca_emu_NativeLib_pressButton(JNIEnv*, jclass, jlong h, jboolean power) {
     session(h)->button = power != JNI_FALSE ? 2 : 1;
+}
+
+JNIEXPORT void JNICALL Java_org_orca_emu_NativeLib_setDiagnostics(JNIEnv*, jclass, jlong h, jboolean on) {
+    session(h)->show_diagnostics.store(on == JNI_TRUE);
 }
 
 JNIEXPORT jstring JNICALL Java_org_orca_emu_NativeLib_status(JNIEnv* env, jclass, jlong h) {

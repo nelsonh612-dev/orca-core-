@@ -26,6 +26,8 @@ final class NativeLib {
     static native void connectRemote(long handle, int index);
     static native void pressButton(long handle, boolean power);
     static native String status(long handle);
+    /** Full diagnostic report in the status text while the game runs (it is always shown before the first frame). */
+    static native void setDiagnostics(long handle, boolean on);
     static native String stopReason(long handle);
     /** Imports a key file (the user's own console) into dir/wii_keys.txt; "OK: ..." or "ERROR: ...". Closes fd. */
     static native String importKeys(String dir, int fd);

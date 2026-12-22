@@ -25,6 +25,7 @@ public final class EmulationActivity extends Activity implements SurfaceHolder.C
     private boolean started;
     private ControllerOverlay overlay;
     private TextView status;
+    private boolean diagnostics;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final GamepadState pad = new GamepadState();
 
@@ -58,6 +59,12 @@ public final class EmulationActivity extends Activity implements SurfaceHolder.C
         root.addView(overlay);
         status = new TextView(this);
         status.setTextColor(0xFFFFFF00);
+        // tap the status line: full diagnostic report on/off (on a dark background to read it)
+        status.setOnClickListener(v -> {
+            diagnostics = !diagnostics;
+            NativeLib.setDiagnostics(handle, diagnostics);
+            status.setBackgroundColor(diagnostics ? 0xB0000000 : 0x00000000);
+        });
         root.addView(status);
         setContentView(root);
         hideSystemBars(root);
