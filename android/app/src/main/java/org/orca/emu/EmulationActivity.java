@@ -76,7 +76,10 @@ public final class EmulationActivity extends Activity implements SurfaceHolder.C
             return true;
         });
         status.setClickable(false);
-        root.addView(status);
+        // only as tall as its text: a FrameLayout child without parameters fills the whole
+        // screen, and the status text sits above the controller overlay
+        root.addView(status, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT));
         setContentView(root);
         hideSystemBars(root);
         if (NativeLib.isWii(handle)) NativeLib.connectRemote(handle, 0);
