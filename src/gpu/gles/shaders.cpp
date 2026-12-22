@@ -215,6 +215,22 @@ void main() {
         if (!zpass) { o_color = old_color; o_depth = uvec4(depth_val, 0u, 0u, 0u); return; }
         reach(1u, x, y);
     }
+    // late z with no Pixel Engine counter or bounding box armed: a pixel that fails the
+    // depth test leaves colour and depth as they are whatever TEV and the alpha test
+    // give (both of their exits keep the EFB too), so the same test can decide first
+    // and skip the texturing and TEV work for hidden pixels. Same EFB result. Not with
+    // a z texture (BP 0xF5 op != 0), which changes z after TEV.
+    bool counting = false;
+#if ORCA_STATS
+    counting = u_stats_on != uvec2(0u);
+#endif
+    if (late && !counting && B(R(0xF5u), 2, 2) == 0u) {
+        uint zv = uint(z), d = dz;
+        uint f = B(zmode, 1, 3);
+        bool pass = f == 1u ? zv < d : f == 2u ? zv == d : f == 3u ? zv <= d : f == 4u ? zv > d :
+                    f == 5u ? zv != d : f == 6u ? zv >= d : f == 7u;
+        if (!pass) { o_color = old_color; o_depth = uvec4(depth_val, 0u, 0u, 0u); return; }
+    }
 
     // ---- TEV ----
     ivec4 reg[4] = ivec4[4](u_reg[0], u_reg[1], u_reg[2], u_reg[3]);
