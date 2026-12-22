@@ -195,6 +195,9 @@ bool start_gles(Session& s, std::string& error) {
         error = "cannot make the EGL context current";
         return false;
     }
+    // attributes interpolated by the GPU (Dolphin's way): the exact per-pixel slope
+    // evaluation measured ~64 ms of Mali time per RE GC frame
+    orca::gpu::gles::Backend::set_default_fast_attributes(true);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
@@ -535,8 +538,9 @@ void run_loop(Session* s) {
             s->status = b + s->renderer;
 #ifdef ORCA_HAVE_GLES
             if (s->backend) {
-                char g[160];
-                std::snprintf(g, sizeof g, " (%llu specialized shaders, %llu of %llu draws; %llu textures from GPU copies; %llu fields from the GPU)",
+                char g[200];
+                std::snprintf(g, sizeof g, " (%s attributes, %llu specialized shaders, %llu of %llu draws; %llu textures from GPU copies; %llu fields from the GPU)",
+                              s->backend->fast_attributes() ? "GPU-interpolated" : "exact",
                               static_cast<unsigned long long>(s->backend->specialized_builds()),
                               static_cast<unsigned long long>(s->backend->specialized_draws()),
                               static_cast<unsigned long long>(s->backend->draws()),
