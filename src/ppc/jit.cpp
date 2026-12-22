@@ -1587,6 +1587,15 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
         if ((s.msr ^ msr_before) != MSR_EE) return 3U;
         if ((s.msr & MSR_EE) != 0U && (c.external_line_ || s.dec_pending)) return 3U;
     }
+    // dcbst / dcbf / dcbi went through here because the translation cache missed: fill
+    // it, so the next ones on that page stay on the translated path (as loads do)
+    if ((ins >> 26) == 31U) {
+        const u32 xo = (ins >> 1) & 0x3FFU;
+        if (xo == 54U || xo == 86U || xo == 470U) {
+            const unsigned ra = (ins >> 16) & 31U, rb = (ins >> 11) & 31U;
+            self->tlb_fill((ra == 0U ? 0U : s.gpr[ra]) + s.gpr[rb], xo == 470U);
+        }
+    }
     return 1U;
 }
 

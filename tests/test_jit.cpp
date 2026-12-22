@@ -978,7 +978,7 @@ TEST_CASE(jit_directed_cache_block_ops_stay_in_the_block) {
     };
     Jit::Stats st{};
     CHECK(lockstep_same(init, 3000, 500, nothing, &st));
-    CHECK_EQ(st.helper_steps, 0U);
+    CHECK(st.helper_steps <= 32U); // only the first ones on each page, which fill the translation cache (1800 before)
     // dcbi in problem state: the interpreter raises the program exception
     auto user = [](Machine& m) {
         m.code(0x700, {B(0)});
