@@ -18,6 +18,9 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
+#include <cstdio>
+#include <cerrno>
+#include <sched.h>
 #include <jni.h>
 #include <signal.h>
 #include <sys/time.h>
@@ -100,6 +103,7 @@ struct Session {
     double speed{0};
     bool want_gles{true};
     std::string renderer{"software"};
+    std::string affinity{"not set"}; // which CPU cores the emulation thread may run on
 #ifdef ORCA_HAVE_GLES
     EGLDisplay egl_display{EGL_NO_DISPLAY};
     EGLContext egl_context{EGL_NO_CONTEXT};
@@ -342,8 +346,45 @@ std::string profile_report(Session& s) {
     return out;
 }
 
+// The emulation thread is single-threaded work (CPU, GPU commands, DSP in turn): on a
+// big.LITTLE phone (Redmi 15C: 2 x Cortex-A75 + 6 x Cortex-A55) it should not land
+// on a little core. Restrict it to the cores with the highest maximum frequency.
+std::string pin_to_fastest_cores() {
+    const long n = sysconf(_SC_NPROCESSORS_CONF);
+    if (n <= 1) return "one core";
+    std::vector<long> mhz(static_cast<std::size_t>(n), 0);
+    long best = 0;
+    for (long c = 0; c < n && c < CPU_SETSIZE; ++c) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+        if (FILE* f = std::fopen(path, "r")) {
+            long khz = 0;
+            if (std::fscanf(f, "%ld", &khz) == 1) mhz[static_cast<std::size_t>(c)] = khz / 1000;
+            std::fclose(f);
+        }
+        best = std::max(best, mhz[static_cast<std::size_t>(c)]);
+    }
+    if (best == 0) return "core frequencies unreadable, not pinned";
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    std::string list;
+    long count = 0;
+    for (long c = 0; c < n && c < CPU_SETSIZE; ++c)
+        if (mhz[static_cast<std::size_t>(c)] == best) {
+            CPU_SET(c, &set);
+            list += (list.empty() ? "" : ",") + std::to_string(c);
+            ++count;
+        }
+    if (count == n) return "all " + std::to_string(n) + " cores alike (" + std::to_string(best) + " MHz), not pinned";
+    if (sched_setaffinity(0, sizeof set, &set) != 0)
+        return std::string("pinning to cores ") + list + " refused (errno " + std::to_string(errno) + ")";
+    return "pinned to cores " + list + " of " + std::to_string(n) + " (" + std::to_string(best) + " MHz)";
+}
+
 void run(Session* s) {
     g_prof_tid.store(gettid());
+    s->affinity = pin_to_fastest_cores();
+    LOGI("emulation thread: %s", s->affinity.c_str());
 #ifdef ORCA_HAVE_GLES
     if (s->want_gles) {
         std::string error;
@@ -475,6 +516,8 @@ void run_loop(Session* s) {
                                   "\nemulation thread wall ms per emulated s: %.0f = emulation %.0f + presentation %.0f (of it eglSwapBuffers %.0f) + pacing sleep %.0f; status report %.0f",
                                   ms(n.wall, m.wall), ms(n.frame, m.frame), ms(n.present, m.present), ms(n.swap, m.swap),
                                   ms(n.sleep, m.sleep), ms(n.status, m.status));
+                    s->status += w;
+                    std::snprintf(w, sizeof w, "\nemulation thread: %s; now on core %d", s->affinity.c_str(), sched_getcpu());
                     s->status += w;
                 }
                 m = n;
