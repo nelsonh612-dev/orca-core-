@@ -142,7 +142,9 @@ void BluetoothDevice::command_status(u16 opcode, u8 status) {
 }
 
 bool BluetoothDevice::connect(std::size_t index) {
-    if (index >= remotes_.size() || !open_) return false;
+    if (index >= remotes_.size()) return false;
+    remotes_[index].wants_link = true;
+    if (!open_) return false;
     Remote& r = remotes_[index];
     if (r.state != Link::Idle || (scan_enable_ & 2U) == 0U) return false;
     r.state = Link::Requested;
@@ -533,6 +535,8 @@ bool BluetoothDevice::acl_from_host(std::span<const u8> pkt) {
 void BluetoothDevice::tick() {
     for (std::size_t i = 0; i < remotes_.size(); ++i) {
         Remote& r = remotes_[i];
+        // a switched-on remote asks again as soon as the console scans for pages
+        if (r.state == Link::Idle && r.wants_link && (scan_enable_ & 2U) != 0U) (void)connect(i);
         if (r.state != Link::Connected) continue;
         link_channels(i);
         if (!remote_ready(i)) continue;

@@ -58,8 +58,10 @@ public:
                   std::span<const IoVector> io) override;
 
     std::size_t remote_count() const noexcept { return remotes_.size(); }
-    // Frontend: the remote asks to connect (false if it cannot now: no page
-    // scan, already connected or connecting).
+    // Frontend: the remote is switched on and asks to connect. As Dolphin's emulated
+    // remotes, it keeps asking: when the console enables page scan (and again after an
+    // HCI reset or a disconnection) the connection request goes out. False if it could
+    // not be sent at once.
     bool connect(std::size_t index);
     void set_input(std::size_t index, const wiimote::InputState& in) { remotes_.at(index).input = in; }
     wiimote::Wiimote& remote(std::size_t index) { return remotes_.at(index).hid; }
@@ -85,6 +87,7 @@ private:
         std::map<u16, Channel> channels; // by our channel ID
         u8 next_ident{1};
         bool linking{false};
+        bool wants_link{false};          // switched on: connect whenever page scan allows
     };
     struct Pending { u32 request; u32 buffer; u32 size; };
 

@@ -1756,11 +1756,13 @@ TEST_CASE(bluetooth_hci_connection_l2cap_and_hid) {
     CHECK(keys && std::equal(remote1.begin(), remote1.end(), keys->begin() + 3 + 22));
     e = h.event_with(0x0E);
     CHECK(e && (*e)[8] == 2U); // two keys read
-    // no page scan yet: a remote cannot connect
+    // no page scan yet: the remote's request cannot go out now...
     CHECK(!bt->connect(0));
+    CHECK(!bt->remote_connected(0));
     h.hci(0x0C1A, {0x02});
     h.event_with(0x0E);
-    CHECK(bt->connect(0));
+    // ...and goes out by itself once page scan is on (the switched-on remote asks again)
+    bt->tick();
     h.pump();
     e = h.event_with(0x04);
     CHECK(e && std::equal(remote0.begin(), remote0.end(), e->begin() + 2) && (*e)[8] == 0x04 && (*e)[9] == 0x25);
