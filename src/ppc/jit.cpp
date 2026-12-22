@@ -696,20 +696,6 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         st(T0, o.cr);
         return true;
     }
-    case 371: case 339: { // mftb and mfspr of TBL / TBU: computed as the interpreter sees them
-        const unsigned n = ((ins >> 16) & 0x1FU) | (((ins >> 11) & 0x1FU) << 5);
-        // (DEC stays with the interpreter: reading it is privileged in problem state)
-        if (time_off != 0U && (n == 268U || n == 269U)) {
-            ticks_before(i);
-            e.ldr(8, 14, kState, o.tb);
-            e.add(true, 13, 13, 14);
-            if (n == 269U) e.lsr_imm(true, 13, 13, 32);
-            e.mov(false, def(rt), 13);
-            return true;
-        }
-        if (xo10 == 371U) return false;
-        [[fallthrough]];
-    }
     case 83: { // mfmsr (Dolphin JitArm64::mfmsr): a load of MSR; privileged, so in
                // problem state the block leaves and the interpreter raises the exception
         ld(T0, o.msr);
@@ -746,6 +732,20 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         e.bind_here(nothing_pending);
         e.bind_here(ee_off);
         return true;
+    }
+    case 371: case 339: { // mftb and mfspr of TBL / TBU: computed as the interpreter sees them
+        const unsigned n = ((ins >> 16) & 0x1FU) | (((ins >> 11) & 0x1FU) << 5);
+        // (DEC stays with the interpreter: reading it is privileged in problem state)
+        if (time_off != 0U && (n == 268U || n == 269U)) {
+            ticks_before(i);
+            e.ldr(8, 14, kState, o.tb);
+            e.add(true, 13, 13, 14);
+            if (n == 269U) e.lsr_imm(true, 13, 13, 32);
+            e.mov(false, def(rt), 13);
+            return true;
+        }
+        if (xo10 == 371U) return false;
+        [[fallthrough]];
     }
     case 467: { // mfspr / mtspr: only XER, LR, CTR
         const unsigned n = ((ins >> 16) & 0x1FU) | (((ins >> 11) & 0x1FU) << 5);
