@@ -464,10 +464,22 @@ RunResult System::run(u64 max_cycles) {
         u64 steps = 1;
         ++run_slices_;
         const u32 pc_before = cpu_->state().pc;
+        if (jit_ && !stop_pc_ && config_.idle_skip && pc_before != idle_loop_pc_ && pc_before > idle_loop_pc_ &&
+            pc_before - idle_loop_pc_ < 4U * idle_loop_len_) {
+            // the JIT stopped inside the body of the skipped loop (at an event): finish
+            // this iteration one instruction at a time, back to the loop head
+            if (++idle_body_steps_ > 2U * idle_loop_len_) { idle_loop_pc_ = ~0U; continue; } // other code there now
+            const ppc::StepResult st = cpu_->step();
+            if (st == ppc::StepResult::Executed || st == ppc::StepResult::ExceptionTaken) { advance(cpi); continue; }
+            if (st == ppc::StepResult::Idle) { idle_loop_pc_ = ~0U; continue; } // the run loop's idle handling below
+            r.stop = st;
+            break;
+        }
         if (jit_ && !stop_pc_ && config_.idle_skip && pc_before == idle_loop_pc_) {
             // the CPU is back at a busy-wait loop skipped before: skip it again before
             // the JIT spins through it natively until the next event (Dolphin skips an
             // idle loop as soon as its branch is taken)
+            idle_body_steps_ = 0;
             const u64 skips = idle_skips_, now_before = scheduler_.now();
             (void)try_idle_skip(end);
             if (idle_skips_ != skips) continue;
@@ -617,6 +629,7 @@ bool System::try_idle_skip(u64 end) {
     ++idle_skips_;
     idle_skipped_ += skipped;
     idle_loop_pc_ = pc;
+    idle_loop_len_ = length;
     return true;
 }
 

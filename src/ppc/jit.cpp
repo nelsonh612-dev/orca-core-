@@ -403,7 +403,7 @@ bool interp_class(u32 ins) {
     if (op != 31U) return false;
     switch ((ins >> 1) & 0x3FFU) {
     case 20: case 150:                       // lwarx, stwcx.
-    case 1014: case 86: case 54: case 470: case 982: case 278: case 246: // dcbz dcbf dcbst dcbi icbi dcbt dcbtst
+    case 1014: case 982: case 278: case 246: // dcbz icbi dcbt dcbtst (dcbf, dcbst, dcbi: see op31)
     case 598: case 854:                      // sync, eieio
     case 4:                                  // tw
     case 533: case 597: case 661: case 725:  // lswx lswi stswx stswi
@@ -650,6 +650,23 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         return load_store(ins, pc, i, size, load, update, sign, reverse, rt, ra, base, 0, rbr);
     };
     switch (xo10) {
+    case 54: case 86: case 470: { // dcbst / dcbf / dcbi
+        // No data cache is modelled (as Dolphin's JIT, which only checks the block cache
+        // here): all three only need a translation of the line (dcbi as a store, in
+        // supervisor state). A translation-cache hit proves it; anything else (MMIO,
+        // no translation, locked cache, problem state) runs the interpreter's
+        // implementation, which raises the DSI or program exception where it applies.
+        std::vector<Emitter::Label> slow;
+        if (xo10 == 470U) { ld(T0, o.msr); slow.push_back(e.tbnz(T0, 14)); }
+        const Reg a = get0(ra, rb), b = get(rb, ra);
+        e.add(false, 1, a, b);
+        tlb_probe(1, xo10 == 470U, slow);
+        const auto done = e.b();
+        for (auto l : slow) e.bind_here(l);
+        interp_call(ins, pc, i, false, false, 0, false);
+        e.bind_here(done);
+        return true;
+    }
     case 23: return ls(4, true, false, false, false);   // lwzx
     case 55: return ls(4, true, true, false, false);    // lwzux
     case 87: return ls(1, true, false, false, false);   // lbzx

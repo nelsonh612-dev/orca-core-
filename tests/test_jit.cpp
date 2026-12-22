@@ -968,6 +968,28 @@ TEST_CASE(jit_directed_msr_changes_beyond_ee_and_problem_state) {
     CHECK(lockstep_same(user, 200, 50, nothing));
 }
 
+TEST_CASE(jit_directed_cache_block_ops_stay_in_the_block) {
+    if (!jit::host_can_execute()) return;
+    // dcbf / dcbi / dcbst over RAM: a translation-cache hit, no interpreter call
+    auto init = [](Machine& m) {
+        m.code(kCode, {X31(86, 0, 0, 3), X31(470, 0, 0, 3), X31(54, 0, 0, 3), D(14, 3, 3, 32), B(-0x10)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0x1000U;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 3000, 500, nothing, &st));
+    CHECK_EQ(st.helper_steps, 0U);
+    // dcbi in problem state: the interpreter raises the program exception
+    auto user = [](Machine& m) {
+        m.code(0x700, {B(0)});
+        m.code(kCode, {D(14, 7, 7, 1), X31(470, 0, 0, 3), B(-0x8)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0x1000U;
+        m.s().msr |= 0x4000U;
+    };
+    CHECK(lockstep_same(user, 200, 50, nothing));
+}
+
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {
     if (!jit::host_can_execute()) return;
     // A loop that calls a function (bl / blr) and one that calls through CTR

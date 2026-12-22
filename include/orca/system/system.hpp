@@ -252,6 +252,8 @@ private:
     std::array<std::pair<u32, u32>, 64> idle_rejects_{}; // pc -> first instruction word of rejected loops
     u64 idle_skips_{0}, idle_skipped_{0};
     u32 idle_loop_pc_{~0U}; // the last busy-wait loop skipped (checked before each JIT run)
+    u32 idle_loop_len_{0};  // its length in instructions
+    u32 idle_body_steps_{0}; // instructions stepped inside it since the CPU was last at its head
     u32 endless_loop_pc_{0}, endless_loop_length_{0};
 
     SystemConfig config_;
