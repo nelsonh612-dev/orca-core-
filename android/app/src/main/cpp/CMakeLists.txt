@@ -8,7 +8,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../../.. orca_core_build)
 
 add_library(orca_android SHARED orca_jni.cpp)
 if(TARGET orca_gles)
-    target_link_libraries(orca_android PRIVATE orca_gles EGL)
+    target_link_libraries(orca_android PRIVATE orca_gles EGL GLESv3)
     target_compile_definitions(orca_android PRIVATE ORCA_HAVE_GLES=1)
 endif()
 target_link_libraries(orca_android PRIVATE orca_core android log aaudio)

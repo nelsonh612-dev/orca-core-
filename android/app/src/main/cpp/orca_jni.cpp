@@ -12,6 +12,7 @@
 #ifdef ORCA_HAVE_GLES
 #include "orca/gpu/gles/backend.hpp"
 #include <EGL/egl.h>
+#include <GLES3/gl32.h>
 #endif
 
 #include <aaudio/AAudio.h>
@@ -87,6 +88,7 @@ struct Session {
     // where the emulation thread's wall time goes (ns since start; emulation thread only)
     struct AppTime {
         orca::u64 cycles{0}, wall{0}, frame{0}, present{0}, swap{0}, sleep{0}, status{0};
+        orca::u64 gpu{0}, gpu_frames{0}; // Mali time between swaps (EXT_disjoint_timer_query)
     } app_time, app_mark;
     std::mutex window_mutex;
     ANativeWindow* window{nullptr};
@@ -103,7 +105,13 @@ struct Session {
     double speed{0};
     bool want_gles{true};
     std::string renderer{"software"};
-    std::string affinity{"not set"}; // which CPU cores the emulation thread may run on
+    std::string affinity{"not set"};
+    // GPU time per frame: a ring of GL_TIME_ELAPSED_EXT queries, one per presented frame
+    bool gpu_timer{false};
+    unsigned gpu_query_next{0};
+    bool gpu_query_open{false};
+    unsigned gpu_queries[4]{};  // GLuint
+    bool gpu_query_pending[4]{}; // which CPU cores the emulation thread may run on
 #ifdef ORCA_HAVE_GLES
     EGLDisplay egl_display{EGL_NO_DISPLAY};
     EGLContext egl_context{EGL_NO_CONTEXT};
@@ -167,6 +175,8 @@ void run_loop(Session* s);
 // its context current while there is no window. The picture reaches the window
 // through an EGL window surface (present_gles), drawn from the XFB copy on the
 // GPU when the field is one (as Dolphin presents its XFB texture).
+void gpu_timer_init(Session& s);
+
 bool start_gles(Session& s, std::string& error) {
     s.egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (s.egl_display == EGL_NO_DISPLAY || !eglInitialize(s.egl_display, nullptr, nullptr)) { error = "no EGL display"; return false; }
@@ -193,6 +203,7 @@ bool start_gles(Session& s, std::string& error) {
         [b](const orca::gpu::sw::Efb& f, const orca::gpu::sw::EfbRect& r) { b->upload(f, r); });
     s.emu.system()->gpu().set_gpu_copies(orca::gpu::gles::gpu_copies(*b));
     s.emu.set_gpu_presenter([b](orca::u32 handle) { return b->xfb_on_gpu(handle); });
+    gpu_timer_init(s);
     return true;
 }
 
@@ -209,6 +220,50 @@ void drop_window_surface(Session& s) {
 
 // Shows frame() on the window with OpenGL ES: from the GPU copy when it is one,
 // otherwise the decoded pixels. Returns false only when GLES cannot present at all.
+// GPU time measurement (GL_EXT_disjoint_timer_query): the commands between two
+// presentations, i.e. one emulated frame's drawing plus its presentation.
+constexpr GLenum kTimeElapsedExt = 0x88BF, kGpuDisjointExt = 0x8FBB;
+using GetQueryObjectui64v = void (*)(GLuint, GLenum, GLuint64*);
+GetQueryObjectui64v g_get_query_u64 = nullptr;
+
+void gpu_timer_init(Session& s) {
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    bool ext = false;
+    for (GLint i = 0; i < n; ++i)
+        if (const auto* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+            e != nullptr && std::strcmp(e, "GL_EXT_disjoint_timer_query") == 0) ext = true;
+    if (!ext) return;
+    g_get_query_u64 = reinterpret_cast<GetQueryObjectui64v>(eglGetProcAddress("glGetQueryObjectui64vEXT"));
+    if (g_get_query_u64 == nullptr) return;
+    glGenQueries(4, reinterpret_cast<GLuint*>(s.gpu_queries));
+    s.gpu_timer = true;
+}
+
+// After a swap: collect finished results, start timing the next frame.
+void gpu_timer_frame(Session& s) {
+    if (!s.gpu_timer) return;
+    if (s.gpu_query_open) { glEndQuery(kTimeElapsedExt); s.gpu_query_open = false; }
+    GLint disjoint = 0;
+    glGetIntegerv(kGpuDisjointExt, &disjoint);
+    for (unsigned k = 0; k < 4; ++k) {
+        if (!s.gpu_query_pending[k]) continue;
+        GLuint ready = 0;
+        glGetQueryObjectuiv(s.gpu_queries[k], GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready == 0U) continue;
+        GLuint64 ns = 0;
+        g_get_query_u64(s.gpu_queries[k], GL_QUERY_RESULT, &ns);
+        s.gpu_query_pending[k] = false;
+        if (disjoint == 0) { s.app_time.gpu += ns; ++s.app_time.gpu_frames; }
+    }
+    const unsigned k = s.gpu_query_next;
+    if (s.gpu_query_pending[k]) return; // the GPU is 4 frames behind: skip timing this one
+    glBeginQuery(kTimeElapsedExt, s.gpu_queries[k]);
+    s.gpu_query_open = true;
+    s.gpu_query_pending[k] = true;
+    s.gpu_query_next = (k + 1U) % 4U;
+}
+
 bool present_gles(Session& s) {
     const auto& f = s.emu.frame();
     if (f.width == 0) return true;
@@ -252,9 +307,11 @@ bool present_gles(Session& s) {
         LOGI("presenting a frame failed: %s", error.c_str());
         s.present_error = error;
     }
+    if (s.gpu_query_open) { glEndQuery(kTimeElapsedExt); s.gpu_query_open = false; }
     const auto t_swap = std::chrono::steady_clock::now();
     if (!eglSwapBuffers(s.egl_display, s.egl_window_surface)) drop_window_surface(s);
     s.app_time.swap += static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_swap).count());
+    if (s.egl_window_surface != EGL_NO_SURFACE) gpu_timer_frame(s);
     return true;
 }
 
@@ -516,6 +573,13 @@ void run_loop(Session* s) {
                                   "\nemulation thread wall ms per emulated s: %.0f = emulation %.0f + presentation %.0f (of it eglSwapBuffers %.0f) + pacing sleep %.0f; status report %.0f",
                                   ms(n.wall, m.wall), ms(n.frame, m.frame), ms(n.present, m.present), ms(n.swap, m.swap),
                                   ms(n.sleep, m.sleep), ms(n.status, m.status));
+                    s->status += w;
+                    s->status += w;
+                    if (!s->gpu_timer) std::snprintf(w, sizeof w, "\nGPU (Mali) time: no GL_EXT_disjoint_timer_query");
+                    else std::snprintf(w, sizeof w, "\nGPU (Mali) time per emulated s: %.0f ms (%.1f ms per presented frame, %llu frames timed)",
+                                       ms(n.gpu, m.gpu),
+                                       n.gpu_frames > m.gpu_frames ? static_cast<double>(n.gpu - m.gpu) / 1e6 / static_cast<double>(n.gpu_frames - m.gpu_frames) : 0.0,
+                                       static_cast<unsigned long long>(n.gpu_frames - m.gpu_frames));
                     s->status += w;
                     std::snprintf(w, sizeof w, "\nemulation thread: %s; now on core %d", s->affinity.c_str(), sched_getcpu());
                     s->status += w;
