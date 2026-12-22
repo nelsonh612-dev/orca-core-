@@ -195,9 +195,10 @@ bool start_gles(Session& s, std::string& error) {
         error = "cannot make the EGL context current";
         return false;
     }
-    // attributes interpolated by the GPU (Dolphin's way): the exact per-pixel slope
-    // evaluation measured ~64 ms of Mali time per RE GC frame
-    orca::gpu::gles::Backend::set_default_fast_attributes(true);
+    // GPU-interpolated attributes: measured slower on the Mali-G52 than the exact
+    // per-pixel evaluation (2efe048 / 5999739: RE GC 66-98 ms per frame against 63-65;
+    // RE0 19-28 against 8-18), so the exact path stays
+    orca::gpu::gles::Backend::set_default_fast_attributes(false);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
