@@ -40,12 +40,22 @@ layout(location = 7) in vec4 a_attr6;
 layout(location = 8) in vec4 a_attr7;
 layout(location = 9) in vec4 a_attr8;
 uniform vec2 u_off;
-out highp vec4 v_attr[9];
+out highp vec2 v_zw;                 // z, 1/w
+out highp vec4 v_col0, v_col1;       // colours 0 and 1 (RGBA, 0..255)
+out highp vec3 v_tex0, v_tex1, v_tex2, v_tex3, v_tex4, v_tex5, v_tex6, v_tex7; // STQ * 1/w
 void main() {
     vec2 e = (floor((a_pos - u_off) * 16.0 + 0.5) - 9.0) / 16.0 + 0.5;
     gl_Position = vec4(e / vec2(320.0, 264.0) - 1.0, 0.0, 1.0);
-    v_attr[0] = a_attr0; v_attr[1] = a_attr1; v_attr[2] = a_attr2; v_attr[3] = a_attr3; v_attr[4] = a_attr4;
-    v_attr[5] = a_attr5; v_attr[6] = a_attr6; v_attr[7] = a_attr7; v_attr[8] = a_attr8;
+    vec4 r[9] = vec4[9](a_attr0, a_attr1, a_attr2, a_attr3, a_attr4, a_attr5, a_attr6, a_attr7, a_attr8);
+    float f[36];
+    for (int k = 0; k < 36; ++k) f[k] = r[k >> 2][k & 3];
+    v_zw = vec2(f[0], f[1]);
+    v_col0 = vec4(f[2], f[3], f[4], f[5]);
+    v_col1 = vec4(f[6], f[7], f[8], f[9]);
+    v_tex0 = vec3(f[10], f[11], f[12]); v_tex1 = vec3(f[13], f[14], f[15]);
+    v_tex2 = vec3(f[16], f[17], f[18]); v_tex3 = vec3(f[19], f[20], f[21]);
+    v_tex4 = vec3(f[22], f[23], f[24]); v_tex5 = vec3(f[25], f[26], f[27]);
+    v_tex6 = vec3(f[28], f[29], f[30]); v_tex7 = vec3(f[31], f[32], f[33]);
 }
 )GLSL";
 
@@ -99,14 +109,23 @@ int u8(int v) { return v & 255; }
 
 // ---------------------------------------------------------------- attributes
 #if ORCA_FAST
-// attribute values at this pixel and their screen-space steps (fixed per triangle):
-// the value at another pixel of the 2x2 block is extrapolated along the plane
-in highp vec4 v_attr[9];
-vec4 g_v[9], g_dx[9], g_dy[9];
-int g_x, g_y;
-float attr(int a, int x, int y) {
-    int r = a >> 2, c = a & 3;
-    return g_v[r][c] + float(x - g_x) * g_dx[r][c] + float(y - g_y) * g_dy[r][c];
+// attributes interpolated by the GPU (only this pixel's values are read; the LOD takes
+// the texture coordinates' screen-space differences from dFdx/dFdy)
+in highp vec2 v_zw;
+in highp vec4 v_col0, v_col1;
+in highp vec3 v_tex0, v_tex1, v_tex2, v_tex3, v_tex4, v_tex5, v_tex6, v_tex7;
+vec3 tex_in(int i) {
+    return i == 0 ? v_tex0 : i == 1 ? v_tex1 : i == 2 ? v_tex2 : i == 3 ? v_tex3 :
+           i == 4 ? v_tex4 : i == 5 ? v_tex5 : i == 6 ? v_tex6 : v_tex7;
+}
+// tex_uv of the exact path, from this pixel's interpolated values
+vec2 uv_here(int i) {
+    vec3 t = tex_in(i);
+    float iw = 1.0 / v_zw.y;
+    float proj = iw;
+    float q = t.z * iw;
+    if (q != 0.0) proj = iw / q;
+    return vec2(t.x * proj, t.y * proj);
 }
 #else
 vec4 g_ctx;
@@ -120,7 +139,6 @@ float attr(int a, int x, int y) {
     v = v + s.y * dy;
     return v;
 }
-#endif
 const int A_Z = 0, A_W = 1, A_COL = 2, A_TEX = 10;
 vec2 tex_uv(int i, int x, int y) {
     float iw = 1.0 / attr(A_W, x, y);
@@ -129,6 +147,8 @@ vec2 tex_uv(int i, int x, int y) {
     if (q != 0.0) proj = iw / q;
     return vec2(attr(A_TEX + 3 * i, x, y) * proj, attr(A_TEX + 3 * i + 1, x, y) * proj);
 }
+
+#endif
 
 // ---------------------------------------------------------------- textures
 uint texreg(uint unit, uint r) { return R(0x80u | (unit & 3u) | (r << 2u) | ((unit & 4u) << 3u)); }
@@ -223,8 +243,19 @@ void main() {
     uint gen = R(0x00u), zmode = R(0x40u), zc = R(0x43u);
     uint fmt = B(zc, 0, 3);
 #if ORCA_FAST
-    g_x = x; g_y = y;
-    for (int k = 0; k < 9; ++k) { g_v[k] = v_attr[k]; g_dx[k] = dFdx(v_attr[k]); g_dy[k] = dFdy(v_attr[k]); }
+    // texture coordinates and their differences to the right / lower pixel of the 2x2
+    // block, taken here: derivatives need every pixel of the quad still running
+    vec2 uv[8], uvb[8], uvx[8], uvy[8];
+    {
+        uint ng = B(gen, 0, 4);
+        for (int i = 0; i < 8; ++i) {
+            uv[i] = vec2(0.0); uvb[i] = vec2(0.0); uvx[i] = vec2(0.0); uvy[i] = vec2(0.0);
+            if (uint(i) < ng) {
+                vec2 u = uv_here(i);
+                uv[i] = u; uvb[i] = u; uvx[i] = u + dFdx(u); uvy[i] = u + dFdy(u);
+            }
+        }
+    }
 #else
     g_base = gl_PrimitiveID * 35;
     g_ctx = texelFetch(u_tri, g_base);
@@ -236,7 +267,11 @@ void main() {
         precise float zv = u_zs0.z + u_zs0.x * zx;
         zf = zv + u_zs0.y * zy;
     } else {
+#if ORCA_FAST
+        zf = v_zw.x;
+#else
         zf = attr(A_Z, x, y);
+#endif
     }
     int z = int(clamp(zf, 0.0, 16777215.0));
     bool ztest = (zmode & 1u) != 0u, early = ztest && (zc & 0x40u) != 0u, late = ztest && !early;
@@ -279,21 +314,32 @@ void main() {
     ivec4 reg[4] = ivec4[4](u_reg[0], u_reg[1], u_reg[2], u_reg[3]);
     ivec4 color[2] = ivec4[2](ivec4(0), ivec4(0));
     uint ncol = B(gen, 4, 3), ngen = B(gen, 0, 4), nstages = B(gen, 10, 4) + 1u, nind = B(gen, 16, 3);
+#if ORCA_FAST
+    if (ncol > 0u) color[0] = ivec4(clamp(v_col0, 0.0, 255.0));
+    if (ncol > 1u) color[1] = ivec4(clamp(v_col1, 0.0, 255.0));
+#else
     for (uint i = 0u; i < ncol && i < 2u; ++i)
         for (int c = 0; c < 4; ++c) color[i][c] = int(clamp(attr(A_COL + 4 * int(i) + c, x, y), 0.0, 255.0));
+#endif
     // texture coordinates of this pixel and of the 2x2 block's pixels (x, y), (x+1, y), (x, y+1)
     // for the LOD, as the software rasterizer does
+#if !ORCA_FAST
     vec2 uv[8], uvb[8], uvx[8], uvy[8];
-    int us[8], vt[8];
     int bx = x & ~1, by = y & ~1;
+#endif
+    int us[8], vt[8];
     for (int i = 0; i < 8; ++i) {
+#if !ORCA_FAST
         uv[i] = vec2(0.0); uvb[i] = vec2(0.0); uvx[i] = vec2(0.0); uvy[i] = vec2(0.0);
+#endif
         us[i] = 0; vt[i] = 0;
         if (uint(i) < ngen) {
+#if !ORCA_FAST
             uv[i] = tex_uv(i, x, y);
             uvb[i] = tex_uv(i, bx, by);
             uvx[i] = tex_uv(i, bx + 1, by);
             uvy[i] = tex_uv(i, bx, by + 1);
+#endif
             us[i] = int(uv[i].x * 128.0); vt[i] = int(uv[i].y * 128.0);
         }
     }
