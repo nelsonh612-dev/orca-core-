@@ -468,11 +468,12 @@ RunResult System::run(u64 max_cycles) {
             // the CPU is back at a busy-wait loop skipped before: skip it again before
             // the JIT spins through it natively until the next event (Dolphin skips an
             // idle loop as soon as its branch is taken)
-            const u64 skips = idle_skips_;
+            const u64 skips = idle_skips_, now_before = scheduler_.now();
             (void)try_idle_skip(end);
             if (idle_skips_ != skips) continue;
             idle_loop_pc_ = ~0U; // not idle any more (or an event is due): the JIT runs it
-            if (cpu_->state().pc != pc_before) continue;
+            // the probe ran instructions, or the budget is used up: back to the loop test
+            if (cpu_->state().pc != pc_before || scheduler_.now() != now_before) continue;
         }
         if (jit_ && !stop_pc_) {
             const ppc::Jit::Result jr = jit_->run(steps_until_next_event(end), timebase_remainder_);
