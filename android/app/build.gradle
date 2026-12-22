@@ -35,6 +35,14 @@ android {
         }
     }
 
+    // Test builds keep the symbol tables of the native library, so the host profile's
+    // library offsets can be looked up against the same APK.
+    packagingOptions {
+        jniLibs {
+            keepDebugSymbols += ['**/liborca_android.so']
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

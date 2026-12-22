@@ -1959,3 +1959,26 @@ Jit::Result Jit::run(u64 max_steps, u64 timebase_remainder) {
 }
 
 } // namespace orca::ppc
+
+namespace orca::ppc {
+
+bool Jit::in_code(const void* host) const noexcept {
+    if (!code_ || code_->base() == nullptr) return false;
+    const u8* p = static_cast<const u8*>(host);
+    return p >= code_->base() && p < code_->base() + code_->used();
+}
+
+u32 Jit::guest_block_at(const void* host) const {
+    // blocks are appended one after another: the block whose code starts last at or before `host`
+    const u32* best = nullptr;
+    u32 ea = 0;
+    for (const auto& [addr, b] : blocks_) {
+        if (b->code != nullptr && static_cast<const void*>(b->code) <= host && (best == nullptr || b->code > best)) {
+            best = b->code;
+            ea = b->ea;
+        }
+    }
+    return ea;
+}
+
+} // namespace orca::ppc

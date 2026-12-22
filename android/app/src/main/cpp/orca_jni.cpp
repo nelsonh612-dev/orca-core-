@@ -17,12 +17,21 @@
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
 #include <jni.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cxxabi.h>
 #include <chrono>
 #include <cstring>
+#include <map>
+#include <vector>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,6 +39,39 @@
 namespace {
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OrcaCore", __VA_ARGS__)
+
+// Host profiler (diagnostics only, while the full report is on): SIGPROF every
+// millisecond of process CPU time; when it interrupts the emulation thread, its
+// program counter goes into a ring. The report says how much of that thread's
+// time is in translated code (and in which guest blocks) and in which functions
+// of the libraries (symbol when exported, else the offset in the library: the
+// APK keeps the symbol tables so offsets can be looked up).
+constexpr unsigned kProfRing = 16384;
+std::atomic<pid_t> g_prof_tid{0};
+std::atomic<unsigned> g_prof_head{0};
+std::uintptr_t g_prof_pc[kProfRing];
+
+void prof_handler(int, siginfo_t*, void* ctx) {
+    if (gettid() != g_prof_tid.load(std::memory_order_relaxed)) return;
+    const auto* uc = static_cast<const ucontext_t*>(ctx);
+    const unsigned i = g_prof_head.fetch_add(1, std::memory_order_relaxed);
+    g_prof_pc[i % kProfRing] = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+}
+
+void prof_enable(bool on) {
+    static bool installed = false;
+    if (on && !installed) {
+        struct sigaction sa{};
+        sa.sa_sigaction = prof_handler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGPROF, &sa, nullptr);
+        installed = true;
+    }
+    itimerval t{};
+    if (on) { t.it_interval.tv_usec = 1000; t.it_value.tv_usec = 1000; }
+    setitimer(ITIMER_PROF, &t, nullptr);
+}
 
 struct Session {
     orca::frontend::Emulator emu;
@@ -218,7 +260,69 @@ void stop_gles(Session& s) {
 }
 #endif
 
+std::string profile_report(Session& s) {
+    static unsigned tail = 0;
+    const unsigned head = g_prof_head.load(std::memory_order_relaxed);
+    unsigned n = head - tail;
+    if (n > kProfRing) { tail = head - kProfRing; n = kProfRing; }
+    std::map<std::string, unsigned> where;
+    std::map<orca::u32, unsigned> blocks;
+    unsigned jit = 0;
+    const orca::ppc::Jit* j = s.emu.system() != nullptr ? s.emu.system()->jit() : nullptr;
+    for (unsigned k = 0; k < n; ++k) {
+        const std::uintptr_t pc = g_prof_pc[(tail + k) % kProfRing];
+        const void* p = reinterpret_cast<const void*>(pc);
+        if (j != nullptr && j->in_code(p)) { ++jit; ++blocks[j->guest_block_at(p)]; continue; }
+        Dl_info info{};
+        char b[96];
+        if (dladdr(p, &info) != 0 && info.dli_fname != nullptr) {
+            const char* lib = std::strrchr(info.dli_fname, '/');
+            lib = lib != nullptr ? lib + 1 : info.dli_fname;
+            const bool ours = std::strstr(lib, "orca") != nullptr;
+            if (info.dli_sname != nullptr) {
+                // the nearest exported symbol (functions with internal linkage show as the one before them)
+                int st = 0;
+                char* dm = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &st);
+                std::string name = st == 0 && dm != nullptr ? dm : info.dli_sname;
+                std::free(dm);
+                if (const auto paren = name.find('('); paren != std::string::npos) name.resize(paren);
+                if (name.size() > 48U) name = name.substr(name.size() - 48U);
+                std::snprintf(b, sizeof b, "%s%s", ours ? "" : (std::string(lib) + ":").c_str(), name.c_str());
+            } else {
+                std::snprintf(b, sizeof b, "%s+%lx", ours ? "orca" : lib,
+                              static_cast<unsigned long>(pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
+            }
+        } else {
+            std::snprintf(b, sizeof b, "unknown");
+        }
+        ++where[b];
+    }
+    tail = head;
+    if (n == 0U) return "\nhost profile: no samples yet";
+    char b[160];
+    std::string out;
+    std::snprintf(b, sizeof b, "\nhost profile (%u samples of the emulation thread): translated code %.0f%%", n, 100.0 * jit / n);
+    out += b;
+    std::vector<std::pair<unsigned, orca::u32>> tb;
+    for (const auto& [ea, c] : blocks) tb.emplace_back(c, ea);
+    std::sort(tb.rbegin(), tb.rend());
+    for (std::size_t k = 0; k < tb.size() && k < 5U; ++k) {
+        std::snprintf(b, sizeof b, " %08X:%.0f%%", tb[k].second, 100.0 * tb[k].first / n);
+        out += b;
+    }
+    std::vector<std::pair<unsigned, std::string>> tw;
+    for (const auto& [name, c] : where) tw.emplace_back(c, name);
+    std::sort(tw.rbegin(), tw.rend());
+    out += "\nhost functions:";
+    for (std::size_t k = 0; k < tw.size() && k < 10U; ++k) {
+        std::snprintf(b, sizeof b, " %s %.1f%%", tw[k].second.c_str(), 100.0 * tw[k].first / n);
+        out += b;
+    }
+    return out;
+}
+
 void run(Session* s) {
+    g_prof_tid.store(gettid());
 #ifdef ORCA_HAVE_GLES
     if (s->want_gles) {
         std::string error;
@@ -319,6 +423,7 @@ void run_loop(Session* s) {
             // nothing shown yet: say where the game waits (for a screenshot)
             // (or whenever the user asked for it by tapping the status line)
             if (s->emu.frame().number == 0U || s->show_diagnostics.load()) s->status += "\n" + s->emu.diagnostics();
+            if (s->show_diagnostics.load()) s->status += profile_report(*s);
         }
     }
 }
@@ -493,6 +598,7 @@ JNIEXPORT void JNICALL Java_org_orca_emu_NativeLib_pressButton(JNIEnv*, jclass, 
 
 JNIEXPORT void JNICALL Java_org_orca_emu_NativeLib_setDiagnostics(JNIEnv*, jclass, jlong h, jboolean on) {
     session(h)->show_diagnostics.store(on == JNI_TRUE);
+    prof_enable(on == JNI_TRUE);
 }
 
 JNIEXPORT jstring JNICALL Java_org_orca_emu_NativeLib_status(JNIEnv* env, jclass, jlong h) {

@@ -33,6 +33,7 @@ public:
     const std::string& error() const noexcept { return error_; }
     std::size_t capacity() const noexcept { return size_; }
     std::size_t used() const noexcept { return used_; }
+    const u8* base() const noexcept { return base_; } // diagnostics (host profiler)
 
     // Copies `words` at the end (16-byte aligned start); returns its address or
     // nullptr when full. The buffer is writable afterwards until make_executable().

@@ -123,6 +123,13 @@ public:
     static constexpr u32 kTlbEntries = 256;
 
 private:
+public:
+    // Host profiler: whether `host` is in translated code, and the guest address of
+    // the block it belongs to (0 if none).
+    bool in_code(const void* host) const noexcept;
+    u32 guest_block_at(const void* host) const;
+
+private:
     struct Block {
         u32 ea{0}, pa{0}, count{0};
         const u32* code{nullptr};
