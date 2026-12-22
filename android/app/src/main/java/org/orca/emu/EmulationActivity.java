@@ -59,13 +59,23 @@ public final class EmulationActivity extends Activity implements SurfaceHolder.C
         root.addView(overlay);
         status = new TextView(this);
         status.setTextColor(0xFFFFFF00);
-        // tap the status line: full diagnostic report on/off (on a dark background to read it)
-        status.setOnClickListener(v -> {
-            diagnostics = !diagnostics;
-            NativeLib.setDiagnostics(handle, diagnostics);
-            status.setBackgroundColor(diagnostics ? 0xB0000000 : 0x00000000);
-            status.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, diagnostics ? 9f : 14f); // the whole report fits
+        // tap the first line of the status text, away from the L and R buttons: full
+        // diagnostic report on/off (on a dark background to read it). Every other touch on
+        // the text goes through to the controller overlay below: the long report covers
+        // the stick and the buttons, and must not take their touches.
+        status.setOnTouchListener((v, e) -> {
+            final float w = v.getWidth();
+            final boolean toggle_area = e.getY() < status.getLineHeight() && e.getX() > 0.25f * w && e.getX() < 0.75f * w;
+            if (!toggle_area) return false;
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) {
+                diagnostics = !diagnostics;
+                NativeLib.setDiagnostics(handle, diagnostics);
+                status.setBackgroundColor(diagnostics ? 0xB0000000 : 0x00000000);
+                status.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, diagnostics ? 9f : 14f); // the whole report fits
+            }
+            return true;
         });
+        status.setClickable(false);
         root.addView(status);
         setContentView(root);
         hideSystemBars(root);
