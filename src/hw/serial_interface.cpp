@@ -16,7 +16,9 @@ std::optional<std::vector<u8>> StandardController::transfer(const std::vector<u8
     char buf[96];
     switch (out[0]) {
     case 0x00: case 0xFF:
-        return std::vector<u8>{0x09, 0x00, static_cast<u8>((need_origin ? 0x20U : 0U) | ((motor & 3U) << 3U) | (analog_mode & 7U))};
+        // Dolphin ISIDevice::CreateStatusResponse: the first 3 bytes of the big-endian
+        // device id SI_GC_CONTROLLER (0x09000000): 09 00 00
+        return std::vector<u8>{0x09, 0x00, 0x00};
     case 0x40: { // Dolphin CMD_DIRECT: GetData in the current analog mode
         u32 hi = 0, lo = 0;
         (void)get_data(hi, lo);

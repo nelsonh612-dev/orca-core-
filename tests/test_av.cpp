@@ -281,7 +281,7 @@ struct SiRig {
 TEST_CASE(si_identify_origin_poll) {
     SiRig t;
     t.transfer(0, {0x00}, 3);
-    CHECK_EQ(t.r(0x80) & 0xFFFFFF00U, 0x09002300U);  // standard controller, needs origin, analog mode 3
+    CHECK_EQ(t.r(0x80) & 0xFFFFFF00U, 0x09000000U);  // Dolphin CreateStatusResponse(SI_GC_CONTROLLER): 09 00 00
     CHECK((t.r(0x34) & si::TCINT) != 0U);
     CHECK((t.r(0x34) & si::COMERR) == 0U);
     t.pad->state.stick_x = 0x84; t.pad->state.stick_y = 0x7A;
@@ -429,7 +429,7 @@ TEST_CASE(av_suite_program_video_input_audio) {
     for (u32 v : L) std::printf("    av_suite value %08X (%u)\n", v, v);
     CHECK_EQ(L.size(), 12U);
     if (L.size() != 12U) return;
-    CHECK_EQ(L[0], 0x09002300U);                // SI identify: standard controller
+    CHECK_EQ(L[0], 0x09000000U);                // SI identify: standard controller (Dolphin: 09 00 00)
     CHECK_EQ(L[1] >> 16, 0x0080U);              // origin buttons word
     CHECK_EQ(L[2], 0x1180A060U);                // poll: [START|A] [0x80] stick 0xA0 0x60
     CHECK_EQ(L[3] & 0x00080000U, 0x00080000U);  // channel 1: NOREP
