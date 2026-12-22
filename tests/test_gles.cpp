@@ -805,6 +805,52 @@ TEST_CASE(gles_specialized_programs_draw) {
     CHECK_EQ(d.depth, 0U);
 }
 
+// Specialized programs with their loops written out (texture coordinates, indirect
+// stages, TEV stages): several stages, indirect texturing and textures, drawn until the
+// specialized programs are in use, must give the software renderer's pixels.
+TEST_CASE(gles_specialized_unrolled_programs_match) {
+    Twin t;
+    t.gl.be->set_specialization(0);
+    t.scene();
+    t.ram(0x2000, tile565());
+    t.ram(0x3000, std::vector<u8>(32, 0xAB));
+    auto draw = [&](float y0) {
+        t.tex_scene(4, 4, 4, 0x2000);
+        t.bpw(0x80, 1U | (1U << 2) | (1U << 4));
+        // three stages: texture * rasterized colour, + konstant, compare
+        t.bpw(bp::GENMODE, (1U << 4) | 1U | (2U << 10));
+        t.bpw(bp::TEV_COLOR_ENV, 15U | (8U << 4) | (10U << 8) | (15U << 12) | (1U << 19));
+        t.bpw(bp::TEV_COLOR_ENV + 2, 0U | (15U << 4) | (15U << 8) | (14U << 12) | (1U << 19));
+        t.bpw(bp::TEV_COLOR_ENV + 4, 15U | (0U << 4) | (12U << 8) | (2U << 12) | (3U << 16) | (1U << 19));
+        t.bpw(bp::TEV_ALPHA_ENV + 2, (5U << 4) | (7U << 7) | (7U << 10) | (7U << 13) | (1U << 19));
+        t.bpw(bp::TEV_ALPHA_ENV + 4, (5U << 4) | (7U << 7) | (7U << 10) | (7U << 13) | (1U << 19));
+        t.tprim(0x80, {{10, y0, -0.5f, 0xFF8040FFU, 0, 0}, {90, y0, -0.5f, 0x40FF80FFU, 3, 0},
+                       {90, y0 + 60, -0.5f, 0x8040FFFFU, 3, 3}, {10, y0 + 60, -0.5f, 0xFFFFFFFFU, 0, 3}});
+        // indirect texture offset on one stage
+        t.bpw(bp::TEV_COLOR_ENV, 8U | (15U << 4) | (15U << 8) | (15U << 12) | (1U << 19));
+        t.bpw(0x89, 7U | (3U << 10) | (1U << 20));
+        t.bpw(0x95, 0x3000U >> 5);
+        t.bpw(bp::GENMODE, (1U << 4) | 1U | (1U << 16));
+        t.bpw(bp::IREF, 1U);
+        t.bpw(bp::IND_MTXA, 512U | (1U << 22)); t.bpw(bp::IND_MTXA + 1, 0); t.bpw(bp::IND_MTXA + 2, 1U << 22);
+        t.bpw(bp::IND_CMD, (1U << 9) | (1U << 7));
+        t.tprim(0x80, {{120, y0, -0.5f, 0xFFFFFFFFU, 0, 0}, {160, y0, -0.5f, 0xFFFFFFFFU, 1, 0},
+                       {160, y0 + 40, -0.5f, 0xFFFFFFFFU, 1, 1}, {120, y0 + 40, -0.5f, 0xFFFFFFFFU, 0, 1}});
+        t.bpw(bp::IND_CMD, 0);
+        CHECK(t.run());
+    };
+    for (int k = 0; k < 40 && t.gl.be->specialized_draws() < 4U; ++k) draw(static_cast<float>(2 * k));
+    std::printf("    %llu specialized programs built, %llu of %llu draws with them\n",
+                static_cast<unsigned long long>(t.gl.be->specialized_builds()),
+                static_cast<unsigned long long>(t.gl.be->specialized_draws()),
+                static_cast<unsigned long long>(t.gl.be->draws()));
+    CHECK(t.gl.be->specialized_draws() >= 4U);
+    const Diff d = t.diff();
+    report("specialized, unrolled", d);
+    CHECK_EQ(d.color, 0U);
+    CHECK_EQ(d.depth, 0U);
+}
+
 // Presentation from the GPU: a display copy kept on the GPU, shown for a VI
 // field (whole frame or one interlaced field), gives exactly the pixels of
 // video::decode_xfb over the software XFB; a write to the copy's RAM makes the

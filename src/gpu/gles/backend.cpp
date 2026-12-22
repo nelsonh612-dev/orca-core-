@@ -100,6 +100,33 @@ void fast_vertices(const sw::ScreenVertex* t, s32 xo, s32 yo, std::vector<float>
     }
 }
 
+// Specialized programs: the loops whose trip count the specialized registers fix are
+// written out (each copy with its index as a constant), so every R() of a specialized
+// register in them is a constant the compiler can fold, with the code of unused cases
+// removed. Without this the loop index keeps the register reads, and all the code
+// behind them, dynamic.
+bool unroll_loops(std::string& src, const std::string& header, const std::string& index_decl, unsigned count) {
+    std::size_t at = 0;
+    bool any = false;
+    while ((at = src.find(header, at)) != std::string::npos) {
+        const std::size_t open = at + header.size() - 1U; // header ends with '{'
+        int depth = 0;
+        std::size_t close = std::string::npos;
+        for (std::size_t k = open; k < src.size(); ++k) {
+            if (src[k] == '{') ++depth;
+            else if (src[k] == '}' && --depth == 0) { close = k; break; }
+        }
+        if (close == std::string::npos) return false;
+        const std::string body = src.substr(open + 1U, close - open - 1U);
+        std::string out;
+        for (unsigned n = 0; n < count; ++n) out += "{ " + index_decl + " = " + std::to_string(n) + (index_decl.find("uint") != std::string::npos ? "u;" : ";") + body + "}\n";
+        src.replace(at, close + 1U - at, out);
+        at += out.size();
+        any = true;
+    }
+    return any;
+}
+
 u32 bits(u32 v, unsigned sh, unsigned n) { return (v >> sh) & ((1U << n) - 1U); }
 
 u64 fnv(u64 h, const u8* p, std::size_t n) {
@@ -889,6 +916,16 @@ void main() {
         for (std::size_t r = 0; r < 256; ++r) to += std::to_string(kv[r]) + (r + 1 < 256 ? "u," : "u);\n");
         to += "uint R(uint r) { return (u_bp[r >> 2u][r & 3u] & ~KM[r]) | KV[r]; }";
         src.replace(at, from.size(), to);
+        // spec value 0 is GENMODE (BP 0x00, every bit)
+        const u32 gen = sp.values[0];
+        const unsigned ngen_ = bits(gen, 0, 4), nind_ = bits(gen, 16, 3), nstages_ = bits(gen, 10, 4) + 1U;
+        (void)ngen_;
+        if (!unroll_loops(src, "for (int i = 0; i < 8; ++i) {", "const int i", 8U) ||
+            !unroll_loops(src, "for (uint i = 0u; i < nind && i < 4u; ++i) {", "const uint i", std::min(nind_, 4U)) ||
+            !unroll_loops(src, "for (uint st = 0u; st < nstages; ++st) {", "const uint st", nstages_)) {
+            sp.state = -1;
+            return;
+        }
         const std::string full = frag_prefix + src;
         std::string e;
         const GLuint fs = compile(GL_FRAGMENT_SHADER, full.c_str(), e);
