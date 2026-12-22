@@ -336,6 +336,7 @@ struct Jit::Compiler {
     void fp_commit(bool rc);
     void cr1_from_fpscr();
     bool fp_native(u32 ins, u32 pc, u32 i);
+    bool fp_mem(u32 ins, u32 pc, u32 i);
     bool branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends);
 };
 
@@ -1152,6 +1153,119 @@ void Jit::Compiler::fp_commit(bool rc) {
     if (rc) { e.lsr_imm(false, 13, T0, 28); set_cr_field_reg(1, 13); }
 }
 
+// lfs/lfd/stfs/stfd (with update and indexed forms) and stfiwx over RAM: the access
+// through the translation cache, the conversions of the interpreter (fpu::load_single,
+// fpu::store_single) where they are plain bit moves; everything else (FP unavailable,
+// unaligned EA, translation-cache miss, a single NaN or denormal to load, a double
+// below the single range to store) runs the interpreter's implementation.
+bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
+    enum class K { LoadS, LoadD, StoreS, StoreD, StoreIW };
+    const unsigned op = ins >> 26, fs = F_RT(ins), ra = F_RA(ins), rb = F_RB(ins);
+    K k = K::LoadS;
+    bool update = false, indexed = false;
+    if (op >= 48U && op <= 55U) {
+        const K kinds[4] = {K::LoadS, K::LoadD, K::StoreS, K::StoreD};
+        k = kinds[(op - 48U) / 2U];
+        update = (op & 1U) != 0U;
+    } else if (op == 31U) {
+        indexed = true;
+        switch ((ins >> 1) & 0x3FFU) {
+        case 535: k = K::LoadS; break;  case 567: k = K::LoadS; update = true; break;
+        case 599: k = K::LoadD; break;  case 631: k = K::LoadD; update = true; break;
+        case 663: k = K::StoreS; break; case 695: k = K::StoreS; update = true; break;
+        case 727: k = K::StoreD; break; case 759: k = K::StoreD; update = true; break;
+        case 983: k = K::StoreIW; break;
+        default: return false;
+        }
+    } else {
+        return false;
+    }
+    if (update && ra == 0U) return false; // invalid form: the interpreter
+    const bool store = k == K::StoreS || k == K::StoreD || k == K::StoreIW;
+    const unsigned size = k == K::LoadD || k == K::StoreD ? 8U : 4U;
+    to_slow.clear();
+    // guest operands first: no cache eviction after the first branch to the slow path
+    const Reg base = get0(ra, rb);
+    const Reg index = indexed ? get(rb, ra) : ZR;
+    ld(T0, o.msr);
+    to_slow.push_back(e.tbz(T0, 13)); // MSR[FP]
+    if (indexed) {
+        e.add(false, 1, base, index);
+    } else {
+        const s32 disp = F_SIMM(ins);
+        if (base == ZR) e.mov_imm(false, 1, static_cast<u32>(disp));
+        else if (disp >= 0 && disp < 4096) e.add_imm(false, 1, base, static_cast<u32>(disp));
+        else if (disp < 0 && disp > -4096) e.sub_imm(false, 1, base, static_cast<u32>(-disp));
+        else { e.mov_imm(false, T2, static_cast<u32>(disp)); e.add(false, 1, base, T2); }
+    }
+    e.ands_imm(false, ZR, 1, 3);
+    slow_if(Cond::NE);                // 750CL: FP accesses must be word aligned (alignment exception)
+    tlb_probe(size, store, to_slow);  // x14 = host base of the page (x15 = write stamp pointer)
+    if (!store) {
+        e.ldr_reg(size, T0, 14, 1);
+        e.rev(size == 8U, T0, T0);
+        if (k == K::LoadD) {
+            e.str(8, T0, kState, fpr_off(fs, 0));
+        } else {
+            // load_single: zero or a normal single -> sign | (exp + 896) << 52 | frac << 29
+            e.and_imm(false, 13, T0, 0x7FFFFFFFULL);
+            const auto zero = e.cbz(false, 13);
+            e.sub_imm(false, 14, 13, 0x800U, true);  // exponent field 1..254 <=> m - 0x00800000 <= 0x7EFFFFFF
+            e.mov_imm(false, T3, 0x7EFFFFFFU);
+            e.cmp(false, 14, T3);
+            slow_if(Cond::HI);                      // denormal, Inf or NaN (SNaN kept as such)
+            e.lsl_imm(true, 13, 13, 29);
+            e.mov_imm(true, T3, 896ULL << 52);
+            e.add(true, 13, 13, T3);
+            e.bind_here(zero);
+            e.lsr_imm(false, 14, T0, 31);
+            e.orr(true, 13, 13, 14, Shift::LSL, 63);
+            e.str(8, 13, kState, fpr_off(fs, 0));
+            e.str(8, 13, kState, fpr_off(fs, 1));
+        }
+    } else {
+        e.ldr(8, T0, kState, fpr_off(fs, 0));
+        if (k == K::StoreD) {
+            e.rev(true, 3, T0);
+        } else if (k == K::StoreIW) {
+            e.rev(false, 3, T0);
+        } else {
+            // store_single: exponent above 896 or a zero -> WORD[0:1] = frS[0:1], WORD[2:31] = frS[5:34]
+            e.ubfx(true, 13, T0, 52, 11);
+            e.cmp_imm(false, 13, 896);
+            const auto in_range = e.b_cond(Cond::HI);
+            e.lsl_imm(true, 13, T0, 1);
+            to_slow.push_back(e.cbnz(true, 13));    // below the single range: denormalised by the interpreter
+            e.bind_here(in_range);
+            e.lsr_imm(true, 3, T0, 29);
+            e.and_imm(false, 3, 3, 0x3FFFFFFFULL);
+            e.lsr_imm(true, 13, T0, 32);
+            e.and_imm(false, 13, 13, 0xC0000000ULL);
+            e.orr(false, 3, 3, 13);
+            e.rev(false, 3, 3);
+        }
+        e.str_reg(size, 3, 14, 1);
+        // the bus's write stamps (texture cache): ++epoch; page stamp = epoch (as load_store)
+        e.ldr(8, 13, kSelf, epoch_off);
+        e.ldr(8, 14, 13, 0);
+        e.add_imm(true, 14, 14, 1);
+        e.str(8, 14, 13, 0);
+        const auto untracked = e.cbz(true, 15);
+        e.str(8, 14, 15, 0);
+        e.bind_here(untracked);
+    }
+    // update forms: rA = EA, written to the state (the slow path's interpreter call
+    // writes it there too, and drops rA from the register cache on both paths)
+    if (update) st(1, gpr_off(ra));
+    const auto done = e.b();
+    for (auto l : to_slow) e.bind_here(l);
+    to_slow.clear();
+    interp_call(ins, pc, i, false, update, ra, false);
+    e.bind_here(done);
+    if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
+    return true;
+}
+
 void Jit::Compiler::cr1_from_fpscr() {
     ld(13, o.fpscr);
     e.lsr_imm(false, 13, 13, 28);
@@ -1333,6 +1447,7 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
         bool update = false;
         unsigned ureg = 0;
         const bool generic = !fp_class(ins, update, ureg) && interp_class(ins);
+        if (!generic && fp_mem(ins, pc, i)) return true;
         if (!generic && native_fp && fp_native(ins, pc, i)) return true;
         if (generic || fp_class(ins, update, ureg)) {
             interp_call(ins, pc, i, generic, update, ureg, true);
@@ -1560,7 +1675,8 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
     if (fp && ((s.msr & MSR_FP) == 0U || (s.msr & (MSR_FE0 | MSR_FE1)) != 0U)) return 0;
     u32 ea = 0, size = 0;
     bool store = false;
-    if (fp ? fp_memory_operand(ins, s, ea, size, store) : interp_memory_operand(ins, s, ea, size, store)) {
+    const bool memory = fp ? fp_memory_operand(ins, s, ea, size, store) : interp_memory_operand(ins, s, ea, size, store);
+    if (memory) {
         u32 lo = 0, hi = 0, split = 0; u8 wimg = 0;
         if (!c.translate_data(ea, size, store, lo, hi, split, wimg).ok() || split != size) return 0;
         if (!c.locked_cache_.empty())
@@ -1587,6 +1703,9 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
         if ((s.msr ^ msr_before) != MSR_EE) return 3U;
         if ((s.msr & MSR_EE) != 0U && (c.external_line_ || s.dec_pending)) return 3U;
     }
+    // an FP load or store went through here because the translation cache missed:
+    // fill it, so the next ones on that page take the translated path
+    if (fp && memory && (ins >> 26) != 4U && (ins >> 26) < 56U) self->tlb_fill(ea, store);
     // dcbst / dcbf / dcbi went through here because the translation cache missed: fill
     // it, so the next ones on that page stay on the translated path (as loads do)
     if ((ins >> 26) == 31U) {

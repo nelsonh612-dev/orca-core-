@@ -997,6 +997,73 @@ TEST_CASE(jit_directed_cache_block_ops_stay_in_the_block) {
     CHECK(lockstep_same(user, 200, 50, nothing));
 }
 
+TEST_CASE(jit_directed_fp_loads_and_stores_stay_in_the_block) {
+    if (!jit::host_can_execute()) return;
+    // lfs/lfd/stfs/stfd in every form over RAM, with singles and doubles at the edges
+    // of the plain bit-move conversions (zeros, the normal range, denormals, Inf, NaNs,
+    // doubles below the single range): the same state and memory as the interpreter
+    const u32 singles[] = {0x00000000U, 0x80000000U, 0x3F800000U, 0x00000001U, 0x807FFFFFU, 0x7F800000U, 0x7F800001U, 0x7FC00000U,
+                           0x7F7FFFFFU, 0x00800000U, 0xFF7FFFFFU, 0x80800000U, 0xFFC00001U, 0x3EAAAAABU, 0xC2F6E979U, 0x00400000U};
+    const u64 doubles[] = {0ULL, 0x8000000000000000ULL, 0x3FF0000000000000ULL, 0x3690000000000000ULL, 0x3700000000000000ULL,
+                           0x3810000000000000ULL, 0x3800000000000001ULL, 0x7FF0000000000000ULL, 0x7FF0000000000001ULL,
+                           0x7FF8000000000000ULL, 0x7E37E43C8800759CULL, 0xB810000000000000ULL, 0x0000000000000001ULL,
+                           0x47EFFFFFE0000000ULL, 0x47EFFFFFF0000000ULL, 0xC00921FB54442D18ULL};
+    auto program = [&](Machine& m) {
+        for (u32 k = 0; k < 16U; ++k) {
+            m.bus.write32(kData + 4U * k, singles[k]);
+            m.bus.write32(kData + 0x100U + 8U * k, static_cast<u32>(doubles[k] >> 32));
+            m.bus.write32(kData + 0x104U + 8U * k, static_cast<u32>(doubles[k]));
+        }
+        m.code(0x600, {B(0)}); // alignment
+        m.code(0x800, {B(0)}); // FP unavailable
+        m.code(kCode, {D(48, 1, 3, 0),          // lfs f1, 0(r3)
+                       D(52, 1, 3, 0x400),      // stfs f1, 0x400(r3)
+                       X31(535, 3, 3, 5),       // lfsx f3, r3, r5
+                       D(54, 3, 3, 0x800),      // stfd f3, 0x800(r3)
+                       D(50, 2, 4, 0),          // lfd f2, 0(r4)
+                       D(52, 2, 3, 0x600),      // stfs f2, 0x600(r3)
+                       X31(663, 2, 3, 6),       // stfsx f2, r3, r6
+                       X31(983, 2, 3, 7),       // stfiwx f2, r3, r7
+                       D(55, 2, 8, 8),          // stfdu f2, 8(r8)
+                       D(49, 4, 9, 4),          // lfsu f4, 4(r9)
+                       X31(631, 5, 10, 11),     // lfdux f5, r10, r11
+                       X31(695, 5, 12, 13),     // stfsux f5, r12, r13
+                       D(51, 6, 10, static_cast<u32>(-8)), // lfdu f6, -8(r10)
+                       X31(599, 7, 0, 4),       // lfdx f7, 0, r4
+                       D(14, 3, 3, 4),          // addi r3, r3, 4
+                       D(14, 4, 4, 8),          // addi r4, r4, 8
+                       D(14, 10, 10, 16),       // addi r10, r10, 16
+                       B(-0x44)});
+        m.s().pc = kCode;
+        m.s().msr = MSR_FP;
+        m.s().gpr[3] = kData;
+        m.s().gpr[4] = kData + 0x100U;
+        m.s().gpr[5] = 0;
+        m.s().gpr[6] = 0x700U;
+        m.s().gpr[7] = 0x780U;
+        m.s().gpr[8] = kData + 0x1000U;
+        m.s().gpr[9] = kData - 4U;
+        m.s().gpr[10] = kData + 0x100U - 8U;
+        m.s().gpr[11] = 8;
+        m.s().gpr[12] = kData + 0x1800U;
+        m.s().gpr[13] = 4;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(program, 4000, 700, nothing, &st));
+    std::printf("[jit] FP loads/stores: %llu instructions in blocks, %llu by the interpreter call (slow path: NaN, denormals, first touch)\n",
+                static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
+    CHECK(st.helper_steps * 8U < st.block_steps);
+    // unaligned EA: the interpreter's alignment exception
+    auto unaligned = [&](Machine& m) { program(m); m.s().gpr[3] = kData + 2U; };
+    CHECK(lockstep_same(unaligned, 300, 50, nothing));
+    // FP unavailable: the interpreter's exception
+    auto fp_off = [&](Machine& m) { program(m); m.s().msr = 0; };
+    CHECK(lockstep_same(fp_off, 300, 50, nothing));
+    // a store into the block's own code page: the interpreter's path, the block is invalidated
+    auto into_code = [&](Machine& m) { program(m); m.s().gpr[12] = kCode + 0x100U; m.s().gpr[13] = 0; };
+    CHECK(lockstep_same(into_code, 300, 50, nothing));
+}
+
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {
     if (!jit::host_can_execute()) return;
     // A loop that calls a function (bl / blr) and one that calls through CTR
