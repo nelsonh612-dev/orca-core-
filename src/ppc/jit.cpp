@@ -34,14 +34,15 @@ constexpr Reg kCacheFirst = 22, kCacheCount = 7;
 constexpr Reg T0 = 8, T1 = 9, T2 = 10, T3 = 11, T4 = 12;
 
 struct Offsets {
-    u32 gpr, pc, lr, ctr, cr, xer, fpr, fpscr, msr, hid2, tb, dec;
+    u32 gpr, pc, lr, ctr, cr, xer, fpr, fpscr, msr, hid2, tb, dec, dec_pending;
 };
 const Offsets& offsets() {
     static const Offsets o = [] {
         CpuState s;
         auto off = [&](const void* p) { return static_cast<u32>(reinterpret_cast<const char*>(p) - reinterpret_cast<const char*>(&s)); };
         return Offsets{off(s.gpr.data()), off(&s.pc), off(&s.lr), off(&s.ctr), off(&s.cr), off(&s.xer),
-                       off(s.fpr.data()), off(&s.fpscr), off(&s.msr), off(&s.hid2), off(&s.tb), off(&s.dec)};
+                       off(s.fpr.data()), off(&s.fpscr), off(&s.msr), off(&s.hid2), off(&s.tb), off(&s.dec),
+                       off(&s.dec_pending)};
     }();
     return o;
 }
@@ -311,6 +312,7 @@ struct Jit::Compiler {
     Reg value_reg_ = ZR; // store value, fetched by the caller of load_store
     bool native_fp = false; // host FPCR is the default (round to nearest, no flush to zero, no default NaN)
     u32 tlb_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
+    u64 ext_line_addr = 0;          // address of Cpu::external_line_ (bool), read after mtmsr
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
     // (and x15 = its write stamp pointer for stores); otherwise branch to `miss`.
     void tlb_probe(unsigned size, bool write, std::vector<Emitter::Label>& miss);
@@ -375,7 +377,7 @@ bool fp_class(u32 ins, bool& update, unsigned& update_reg) {
 
 // Other instructions the block runs through the interpreter's implementation, in place:
 // multiple/string loads and stores, reservations, cache-block operations, barriers,
-// traps and mfmsr. None of them reads the time base or changes MSR or the MMU.
+// traps. None of them reads the time base or changes MSR or the MMU.
 // They may write any GPR, so the register cache is dropped after them.
 // mfspr of an SPR that holds plain state. Not the time base, DEC or the
 // performance counters: the System advances them only between run() calls, so
@@ -404,8 +406,6 @@ bool interp_class(u32 ins) {
     case 1014: case 86: case 54: case 470: case 982: case 278: case 246: // dcbz dcbf dcbst dcbi icbi dcbt dcbtst
     case 598: case 854:                      // sync, eieio
     case 4:                                  // tw
-    case 83:                                 // mfmsr
-    case 146:                                // mtmsr (helper_exec decides whether the block may go on)
     case 533: case 597: case 661: case 725:  // lswx lswi stswx stswi
         return true;
 
@@ -709,6 +709,43 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         }
         if (xo10 == 371U) return false;
         [[fallthrough]];
+    }
+    case 83: { // mfmsr (Dolphin JitArm64::mfmsr): a load of MSR; privileged, so in
+               // problem state the block leaves and the interpreter raises the exception
+        ld(T0, o.msr);
+        const auto supervisor = e.tbz(T0, 14); // MSR[PR]
+        exit_const(pc, i, kExitFallback);
+        e.bind_here(supervisor);
+        e.mov(false, def(rt), T0);
+        return true;
+    }
+    case 146: { // mtmsr (Dolphin JitArm64::mtmsr, then its check for pending exceptions):
+                // natively when only MSR[EE] changes (the SDK's OSDisableInterrupts /
+                // OSRestoreInterrupts); any other change, or problem state, goes to the
+                // interpreter outside the block. When EE turns on while the external line
+                // or a decrementer interrupt is pending, the block leaves for run().
+        ld(T0, o.msr);
+        const auto supervisor = e.tbz(T0, 14);
+        exit_const(pc, i, kExitFallback);
+        e.bind_here(supervisor);
+        const Reg s = get(rt);
+        e.eor(false, T1, T0, s);
+        e.mov_imm(false, T2, ~MSR_EE);
+        e.and_(false, T1, T1, T2);
+        const auto only_ee = e.cbz(false, T1);
+        exit_const(pc, i, kExitFallback);
+        e.bind_here(only_ee);
+        st(s, o.msr);
+        const auto ee_off = e.tbz(s, 15); // MSR[EE]
+        e.mov_imm(true, T3, ext_line_addr);
+        e.ldr(1, T3, T3, 0);
+        e.ldr(1, T4, kState, o.dec_pending);
+        e.orr(false, T3, T3, T4);
+        const auto nothing_pending = e.cbz(false, T3);
+        exit_const(pc + 4U, i + 1U, kExitRecheck);
+        e.bind_here(nothing_pending);
+        e.bind_here(ee_off);
+        return true;
     }
     case 467: { // mfspr / mtspr: only XER, LR, CTR
         const unsigned n = ((ins >> 16) & 0x1FU) | (((ins >> 11) & 0x1FU) << 5);
@@ -1613,6 +1650,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     c.link_ctx_off = static_cast<u32>(reinterpret_cast<const char*>(&link_context_) - reinterpret_cast<const char*>(this));
     c.native_fp = native_fp_;
     c.tlb_off = static_cast<u32>(reinterpret_cast<const char*>(tlb_.data()) - reinterpret_cast<const char*>(this));
+    c.ext_line_addr = reinterpret_cast<u64>(&cpu_.external_line_);
     c.epoch_off = static_cast<u32>(reinterpret_cast<const char*>(&bus_write_epoch_) - reinterpret_cast<const char*>(this));
     c.dispatch_off = static_cast<u32>(reinterpret_cast<const char*>(dispatch_.data()) - reinterpret_cast<const char*>(this));
     if (time_.cycles_per_tick != 0U)

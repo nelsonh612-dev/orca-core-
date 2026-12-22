@@ -923,7 +923,7 @@ TEST_CASE(jit_directed_interrupts_off_and_on_stay_in_the_block) {
     };
     Jit::Stats st{};
     CHECK(lockstep_same(init, 7000, 1000, nothing, &st));
-    CHECK(st.helper_steps >= 2000U);
+    CHECK_EQ(st.helper_steps, 0U);  // mfmsr / mtmsr are translated (Dolphin JitArm64::mfmsr / mtmsr)
     CHECK_EQ(st.recheck_exits, 0U); // nothing pending: interrupts on and off stay in the block
     // EE turned on while an interrupt is pending: the block leaves at once and the
     // interrupt is taken where the interpreter takes it
@@ -941,6 +941,31 @@ TEST_CASE(jit_directed_interrupts_off_and_on_stay_in_the_block) {
     };
     CHECK(lockstep_same(pending, 300, 100, nothing, &st));
     CHECK(st.recheck_exits >= 1U);
+}
+
+TEST_CASE(jit_directed_msr_changes_beyond_ee_and_problem_state) {
+    if (!jit::host_can_execute()) return;
+    // mtmsr changing more than EE (here FP) and mfmsr in problem state leave the
+    // block for the interpreter, which gives the reference result (a program
+    // exception for the privileged mfmsr)
+    auto fp_bit = [](Machine& m) {
+        m.code(kCode, {X31(83, 3, 0, 0),                              // mfmsr r3
+                       D(24, 3, 3, 0x2000),                           // ori r3, r3, FP
+                       X31(146, 3, 0, 0),                             // mtmsr r3
+                       D(14, 5, 5, 1),                                // r5++
+                       21U << 26 | 3U << 21 | 3U << 16 | 19U << 6 | 17U << 1, // rlwinm r3, r3, 0, 19, 17 (FP off)
+                       X31(146, 3, 0, 0),                             // mtmsr r3
+                       B(-0x18)});
+        m.s().pc = kCode;
+    };
+    CHECK(lockstep_same(fp_bit, 3000, 500, nothing));
+    auto user = [](Machine& m) {
+        m.code(0x700, {B(0)});                                        // program exception handler: b .
+        m.code(kCode, {D(14, 7, 7, 1), X31(83, 3, 0, 0), B(-0x8)});   // r7++; mfmsr r3 (privileged)
+        m.s().pc = kCode;
+        m.s().msr |= 0x4000U;                                         // MSR[PR]
+    };
+    CHECK(lockstep_same(user, 200, 50, nothing));
 }
 
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {

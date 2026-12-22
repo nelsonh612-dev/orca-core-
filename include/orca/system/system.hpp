@@ -251,6 +251,7 @@ private:
     bool idle_candidate(u32 pc, unsigned& length);
     std::array<std::pair<u32, u32>, 64> idle_rejects_{}; // pc -> first instruction word of rejected loops
     u64 idle_skips_{0}, idle_skipped_{0};
+    u32 idle_loop_pc_{~0U}; // the last busy-wait loop skipped (checked before each JIT run)
     u32 endless_loop_pc_{0}, endless_loop_length_{0};
 
     SystemConfig config_;

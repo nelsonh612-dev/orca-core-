@@ -464,6 +464,16 @@ RunResult System::run(u64 max_cycles) {
         u64 steps = 1;
         ++run_slices_;
         const u32 pc_before = cpu_->state().pc;
+        if (jit_ && !stop_pc_ && config_.idle_skip && pc_before == idle_loop_pc_) {
+            // the CPU is back at a busy-wait loop skipped before: skip it again before
+            // the JIT spins through it natively until the next event (Dolphin skips an
+            // idle loop as soon as its branch is taken)
+            const u64 skips = idle_skips_;
+            (void)try_idle_skip(end);
+            if (idle_skips_ != skips) continue;
+            idle_loop_pc_ = ~0U; // not idle any more (or an event is due): the JIT runs it
+            if (cpu_->state().pc != pc_before) continue;
+        }
         if (jit_ && !stop_pc_) {
             const ppc::Jit::Result jr = jit_->run(steps_until_next_event(end), timebase_remainder_);
             s = jr.result;
@@ -605,6 +615,7 @@ bool System::try_idle_skip(u64 end) {
     cpu_->add_retired(skipped);
     ++idle_skips_;
     idle_skipped_ += skipped;
+    idle_loop_pc_ = pc;
     return true;
 }
 
