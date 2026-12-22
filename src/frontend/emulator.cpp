@@ -778,6 +778,13 @@ std::string Emulator::diagnostics() {
     }
     if (auto* k = sys_->ios()) out += "\n" + k->activity();
     if (auto* bt = sys_->bluetooth()) out += "\nWii Remote 1: " + bt->remote(0).trace();
+    {   // what the core holds for GameCube controller 1 (the SI answers polls with it)
+        const hw::PadState& p = pads_[0]->state;
+        char pb[128];
+        std::snprintf(pb, sizeof pb, "\nGC pad 1: buttons %04X stick %u,%u C %u,%u L %u R %u%s", p.buttons, p.stick_x, p.stick_y,
+                      p.cstick_x, p.cstick_y, p.trigger_l, p.trigger_r, pads_[0]->need_origin ? " (origin not read yet)" : "");
+        out += pb;
+    }
     return out;
 }
 
