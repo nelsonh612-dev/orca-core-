@@ -125,6 +125,12 @@ public:
     // The threshold of backends initialized from now on; `background` false
     // builds each program at once (its first use draws with it).
     static void set_default_specialization(int threshold, bool background = true) noexcept;
+    // Attributes interpolated by the GPU (Dolphin's approach) instead of evaluated per
+    // pixel from per-triangle slopes in the software rasterizer's operation order:
+    // far less work per pixel, values can differ in the last bits (not bit-exact).
+    // Applies to backends initialized from now on; off by default.
+    static void set_default_fast_attributes(bool on) noexcept;
+    bool fast_attributes() const noexcept;
     u64 specialized_draws() const noexcept;
     u64 specialized_builds() const noexcept;
 
@@ -156,6 +162,7 @@ public:
 private:
     static int default_spec_threshold_;
     static bool default_spec_background_;
+    static bool default_fast_attributes_;
     u64 xfb_encodes_{0}, presented_{0}, texture_copy_encodes_{0}, tex_from_copies_{0};
     struct Impl;
     std::unique_ptr<Impl> impl_;

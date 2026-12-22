@@ -23,7 +23,33 @@ void main() {
 }
 )GLSL";
 
-// The backend prepends "#version 320 es" and "#define ORCA_STATS 0|1".
+// Fast attributes (Backend::set_default_fast_attributes): the per-vertex values of the
+// software rasterizer's attributes (z, 1/w, colours, tex * 1/w) go to the fragment
+// shader as varyings. w = 1, so the GPU interpolates them linearly in screen space,
+// as the per-triangle slopes do.
+const char* kVertexShaderFast = R"GLSL(#version 320 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_attr0;
+layout(location = 2) in vec4 a_attr1;
+layout(location = 3) in vec4 a_attr2;
+layout(location = 4) in vec4 a_attr3;
+layout(location = 5) in vec4 a_attr4;
+layout(location = 6) in vec4 a_attr5;
+layout(location = 7) in vec4 a_attr6;
+layout(location = 8) in vec4 a_attr7;
+layout(location = 9) in vec4 a_attr8;
+uniform vec2 u_off;
+out highp vec4 v_attr[9];
+void main() {
+    vec2 e = (floor((a_pos - u_off) * 16.0 + 0.5) - 9.0) / 16.0 + 0.5;
+    gl_Position = vec4(e / vec2(320.0, 264.0) - 1.0, 0.0, 1.0);
+    v_attr[0] = a_attr0; v_attr[1] = a_attr1; v_attr[2] = a_attr2; v_attr[3] = a_attr3; v_attr[4] = a_attr4;
+    v_attr[5] = a_attr5; v_attr[6] = a_attr6; v_attr[7] = a_attr7; v_attr[8] = a_attr8;
+}
+)GLSL";
+
+// The backend prepends "#version 320 es", "#define ORCA_STATS 0|1" and "#define ORCA_FAST 0|1".
 const char* kFragmentShader = R"GLSL(
 #extension GL_EXT_shader_framebuffer_fetch : require
 precision highp float;
@@ -72,6 +98,17 @@ int sext(uint v, int n) { return bitfieldExtract(int(v), 0, n); }
 int u8(int v) { return v & 255; }
 
 // ---------------------------------------------------------------- attributes
+#if ORCA_FAST
+// attribute values at this pixel and their screen-space steps (fixed per triangle):
+// the value at another pixel of the 2x2 block is extrapolated along the plane
+in highp vec4 v_attr[9];
+vec4 g_v[9], g_dx[9], g_dy[9];
+int g_x, g_y;
+float attr(int a, int x, int y) {
+    int r = a >> 2, c = a & 3;
+    return g_v[r][c] + float(x - g_x) * g_dx[r][c] + float(y - g_y) * g_dy[r][c];
+}
+#else
 vec4 g_ctx;
 int g_base;
 // value of attribute `a` at EFB pixel (x, y), in the software rasterizer's operation order
@@ -83,6 +120,7 @@ float attr(int a, int x, int y) {
     v = v + s.y * dy;
     return v;
 }
+#endif
 const int A_Z = 0, A_W = 1, A_COL = 2, A_TEX = 10;
 vec2 tex_uv(int i, int x, int y) {
     float iw = 1.0 / attr(A_W, x, y);
@@ -184,8 +222,13 @@ void main() {
     uvec4 old_color = o_color, old_depth = o_depth;
     uint gen = R(0x00u), zmode = R(0x40u), zc = R(0x43u);
     uint fmt = B(zc, 0, 3);
+#if ORCA_FAST
+    g_x = x; g_y = y;
+    for (int k = 0; k < 9; ++k) { g_v[k] = v_attr[k]; g_dx[k] = dFdx(v_attr[k]); g_dy[k] = dFdy(v_attr[k]); }
+#else
     g_base = gl_PrimitiveID * 35;
     g_ctx = texelFetch(u_tri, g_base);
+#endif
     float zf;
     if (u_zs1.w != 0.0) {   // z freeze: the frozen slope
         precise float zx = u_zs0.w + float(x - int(u_zs1.y));

@@ -736,6 +736,55 @@ TEST_CASE(gles_textures_sampled_from_gpu_copies) {
 
 // Specialized programs are really used when enabled (the second pass of this
 // suite runs every scene that way).
+// Fast attributes (GPU-interpolated varyings, Backend::set_default_fast_attributes):
+// not bit-exact by design (the GPU's interpolation rounds differently); the vertex values
+// lie on the software renderer's attribute planes, so the same scenes must stay within a
+// step or two of it.
+TEST_CASE(gles_fast_attributes_stay_close) {
+    gles::Backend::set_default_fast_attributes(true);
+    struct Reset { ~Reset() { gles::Backend::set_default_fast_attributes(false); } } reset;
+    {
+        Twin t;
+        CHECK(t.gl.be->fast_attributes());
+        t.scene();
+        t.prim(0x90, {{0, 0, -0.5f, 0xFF0000FFU}, {200, 0, -0.5f, 0x00FF00FFU}, {0, 150, -0.5f, 0x0000FF80U}});
+        t.prim(0x90, {{100.3f, 20.7f, -0.5f, 0xABCDEFFFU}, {400.9f, 33.1f, -0.5f, 0x123456FFU}, {170.2f, 300.6f, -0.5f, 0x80FF00FFU}});
+        t.bpw(bp::ZMODE, 1U | (7U << 1) | (1U << 4));
+        t.prim(0x90, {{10, 100, -0.9f, 0xFF00FFFFU}, {200, 110, -0.1f, 0xFF00FFFFU}, {30, 250, -0.5f, 0xFF00FFFFU}});
+        t.bpw(bp::ZMODE, 1U | (3U << 1) | (1U << 4));
+        t.prim(0x90, {{0, 120, -0.5f, 0x00FFFFFFU}, {220, 130, -0.5f, 0x00FFFFFFU}, {20, 260, -0.5f, 0x00FFFFFFU}});
+        CHECK(t.run());
+        const Diff d = t.diff();
+        report("fast: gradients + depth", d);
+        CHECK(d.color < 50U);          // measured with Mesa: 1 pixel, 1 step
+        CHECK(d.max_channel <= 2U);
+        CHECK(d.max_depth <= 4U);      // measured: 2 (of 2^24)
+    }
+    {
+        Twin t;
+        t.scene();
+        t.ram(0x2000, tile565());
+        t.tex_scene(4, 4, 4, 0x2000);
+        t.bpw(0x80, 1U | (1U << 2) | (1U << 4));
+        t.tprim(0x80, {{40, 0, -0.5f, 0xFFFFFFFFU, 0, 0}, {104, 0, -0.5f, 0xFFFFFFFFU, 1, 0}, {104, 64, -0.5f, 0xFFFFFFFFU, 1, 1}, {40, 64, -0.5f, 0xFFFFFFFFU, 0, 1}});
+        t.bpw(0x84, 32U << 8);
+        t.bpw(0x80, (1U << 4) | (1U << 7) | (2U << 5) | 1U | (1U << 2));
+        t.tprim(0x80, {{200, 100, -0.5f, 0xFFFFFFFFU, 0, 0}, {300, 120, -0.5f, 0xFFFFFFFFU, 8, 0}, {280, 220, -0.5f, 0xFFFFFFFFU, 8, 8}, {190, 200, -0.5f, 0xFFFFFFFFU, 0, 8}});
+        // perspective
+        t.xff(xf::PROJECTION, {1.2f, 0.0f, 1.6f, 0.0f, -1.0f / 9.0f, -10.0f / 9.0f});
+        t.xfw(xf::PROJECTION + 6, 0);
+        t.bpw(bp::TEV_COLOR_ENV, 15U | (8U << 4) | (10U << 8) | (15U << 12) | (1U << 19));
+        t.tprim(0x80, {{-1.0f, -0.6f, -1.5f, 0xFF8000FFU, 0, 0}, {1.0f, -0.6f, -1.5f, 0x00FF80FFU, 4, 0},
+                       {1.0f, 0.6f, -6.0f, 0x8000FFFFU, 4, 4}, {-1.0f, 0.6f, -6.0f, 0xFFFFFFFFU, 0, 4}});
+        CHECK(t.run());
+        const Diff d = t.diff();
+        report("fast: textures + perspective", d);
+        CHECK(d.color < 50U);          // measured with Mesa: 2 pixels, 1 step
+        CHECK(d.max_channel <= 2U);
+        CHECK(d.max_depth <= 4U);
+    }
+}
+
 TEST_CASE(gles_specialized_programs_draw) {
     Twin t;
     t.gl.be->set_specialization(0);

@@ -3,6 +3,9 @@
 #define EGL_NO_X11
 #endif
 #include "orca/gpu/gles/backend.hpp"
+
+#include <cmath>
+#include <cstdint>
 #include "orca/gpu/texture_decoder.hpp"
 #include "orca/gpu/sw/efb_copy.hpp"
 #include "gles_shaders.hpp"
@@ -23,6 +26,7 @@ namespace orca::gpu::gles {
 namespace {
 
 constexpr int kW = static_cast<int>(sw::kEfbWidth), kH = static_cast<int>(sw::kEfbHeight);
+constexpr unsigned kFastFloats = 2U + 36U; // fast attributes: x, y + 9 vec4 per vertex
 constexpr std::size_t kTexelsPerTriangle = 35;
 
 int iround(float x) {
@@ -57,6 +61,43 @@ void triangle_slopes(const sw::ScreenVertex& v0, const sw::ScreenVertex& v1, con
         for (unsigned c = 0; c < 4; ++c) slope(v0.color[i][c], v1.color[i][c], v2.color[i][c]);
     for (unsigned i = 0; i < 8; ++i)
         for (unsigned c = 0; c < 3; ++c) slope(v0.tex[i][c] * w[0], v1.tex[i][c] * w[1], v2.tex[i][c] * w[2]);
+}
+
+// Fast attributes: per-vertex values chosen on the software rasterizer's attribute
+// planes (the same slopes as triangle_slopes), evaluated at the point that the GPU's
+// interpolation of each vertex stands for: the vertex shader's snapped position, and
+// the pixel centre (p + 0.5) mapped to the software sample (p + 0.495). The GPU's
+// linear interpolation then reproduces those planes up to float rounding.
+void fast_vertices(const sw::ScreenVertex* t, s32 xo, s32 yo, std::vector<float>& out) {
+    const sw::ScreenVertex& v0 = t[0];
+    const float bx = v0.screen[0] - static_cast<float>(xo), by = v0.screen[1] - static_cast<float>(yo);
+    const float dx10 = t[1].screen[0] - v0.screen[0], dx20 = t[2].screen[0] - v0.screen[0];
+    const float dy10 = t[1].screen[1] - v0.screen[1], dy20 = t[2].screen[1] - v0.screen[1];
+    const float C = dx20 * dy10 - dx10 * dy20;
+    float vals[3][36];
+    for (unsigned k = 0; k < 3; ++k) {
+        const sw::ScreenVertex& v = t[k];
+        const float iw = 1.0f / v.clip[3];
+        float* o = vals[k];
+        o[0] = v.screen[2]; o[1] = iw;
+        for (unsigned i = 0; i < 2; ++i) for (unsigned c = 0; c < 4; ++c) o[2 + 4 * i + c] = v.color[i][c];
+        for (unsigned i = 0; i < 8; ++i) for (unsigned c = 0; c < 3; ++c) o[10 + 3 * i + c] = v.tex[i][c] * iw;
+        o[34] = 0.0f; o[35] = 0.0f;
+    }
+    for (unsigned k = 0; k < 3; ++k) {
+        const sw::ScreenVertex& v = t[k];
+        // the vertex shader: e = (floor(16 * p + 0.5) - 9) / 16 + 0.5; software sample = GL point - 0.005
+        const float gx = (std::floor((v.screen[0] - static_cast<float>(xo)) * 16.0f + 0.5f) - 9.0f) / 16.0f + 0.5f - 0.005f;
+        const float gy = (std::floor((v.screen[1] - static_cast<float>(yo)) * 16.0f + 0.5f) - 9.0f) / 16.0f + 0.5f - 0.005f;
+        out.insert(out.end(), {v.screen[0], v.screen[1]});
+        for (unsigned a = 0; a < 36; ++a) {
+            if (C == 0.0f || a >= 34U) { out.push_back(vals[k][a]); continue; }
+            const float f0 = vals[0][a], d10 = vals[1][a] - f0, d20 = vals[2][a] - f0;
+            const float A = (d20 * dy10 - d10 * dy20) / C;
+            const float B = (dx20 * d10 - dx10 * d20) / C;
+            out.push_back(f0 + A * (gx - bx) + B * (gy - by));
+        }
+    }
 }
 
 u32 bits(u32 v, unsigned sh, unsigned n) { return (v >> sh) & ((1U << n) - 1U); }
@@ -221,6 +262,7 @@ struct Backend::Impl {
     int spec_threshold{-1};        // draws of a configuration before it is specialized; -1 = never
     bool parallel_compile{false};
     GLuint vs_shader{0};
+    bool fast{false};              // attributes as varyings (set_default_fast_attributes)
     std::string frag_prefix;
     GLuint prog{0}, vao{0}, vbo{0}, fbo{0}, efb[2]{0, 0}, dummy{0}, tri_buf{0}, tri_tex{0};
     // Display (XFB) copies encoded on the GPU (see encode_xfb): 0 = not set up yet
@@ -1098,7 +1140,8 @@ bool Backend::init(std::string& error) {
         if (std::strcmp(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i))), "GL_EXT_shader_framebuffer_fetch") == 0) fetch = true;
     if (!fetch) { error = "GL_EXT_shader_framebuffer_fetch is required"; return false; }
     Impl& g = *impl_;
-    const GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader, error);
+    g.fast = default_fast_attributes_;
+    const GLuint vs = compile(GL_VERTEX_SHADER, g.fast ? kVertexShaderFast : kVertexShader, error);
     if (vs == 0) return false;
     // Bounding box / quad counters need one storage buffer and one image in the fragment
     // stage; without them the shader is built without that code and the PE reports it.
@@ -1106,7 +1149,8 @@ bool Backend::init(std::string& error) {
     glGetIntegerv(GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS, &frag_ssbo);
     glGetIntegerv(GL_MAX_FRAGMENT_IMAGE_UNIFORMS, &frag_images);
     g.stats_supported = frag_ssbo >= 1 && frag_images >= 1;
-    g.frag_prefix = std::string("#version 320 es\n#define ORCA_STATS ") + (g.stats_supported ? "1" : "0") + "\n";
+    g.frag_prefix = std::string("#version 320 es\n#define ORCA_STATS ") + (g.stats_supported ? "1" : "0") +
+                    "\n#define ORCA_FAST " + (g.fast ? "1" : "0") + "\n";
     const std::string fsrc = g.frag_prefix + kFragmentShader;
     const GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc.c_str(), error);
     if (fs == 0) { glDeleteShader(vs); return false; }
@@ -1155,7 +1199,16 @@ bool Backend::init(std::string& error) {
     glBindVertexArray(g.vao);
     glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+    if (g.fast) { // position + 9 vec4 of attributes per vertex
+        constexpr GLsizei stride = kFastFloats * sizeof(float);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, nullptr);
+        for (GLuint k = 0; k < 9; ++k) {
+            glEnableVertexAttribArray(1 + k);
+            glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(static_cast<std::uintptr_t>((2 + 4 * k) * sizeof(float))));
+        }
+    } else {
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+    }
     glGenTextures(2, g.efb);
     for (GLuint t : g.efb) {
         glBindTexture(GL_TEXTURE_2D, t);
@@ -1306,18 +1359,24 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         const s32 ox = static_cast<s32>(bits(so, 0, 9)) << 1, oy = static_cast<s32>(bits(so, 10, 9)) << 1;
         verts_.clear();
         slopes_.clear();
-        verts_.reserve(tris_.size() * 6U);
-        slopes_.reserve(tris_.size() * kTexelsPerTriangle * 4U);
-        for (const auto& t : tris_) {
-            for (const sw::ScreenVertex& v : t) verts_.insert(verts_.end(), {v.screen[0], v.screen[1]});
-            triangle_slopes(t[0], t[1], t[2], ox, oy, slopes_);
+        if (g.fast) {
+            // per vertex: x, y, then z, 1/w, colours, tex * 1/w (+ 2 unused) on the software planes
+            verts_.reserve(tris_.size() * 3U * kFastFloats);
+            for (const auto& t : tris_) fast_vertices(t.data(), ox, oy, verts_);
+        } else {
+            verts_.reserve(tris_.size() * 6U);
+            slopes_.reserve(tris_.size() * kTexelsPerTriangle * 4U);
+            for (const auto& t : tris_) {
+                for (const sw::ScreenVertex& v : t) verts_.insert(verts_.end(), {v.screen[0], v.screen[1]});
+                triangle_slopes(t[0], t[1], t[2], ox, oy, slopes_);
+            }
+            glBindBuffer(GL_TEXTURE_BUFFER, g.tri_buf);
+            glBufferData(GL_TEXTURE_BUFFER, static_cast<GLsizeiptr>(slopes_.size() * sizeof(float)), slopes_.data(), GL_STREAM_DRAW);
+            glActiveTexture(GL_TEXTURE8);
+            glBindTexture(GL_TEXTURE_BUFFER, g.tri_tex);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g.tri_buf);
+            glUniform1i(P.u_tri, 8);
         }
-        glBindBuffer(GL_TEXTURE_BUFFER, g.tri_buf);
-        glBufferData(GL_TEXTURE_BUFFER, static_cast<GLsizeiptr>(slopes_.size() * sizeof(float)), slopes_.data(), GL_STREAM_DRAW);
-        glActiveTexture(GL_TEXTURE8);
-        glBindTexture(GL_TEXTURE_BUFFER, g.tri_tex);
-        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g.tri_buf);
-        glUniform1i(P.u_tri, 8);
         glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts_.size() * sizeof(float)), verts_.data(), GL_STREAM_DRAW);
         // statistics: upload what the CPU changed (BP 0x55-0x57) and arm the shader
@@ -1342,7 +1401,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
             for (const Range& ry : yr) {
                 glUniform2f(P.u_off, static_cast<float>(rx.off), static_cast<float>(ry.off));
                 glScissor(rx.start, ry.start, rx.end - rx.start, ry.end - ry.start);
-                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts_.size() / 2U));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g.fast ? tris_.size() * 3U : verts_.size() / 2U));
                 ++draws_;
                 if (P.id != g.main_prog.id) ++g.spec_draws;
             }
@@ -1661,6 +1720,9 @@ bool Backend::encode_texture_copy(const sw::TexCopyPlan& plan, u32& handle, std:
 }
 
 int Backend::default_spec_threshold_ = 8;
+bool Backend::default_fast_attributes_ = false;
+void Backend::set_default_fast_attributes(bool on) noexcept { default_fast_attributes_ = on; }
+bool Backend::fast_attributes() const noexcept { return impl_->fast; }
 bool Backend::default_spec_background_ = true;
 void Backend::set_default_specialization(int threshold, bool background) noexcept {
     default_spec_threshold_ = threshold;
