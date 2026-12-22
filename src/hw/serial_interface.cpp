@@ -102,6 +102,10 @@ bool SerialInterface::mmio_read(u32 offset, unsigned size, u64& value) {
         const unsigned c = offset / 0xCU, r = offset % 0xCU;
         if (r == 0U) { value = outbuf_[c]; return true; }
         value = r == 4U ? inbuf_h_[c] : inbuf_l_[c];
+        if (c == 0U) {
+            ++ch0_reads_;
+            if (r == 4U) { ch0_last_hi_ = inbuf_h_[0]; ch0_pressed_seen_ = static_cast<u16>(ch0_pressed_seen_ | ((inbuf_h_[0] >> 16U) & 0x1F7FU)); }
+        }
         sisr_ &= ~(si::SR_RDST << si::sisr_shift(c)); // data consumed (Dolphin: reading either word)
         update_interrupt();
         return true;
@@ -175,6 +179,12 @@ bool SerialInterface::start_transfer() {
     if (in_len == 0U) in_len = 128U;
     const std::vector<u8> out(io_.begin(), io_.begin() + out_len);
     std::optional<std::vector<u8>> response;
+    if (channel == 0U) {
+        char c[8];
+        std::snprintf(c, sizeof c, " %02X", out.empty() ? 0U : out[0]);
+        ch0_commands_ += c;
+        if (ch0_commands_.size() > 24U) ch0_commands_.erase(0, ch0_commands_.size() - 24U);
+    }
     if (devices_[channel]) {
         std::string error;
         response = devices_[channel]->transfer(out, error);
@@ -201,6 +211,7 @@ bool SerialInterface::start_transfer() {
 // Dolphin UpdateDevices: every channel; success sets RDST, no response sets
 // NOREP and ERRSTAT; ERRLATCH keeps any error until the buffer is rewritten.
 void SerialInterface::poll() {
+    ++polls_;
     for (unsigned c = 0; c < 4; ++c) {
         const unsigned sh = si::sisr_shift(c);
         u32 errlatch = inbuf_h_[c] & 0x40000000U;
@@ -217,6 +228,14 @@ void SerialInterface::poll() {
         inbuf_h_[c] = (inbuf_h_[c] & ~0x40000000U) | errlatch;
     }
     update_interrupt();
+}
+
+std::string SerialInterface::activity() const {
+    char b[200];
+    std::snprintf(b, sizeof b, "SI: SIPOLL %08X, %llu polls, channel 0 buffer read %llu times (last high word %08X, buttons seen by the game %04X)%s%s",
+                  sipoll_, static_cast<unsigned long long>(polls_), static_cast<unsigned long long>(ch0_reads_), ch0_last_hi_,
+                  ch0_pressed_seen_, ch0_commands_.empty() ? "" : ", commands", ch0_commands_.c_str());
+    return b;
 }
 
 } // namespace orca::hw

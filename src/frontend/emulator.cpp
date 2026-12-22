@@ -781,9 +781,11 @@ std::string Emulator::diagnostics() {
     {   // what the core holds for GameCube controller 1 (the SI answers polls with it)
         const hw::PadState& p = pads_[0]->state;
         char pb[128];
-        std::snprintf(pb, sizeof pb, "\nGC pad 1: buttons %04X stick %u,%u C %u,%u L %u R %u%s", p.buttons, p.stick_x, p.stick_y,
-                      p.cstick_x, p.cstick_y, p.trigger_l, p.trigger_r, pads_[0]->need_origin ? " (origin not read yet)" : "");
+        std::snprintf(pb, sizeof pb, "\nGC pad 1: buttons %04X (pressed since boot %04X) stick %u,%u C %u,%u L %u R %u%s", p.buttons,
+                      pad_pressed_since_boot_[0], p.stick_x, p.stick_y, p.cstick_x, p.cstick_y, p.trigger_l, p.trigger_r,
+                      pads_[0]->need_origin ? " (origin not read yet)" : "");
         out += pb;
+        out += "\n" + sys_->si().activity();
     }
     return out;
 }
@@ -891,6 +893,7 @@ void Emulator::set_pad(unsigned port, const hw::PadState& state) {
     if (!sys_ || port > 3U) return;
     sys_->si().connect(port, pads_[port]);
     pads_[port]->state = state;
+    pad_pressed_since_boot_[port] = static_cast<u16>(pad_pressed_since_boot_[port] | state.buttons);
 }
 
 void Emulator::set_remote(unsigned index, const wiimote::InputState& state) {

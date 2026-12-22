@@ -124,6 +124,7 @@ private:
     Settings settings_;
     std::unique_ptr<system::System> sys_;
     std::array<std::shared_ptr<hw::StandardController>, 4> pads_{};
+    std::array<u16, 4> pad_pressed_since_boot_{}; // diagnostics: every button the frontend set
     bool wii_{false};
     std::string game_id_;
     disc::ImageFormat format_{disc::ImageFormat::Raw};

@@ -100,6 +100,9 @@ public:
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
     bool mmio_write(u32 offset, unsigned size, u64 value) override;
     const char* mmio_name() const noexcept override { return "SI"; }
+    // Diagnostics: SIPOLL, polls so far, CPU reads of channel 0's input buffer (and the
+    // last high word read), and the last transfer commands on channel 0.
+    std::string activity() const;
     std::string mmio_error() const override { return last_error_; }
 
 private:
@@ -114,6 +117,10 @@ private:
     u32 sipoll_{492U << 16U}, comcsr_{0}, sisr_{0}, exilk_{0};
     std::array<u8, 128> io_{};
     std::string last_error_;
+    u64 polls_{0}, ch0_reads_{0};
+    u32 ch0_last_hi_{0};
+    u16 ch0_pressed_seen_{0};
+    std::string ch0_commands_;
 };
 
 } // namespace orca::hw
