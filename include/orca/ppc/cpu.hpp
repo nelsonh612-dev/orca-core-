@@ -183,6 +183,8 @@ private:
     IcacheInvalidateHandler icbi_handler_;
     std::unordered_map<u32, std::array<u8, 32>> locked_cache_;
     u64 locked_cache_generation_{0}; // changes whenever a line is added or the cache is discarded
+    // physical page -> locked lines in it (the JIT's translation cache never maps such a page)
+    std::unordered_map<u32, u32> locked_pages_;
     // Set when a computational FP instruction completes with FPSCR[FEX] = 1
     // and MSR[FE0|FE1] != 0: step() then takes the program exception.
     bool fp_program_pending_{false};

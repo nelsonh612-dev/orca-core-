@@ -877,7 +877,7 @@ Cpu::Outcome Cpu::write_spr(unsigned n, u32 v) {
     case spr::HID0: s.hid0 = v; return Outcome::done();
     case spr::HID1: s.hid1 = v; return Outcome::done();
     case spr::HID2:
-        if ((v & HID2_LCE) == 0U) { locked_cache_.clear(); ++locked_cache_generation_; } // disabling the locked cache discards its lines
+        if ((v & HID2_LCE) == 0U) { locked_cache_.clear(); locked_pages_.clear(); ++locked_cache_generation_; } // disabling the locked cache discards its lines
         s.hid2 = v; return Outcome::done();
     case spr::HID4: s.hid4 = v; return Outcome::done();
     case spr::IABR:

@@ -1082,6 +1082,32 @@ TEST_CASE(jit_directed_fp_loads_and_stores_stay_in_the_block) {
     CHECK(lockstep_same(into_code, 300, 50, nothing));
 }
 
+TEST_CASE(jit_directed_locked_cache_dma_keeps_the_translation_cache) {
+    if (!jit::host_can_execute()) return;
+    // A locked-cache DMA that rewrites lines already allocated does not change which
+    // pages hold locked lines: the translation cache keeps its entries (one fill per
+    // page, not one per DMA), and the results match the interpreter
+    auto init = [](Machine& m) {
+        m.code(kCode, {31U << 26 | 5U << 21 | SPR(922) << 11 | 467U << 1,   // mtspr DMAU, r5
+                       31U << 26 | 6U << 21 | SPR(923) << 11 | 467U << 1,   // mtspr DMAL, r6 (to the cache)
+                       D(36, 7, 3, 0),                                      // stw r7, 0(r3)
+                       D(32, 8, 3, 0x1000),                                 // lwz r8, 0x1000(r3)
+                       D(36, 8, 3, 0x2004),                                 // stw r8, 0x2004(r3)
+                       D(14, 7, 7, 1),                                      // addi r7, r7, 1
+                       B(-0x18)});
+        m.s().pc = kCode;
+        m.s().hid2 = HID2_LCE;
+        m.s().gpr[3] = kData;
+        m.s().gpr[5] = 0x00020000U | 1U;                 // memory 0x20000, 4 lines
+        m.s().gpr[6] = 0xE0000000U | 0x10U | 0x2U;       // locked cache 0xE0000000, load, trigger
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 7000, 700, nothing, &st));
+    std::printf("[jit] locked-cache DMA loop: %llu translation-cache fills for %llu block instructions\n",
+                static_cast<unsigned long long>(st.tlb_fills), static_cast<unsigned long long>(st.block_steps));
+    CHECK(st.tlb_fills <= 16U);
+}
+
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {
     if (!jit::host_can_execute()) return;
     // A loop that calls a function (bl / blr) and one that calls through CTR

@@ -1746,8 +1746,7 @@ void Jit::tlb_fill(u32 ea, bool write) {
     const u32 pp = t.physical & ~0xFFFU;
     u8* host = bus_.ram_pointer(pp, 0x1000U);
     if (host == nullptr) return;
-    for (const auto& line : cpu_.locked_cache_)
-        if ((line.first & ~0xFFFU) == pp) return;
+    if (!cpu_.locked_pages_.empty() && cpu_.locked_pages_.count(pp >> 12) != 0U) return;
     if (write && (bus_.is_code_page(pp) || bus_.observes_cpu_writes() || bus_.is_watched_page(pp))) return;
     TlbEntry& en = tlb_[(ea >> 12) & (kTlbEntries - 1U)];
     const u32 tag = page | 1U;
