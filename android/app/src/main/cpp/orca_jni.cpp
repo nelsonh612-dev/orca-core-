@@ -81,6 +81,10 @@ struct Session {
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> show_diagnostics{false}; // full report while running (tap the status line)
+    // where the emulation thread's wall time goes (ns since start; emulation thread only)
+    struct AppTime {
+        orca::u64 cycles{0}, wall{0}, frame{0}, present{0}, swap{0}, sleep{0}, status{0};
+    } app_time, app_mark;
     std::mutex window_mutex;
     ANativeWindow* window{nullptr};
     AAudioStream* audio{nullptr};
@@ -218,6 +222,10 @@ bool present_gles(Session& s) {
                 s.egl_window = nullptr;
                 return false;
             }
+            // no wait for the display's refresh in eglSwapBuffers (Dolphin's V-Sync is off by
+            // default too): the emulation thread paces itself against the wall clock
+            if (eglMakeCurrent(s.egl_display, s.egl_window_surface, s.egl_window_surface, s.egl_context))
+                (void)eglSwapInterval(s.egl_display, 0);
         }
     }
     if (s.egl_window_surface == EGL_NO_SURFACE) return true; // no window: nothing to show
@@ -240,7 +248,9 @@ bool present_gles(Session& s) {
         LOGI("presenting a frame failed: %s", error.c_str());
         s.present_error = error;
     }
+    const auto t_swap = std::chrono::steady_clock::now();
     if (!eglSwapBuffers(s.egl_display, s.egl_window_surface)) drop_window_surface(s);
+    s.app_time.swap += static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_swap).count());
     return true;
 }
 
@@ -376,7 +386,10 @@ void run_loop(Session* s) {
         for (unsigned r = 0; r < 4; ++r)
             if ((connect & (1U << r)) != 0U) (void)s->emu.connect_remote(r);
         if (const int b = s->button.exchange(0); b != 0) s->emu.press_button(b == 2);
-        if (!s->emu.run_frame()) {
+        const auto t_frame = clock::now();
+        const bool ran = s->emu.run_frame();
+        const auto t_present = clock::now();
+        if (!ran) {
             std::lock_guard<std::mutex> lock(s->status_mutex);
             s->stop_reason = s->emu.error();
             LOGI("emulation stopped: %s", s->stop_reason.c_str());
@@ -391,12 +404,27 @@ void run_loop(Session* s) {
 #else
         blit(*s);
 #endif
+        const auto t_sleep = clock::now();
         // follow the wall clock
         const double emulated = static_cast<double>(s->emu.emulated_cycles() - cycles_start) / hz;
         const double wall = std::chrono::duration<double>(clock::now() - wall_start).count();
         if (emulated > wall) std::this_thread::sleep_for(std::chrono::duration<double>(emulated - wall));
         else if (wall - emulated > 0.25) { wall_start = clock::now(); cycles_start = s->emu.emulated_cycles(); }
+        const auto t_end = clock::now();
+        {
+            const auto ns = [](clock::duration d) { return static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
+            s->app_time.frame += ns(t_present - t_frame);
+            s->app_time.present += ns(t_sleep - t_present);
+            s->app_time.sleep += ns(t_end - t_sleep);
+            s->app_time.wall += ns(t_end - t_frame);
+            s->app_time.cycles = s->emu.emulated_cycles();
+        }
         const double since = std::chrono::duration<double>(clock::now() - speed_t).count();
+        const auto t_status = clock::now();
+        struct StatusTimer {
+            Session* s; clock::time_point t;
+            ~StatusTimer() { s->app_time.status += static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t).count()); }
+        } status_timer{s, t_status};
         if (since >= 1.0) {
             const double speed = static_cast<double>(s->emu.emulated_cycles() - speed_c) / hz / since;
             speed_t = clock::now();
@@ -434,7 +462,23 @@ void run_loop(Session* s) {
             // nothing shown yet: say where the game waits (for a screenshot)
             // (or whenever the user asked for it by tapping the status line)
             if (s->emu.frame().number == 0U || s->show_diagnostics.load()) s->status += "\n" + s->emu.diagnostics();
-            if (s->show_diagnostics.load()) s->status += profile_report(*s);
+            if (s->show_diagnostics.load()) {
+                s->status += profile_report(*s);
+                // the emulation thread's wall time: the profile above only sees CPU time, not waits
+                const Session::AppTime& n = s->app_time;
+                Session::AppTime& m = s->app_mark;
+                if (m.cycles != 0U && n.cycles > m.cycles) {
+                    const double es = static_cast<double>(n.cycles - m.cycles) / hz;
+                    const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };
+                    char w[240];
+                    std::snprintf(w, sizeof w,
+                                  "\nemulation thread wall ms per emulated s: %.0f = emulation %.0f + presentation %.0f (of it eglSwapBuffers %.0f) + pacing sleep %.0f; status report %.0f",
+                                  ms(n.wall, m.wall), ms(n.frame, m.frame), ms(n.present, m.present), ms(n.swap, m.swap),
+                                  ms(n.sleep, m.sleep), ms(n.status, m.status));
+                    s->status += w;
+                }
+                m = n;
+            }
         }
     }
 }
