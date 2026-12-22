@@ -777,6 +777,7 @@ std::string Emulator::diagnostics() {
         host_mark_ = std::move(now);
     }
     if (auto* k = sys_->ios()) out += "\n" + k->activity();
+    if (auto* bt = sys_->bluetooth()) out += "\nWii Remote 1: " + bt->remote(0).trace();
     return out;
 }
 

@@ -112,6 +112,7 @@ void Wiimote::status_report() {
     const u8 flags = static_cast<u8>((battery_ < 0x20 ? 1U : 0U) | (extension_present_ ? 2U : 0U) |
                                      (speaker_enabled_ ? 4U : 0U) | (camera_enabled_ ? 8U : 0U) | static_cast<unsigned>(leds_) << 4U);
     extension_reported_ = extension_present_;
+    ++status_reports_;
     out_.push_back({0x20, static_cast<u8>(buttons_ >> 8), static_cast<u8>(buttons_), flags, 0, 0, battery_});
 }
 
@@ -119,6 +120,11 @@ bool Wiimote::output_report(std::span<const u8> r) {
     if (r.size() < 2U) return fail("Wii Remote: output report " + (r.empty() ? std::string("(empty)") : hex2(r[0])) + " without payload");
     const u8 id = r[0];
     const u8 b0 = r[1];
+    {
+        std::string t = hex2(id);
+        for (std::size_t k = 1; k < std::min<std::size_t>(r.size(), 7U); ++k) t += (k == 1 ? ":" : "") + hex2(r[k]);
+        note(trace_out_, t, 8);
+    }
     const auto need = [&](std::size_t n) { return r.size() >= n + 1U ? true : fail("Wii Remote: output report " + hex2(id) + " too short"); };
     rumble_ = (b0 & 1U) != 0U;
     const bool want_ack = (b0 & 2U) != 0U;
@@ -243,6 +249,8 @@ int Wiimote::bus_write(u8 device, u8 address, int count, const u8* in) {
         std::copy_n(in, n, camera_.begin() + address);
         return n;
     case kExtensionAddr:
+        note(trace_ext_writes_, hex2(address) + "=" + hex2(n > 0 ? in[0] : 0) + (n > 1 ? "+" + std::to_string(n - 1) : "") +
+                                    (extension_present_ ? "" : " (none)"), 6);
         if (!extension_present_) return 0;
         std::copy_n(in, n, extension_.begin() + address);
         return n;
@@ -296,6 +304,8 @@ bool Wiimote::read_step() {
     } else {
         err = kErrSpace;
     }
+    note(trace_reads_, std::to_string(read_.space) + "/" + hex2(read_.device) + "/" + hex2(read_.address >> 8) + hex2(read_.address & 0xFFU) +
+                       "+" + std::to_string(n) + (err != 0U ? " err " + std::to_string(err) : ""), 6);
     std::vector<u8> rep{0x21, static_cast<u8>(buttons_ >> 8), static_cast<u8>(buttons_),
                         static_cast<u8>((err != 0U ? 0xFU : n - 1U) << 4 | err),
                         static_cast<u8>(read_.address >> 8), static_cast<u8>(read_.address)};
@@ -422,6 +432,19 @@ void Wiimote::update(const InputState& in) {
     }
     if (read_step()) return;
     data_report(in);
+}
+
+std::string Wiimote::trace() const {
+    std::string t = std::string("extension ") + (extension_present_ ? "present" : "none") + " (reported " +
+                    (extension_reported_ ? "yes" : "no") + ", " + std::to_string(status_reports_) + " status reports), mode " +
+                    hex2(mode_) + (continuous_ ? " continuous" : "") + "; out:";
+    for (const auto& o : trace_out_) t += " " + o;
+    t += "; reads:";
+    for (const auto& r : trace_reads_) t += " " + r;
+    t += "; ext writes:";
+    for (const auto& w : trace_ext_writes_) t += " " + w;
+    if (failed()) t += "; ERROR " + error_;
+    return t;
 }
 
 } // namespace orca::wiimote

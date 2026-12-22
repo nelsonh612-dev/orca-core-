@@ -96,6 +96,9 @@ public:
     u32 speaker_sample_rate() const noexcept;
 
     bool failed() const noexcept { return !error_.empty(); }
+    // Diagnostics: extension state, the console's recent output reports, memory reads
+    // and extension register writes (no input values).
+    std::string trace() const;
     const std::string& error() const noexcept { return error_; }
 
 private:
@@ -127,6 +130,12 @@ private:
     s32 predictor_{0}, step_{127};
     std::vector<s16> speaker_out_;
     std::string error_;
+    std::deque<std::string> trace_out_, trace_reads_, trace_ext_writes_;
+    u32 status_reports_{0};
+    void note(std::deque<std::string>& q, std::string s, std::size_t keep) {
+        q.push_back(std::move(s));
+        while (q.size() > keep) q.pop_front();
+    }
 };
 
 // Frontend helper (an input mapping, not hardware behaviour): the two sensor
