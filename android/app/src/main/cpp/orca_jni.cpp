@@ -302,6 +302,18 @@ void run_loop(Session* s) {
                               static_cast<unsigned long long>(s->backend->textures_from_copies()),
                               static_cast<unsigned long long>(s->emu.gpu_frames()));
                 s->status += g;
+                if (s->show_diagnostics.load()) { // texture cache since boot (decoding / uploading is host CPU time)
+                    char t[200];
+                    std::snprintf(t, sizeof t,
+                                  "\ntextures since boot: %llu decoded+uploaded (%.1f MB, %.0f ms), %llu found in the cache, %llu hashed (%.0f ms)",
+                                  static_cast<unsigned long long>(s->backend->texture_uploads()),
+                                  static_cast<double>(s->backend->texture_upload_bytes()) / 1048576.0,
+                                  static_cast<double>(s->backend->texture_upload_ns()) / 1e6,
+                                  static_cast<unsigned long long>(s->backend->texture_cache_hits()),
+                                  static_cast<unsigned long long>(s->backend->texture_hashes()),
+                                  static_cast<double>(s->backend->texture_hash_ns()) / 1e6);
+                    s->status += t;
+                }
             }
 #endif
             // nothing shown yet: say where the game waits (for a screenshot)

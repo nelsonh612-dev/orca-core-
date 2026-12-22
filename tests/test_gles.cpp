@@ -987,6 +987,31 @@ TEST_CASE(gles_timing_report) {
 
 // Texture cache invalidation: the GLES backend skips hashing while no write touched the
 // texture's RAM pages (bus write epochs); every kind of write must still be seen.
+TEST_CASE(gles_textures_kept_by_content) {
+    // Two textures used in turn by the same sampler: each is decoded and uploaded once,
+    // then found in the cache (Dolphin keeps every texture a game uses), and every
+    // draw still matches the software renderer
+    Twin t;
+    t.scene();
+    std::vector<u8> a(32U * 32U * 2U), b(32U * 32U * 2U);
+    for (std::size_t i = 0; i < a.size(); ++i) { a[i] = static_cast<u8>(i * 7U + 1U); b[i] = static_cast<u8>(i * 11U + 3U); }
+    t.ram(0x30000, a);
+    t.ram(0x40000, b);
+    t.bpw(0x80, 1U | (1U << 2) | (1U << 4));
+    auto draw = [&](u32 addr, float x) {
+        t.tex_scene(4, 32, 32, addr);
+        t.tprim(0x80, {{x, 0, -0.5f, 0xFFFFFFFFU, 0, 0}, {x + 32, 0, -0.5f, 0xFFFFFFFFU, 1, 0},
+                       {x + 32, 32, -0.5f, 0xFFFFFFFFU, 1, 1}, {x, 32, -0.5f, 0xFFFFFFFFU, 0, 1}});
+        CHECK(t.run());
+    };
+    draw(0x30000, 0);
+    draw(0x40000, 40);
+    const u64 u0 = t.gl.be->texture_uploads(), h0 = t.gl.be->texture_cache_hits();
+    for (int k = 0; k < 4; ++k) { draw(0x30000, 80.0f + 80.0f * k); draw(0x40000, 120.0f + 80.0f * k); }
+    CHECK_EQ(t.gl.be->texture_uploads(), u0);
+    CHECK(t.gl.be->texture_cache_hits() >= h0 + 8U);
+}
+
 TEST_CASE(gles_texture_cache_invalidation) {
     Twin t;
     t.scene();

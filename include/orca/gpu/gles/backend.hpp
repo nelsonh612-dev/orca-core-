@@ -146,6 +146,12 @@ public:
     // Texture binds that had to hash the texel bytes (their RAM pages were written since
     // the last check, or the texture is in TMEM).
     u64 texture_hashes() const noexcept { return tex_hashes_; }
+    // Texture cache diagnostics: textures found by content instead of decoded again,
+    // host time hashing texels / decoding + uploading, bytes uploaded.
+    u64 texture_cache_hits() const noexcept { return tex_cache_hits_; }
+    u64 texture_hash_ns() const noexcept { return tex_hash_ns_; }
+    u64 texture_upload_ns() const noexcept { return tex_upload_ns_; }
+    u64 texture_upload_bytes() const noexcept { return tex_upload_bytes_; }
 
 private:
     static int default_spec_threshold_;
@@ -159,6 +165,7 @@ private:
     u64 draws_{0};
     u64 tex_uploads_{0};
     u64 tex_hashes_{0};
+    u64 tex_cache_hits_{0}, tex_hash_ns_{0}, tex_upload_ns_{0}, tex_upload_bytes_{0};
 };
 
 // The Gpu::GpuCopies that run on `backend` (which must outlive their use:

@@ -645,6 +645,7 @@ std::string Emulator::diagnostics() {
         now.gpu_syncs = sys_->command_processor().sync_runs();
         now.reg_syncs = sys_->command_processor().register_syncs();
         now.blocks = sys_->command_processor().blocks_run();
+        now.gpu_events = sys_->command_processor().event_host_ns();
         if (const auto* j = sys_->jit()) {
             now.helper_ops = j->helper_ops();
             now.fallback_ops = j->fallback_ops();
@@ -655,9 +656,11 @@ std::string Emulator::diagnostics() {
             const auto ms = [es](u64 ns) { return static_cast<double>(ns) / 1e6 / es; };
             const auto per = [es](u64 n) { return static_cast<double>(n) / es; };
             const double run = ms(now.run - host_mark_.run), gpu = ms(now.gpu - host_mark_.gpu), dsp = ms(now.dsp - host_mark_.dsp);
-            const double ev = ms(now.events_ns - host_mark_.events_ns);
+            // event time includes the DSP and the GPU sync events (the GPU's own time is counted under GPU)
+            const double ev = ms(now.events_ns - host_mark_.events_ns), gpu_ev = ms(now.gpu_events - host_mark_.gpu_events);
+            const double other = std::max(0.0, ev - dsp - gpu_ev);
             std::snprintf(b, sizeof b, "\nhost ms per emulated s: %.0f (GPU %.0f, DSP %.0f, other device events %.0f, CPU %.0f)",
-                          run, gpu, dsp, ev > dsp ? ev - dsp : 0.0, run - gpu - (ev > dsp ? ev : dsp) > 0.0 ? run - gpu - (ev > dsp ? ev : dsp) : 0.0);
+                          run, gpu, dsp, other, std::max(0.0, run - gpu - dsp - other));
             out += b;
             std::snprintf(b, sizeof b, "\nGPU EFB copies %.0f/s: readback %.0f ms, encode %.0f ms, clear upload %.0f ms (per emulated s)",
                           per(now.copies - host_mark_.copies), ms(now.readback - host_mark_.readback),

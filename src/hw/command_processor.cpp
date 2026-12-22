@@ -141,6 +141,7 @@ void CommandProcessor::run_gpu() {
 
 void CommandProcessor::sync_gpu_callback(u64 ticks) {
     ++sync_runs_;
+    const core::HostTimer timer(event_ns_);
     const long long next = run_gpu_on_cpu(static_cast<long long>(ticks));
     syncing_suspended_ = next < 0;
     if (!syncing_suspended_)

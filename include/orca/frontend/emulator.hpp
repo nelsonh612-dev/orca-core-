@@ -155,7 +155,7 @@ private:
         gpu::Gpu::CopyPaths paths;
         std::unordered_map<u32, u64> helper_ops, fallback_ops;
         u64 fields{0}, captured{0};
-        u64 vi_started{0}, gpu_syncs{0}, reg_syncs{0}, blocks{0};
+        u64 vi_started{0}, gpu_syncs{0}, reg_syncs{0}, blocks{0}, gpu_events{0};
     } host_mark_;
     // VI fields seen by run_frame, fields captured, and why the last capture failed
     u64 fields_seen_{0}, captured_{0};

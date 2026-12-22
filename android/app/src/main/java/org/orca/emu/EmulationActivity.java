@@ -64,6 +64,7 @@ public final class EmulationActivity extends Activity implements SurfaceHolder.C
             diagnostics = !diagnostics;
             NativeLib.setDiagnostics(handle, diagnostics);
             status.setBackgroundColor(diagnostics ? 0xB0000000 : 0x00000000);
+            status.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, diagnostics ? 9f : 14f); // the whole report fits
         });
         root.addView(status);
         setContentView(root);

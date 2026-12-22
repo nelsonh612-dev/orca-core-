@@ -62,6 +62,7 @@ public:
     u64 sync_runs() const noexcept { return sync_runs_; }
     u64 register_syncs() const noexcept { return register_syncs_; }
     u64 blocks_run() const noexcept { return blocks_run_; }
+    u64 event_host_ns() const noexcept { return event_ns_; }
     u64 host_ns() const noexcept { return host_ns_; }
     CommandProcessor(mem::Bus& bus, ProcessorInterface& pi, gpu::Gpu& gpu, core::Scheduler& scheduler, bool wii = false);
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
@@ -104,6 +105,7 @@ private:
     core::Scheduler& scheduler_;
     bool syncing_suspended_{true};
     u64 sync_runs_{0}, register_syncs_{0}, blocks_run_{0};
+    u64 event_ns_{0}; // host time of the GPU sync events (part of the scheduler's event time)
     long long sync_ticks_{0};
     u16 hi_mask_;
     u16 ctrl_{0}, perf_select_{0}, unk_0a_{0};

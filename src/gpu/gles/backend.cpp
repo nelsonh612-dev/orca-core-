@@ -11,6 +11,7 @@
 #include <GLES3/gl32.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -276,6 +277,42 @@ struct Backend::Impl {
     std::array<u64, 8> tex_pkey{};  // parameters + palette only
     std::array<u64, 8> tex_epoch{}; // bus write epoch when the texels were last known equal
     std::array<bool, 8> tex_epoch_valid{};
+    // Textures kept by content (parameters + palette + texels), as Dolphin's texture
+    // cache keeps every texture a game uses instead of one per sampler: a game that
+    // switches between textures does not decode and upload them again each draw.
+    struct CachedTex { GLuint id{0}; u64 bytes{0}; u64 last_use{0}; };
+    std::unordered_map<u64, CachedTex> tex_cache;
+    u64 tex_cache_bytes{0}, tex_cache_clock{0};
+    static constexpr u64 kTexCacheBudget = 96ULL << 20; // GL memory kept for decoded textures
+    std::array<GLuint, 8> slot_tex{};                   // the GL texture sampler m uses now
+    GLuint cached_texture(u64 key, u64 bytes, bool& hit) {
+        ++tex_cache_clock;
+        if (auto it = tex_cache.find(key); it != tex_cache.end()) {
+            it->second.last_use = tex_cache_clock;
+            hit = true;
+            return it->second.id;
+        }
+        hit = false;
+        // over budget: drop the least recently used textures no sampler holds
+        while (tex_cache_bytes + bytes > kTexCacheBudget && !tex_cache.empty()) {
+            auto victim = tex_cache.end();
+            for (auto it = tex_cache.begin(); it != tex_cache.end(); ++it) {
+                if (std::find(slot_tex.begin(), slot_tex.end(), it->second.id) != slot_tex.end()) continue;
+                if (victim == tex_cache.end() || it->second.last_use < victim->second.last_use) victim = it;
+            }
+            if (victim == tex_cache.end()) break;
+            glDeleteTextures(1, &victim->second.id);
+            tex_cache_bytes -= victim->second.bytes;
+            tex_cache.erase(victim);
+        }
+        CachedTex t;
+        glGenTextures(1, &t.id);
+        t.bytes = bytes;
+        t.last_use = tex_cache_clock;
+        tex_cache_bytes += bytes;
+        tex_cache.emplace(key, t);
+        return t.id;
+    }
     std::array<std::array<GLint, 2>, 8 * 16> lvl{};
     std::vector<u8> scratch;
     // Pixel Engine statistics (see pixel_stats.hpp and the shader)
@@ -293,6 +330,7 @@ struct Backend::Impl {
         if (fbo != 0) glDeleteFramebuffers(1, &fbo);
         if (efb[0] != 0) glDeleteTextures(2, efb);
         for (GLuint t : tex) if (t != 0) glDeleteTextures(1, &t);
+        for (auto& [k, c] : tex_cache) glDeleteTextures(1, &c.id);
         if (dummy != 0) glDeleteTextures(1, &dummy);
         if (tri_tex != 0) glDeleteTextures(1, &tri_tex);
         if (tri_buf != 0) glDeleteBuffers(1, &tri_buf);
@@ -1187,33 +1225,53 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         TexRange range;
         if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, pkey, false, false, range, error)) { tris_.clear(); return false; }
         for (u32 l = 0; l < 16; ++l) g.lvl[m * 16U + l] = lv[l];
-        glBindTexture(GL_TEXTURE_2D, g.tex[m]);
+        if (g.slot_tex[m] == 0U) g.slot_tex[m] = g.tex[m];
+        glBindTexture(GL_TEXTURE_2D, g.slot_tex[m]);
         // Same parameters and palette, and no write to its RAM pages since it was checked:
         // the uploaded texture is still right, without hashing the texels.
         const bool same_memory = range.ram && g.tex_epoch_valid[m] && pkey == g.tex_pkey[m] && tex.bus != nullptr &&
                                  tex.bus->unchanged_since(range.lo, range.size, g.tex_epoch[m]);
         bool from_copy = false;
-        if (!same_memory && g.texture_from_copy(bp, m, range, tex.bus, key)) {
-            from_copy = true;
-            g.tex_key[m] = key;
-            ++tex_from_copies_;
+        if (!same_memory) {
+            glBindTexture(GL_TEXTURE_2D, g.tex[m]); // a copy decoded on the GPU goes into the sampler's own texture
+            if (g.texture_from_copy(bp, m, range, tex.bus, key)) {
+                from_copy = true;
+                g.tex_key[m] = key;
+                g.slot_tex[m] = g.tex[m];
+                ++tex_from_copies_;
+            } else {
+                glBindTexture(GL_TEXTURE_2D, g.slot_tex[m]);
+            }
         }
         if (!same_memory && !from_copy) {
             ++tex_hashes_;
+            const auto t0 = std::chrono::steady_clock::now();
             if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, false, range, error)) { tris_.clear(); return false; }
+            tex_hash_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         }
         g.tex_pkey[m] = pkey;
         g.tex_epoch_valid[m] = range.ram && tex.bus != nullptr;
         if (g.tex_epoch_valid[m]) g.tex_epoch[m] = tex.bus->write_epoch();
         if (!same_memory && !from_copy && key != g.tex_key[m]) {
-            if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, true, range, error)) { tris_.clear(); return false; }
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8UI, static_cast<GLsizei>(aw), static_cast<GLsizei>(ah), 0, GL_RGBA_INTEGER,
-                         GL_UNSIGNED_BYTE, atlas.data());
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+            bool hit = false;
+            const GLuint id = g.cached_texture(key, static_cast<u64>(aw) * ah * 4U, hit);
+            glBindTexture(GL_TEXTURE_2D, id);
+            g.slot_tex[m] = id;
             g.tex_key[m] = key;
-            ++tex_uploads_;
+            if (hit) {
+                ++tex_cache_hits_;
+            } else {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, true, range, error)) { tris_.clear(); return false; }
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8UI, static_cast<GLsizei>(aw), static_cast<GLsizei>(ah), 0, GL_RGBA_INTEGER,
+                             GL_UNSIGNED_BYTE, atlas.data());
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                tex_upload_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                tex_upload_bytes_ += static_cast<u64>(aw) * ah * 4U;
+                ++tex_uploads_;
+            }
         }
     }
     const DrawProg& P = g.pick_program(bp);
