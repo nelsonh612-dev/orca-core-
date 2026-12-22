@@ -29,6 +29,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace orca::hw {
@@ -80,6 +81,13 @@ public:
     u64 cycles_per_line() const;    // CPU cycles per video line (two half lines), 0 without HLW
     u64 cycles_per_half_line() const;
     u32 half_line_count() const noexcept { return count_; }
+    // Diagnostics: where each field starts, the half lines of a frame, and the
+    // pending half-line event (0 = none scheduled; its due time if any).
+    u32 odd_field_first() const noexcept { return odd_first_; }
+    u32 even_field_first() const noexcept { return even_first_; }
+    u32 half_lines_total() const { return half_lines_odd() + half_lines_even(); }
+    bool update_scheduled() const noexcept { return update_event_ != 0U; }
+    std::optional<u64> update_due() const { return scheduler_.due_time(update_event_); }
     u32 xfb_address(bool bottom) const; // physical address of the field's frame buffer
     XfbField xfb_field(bool bottom) const;
 

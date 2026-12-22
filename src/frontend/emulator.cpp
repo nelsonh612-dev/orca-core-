@@ -570,6 +570,18 @@ std::string Emulator::diagnostics() {
     std::snprintf(b, sizeof b, "\nVI %ux%u xfb %08X DCR %04X | PI cause %08X mask %08X", f.width, f.height, f.address,
                   dcr, sys_->pi().causes(), sys_->pi().mask());
     out += b;
+    {   // the beam: where it is, where each field starts, and the next half-line event
+        const auto& vi = sys_->vi();
+        const auto due = vi.update_due();
+        const u64 now_c = sys_->scheduler().now();
+        std::snprintf(b, sizeof b,
+                      "\nVI beam half line %u of %u (odd field from %u, even from %u), %llu cycles per half line, next update %s%lld",
+                      vi.half_line_count(), vi.half_lines_total(), vi.odd_field_first(), vi.even_field_first(),
+                      static_cast<unsigned long long>(vi.cycles_per_half_line()),
+                      due ? "in " : (vi.update_scheduled() ? "LOST id " : "none "),
+                      due ? static_cast<long long>(*due) - static_cast<long long>(now_c) : 0LL);
+        out += b;
+    }
     // interrupts raised so far, by source (a game waiting on a flag that an
     // interrupt handler sets shows which source never came)
     static constexpr const char* kNames[] = {"ERR", "RSW", "DI", "SI", "EXI", "AI", "DSP", "MEM",
@@ -629,6 +641,10 @@ std::string Emulator::diagnostics() {
         now.paths = sys_->gpu().copy_paths();
         now.fields = fields_seen_;
         now.captured = captured_;
+        now.vi_started = sys_->vi().fields_started();
+        now.gpu_syncs = sys_->command_processor().sync_runs();
+        now.reg_syncs = sys_->command_processor().register_syncs();
+        now.blocks = sys_->command_processor().blocks_run();
         if (const auto* j = sys_->jit()) {
             now.helper_ops = j->helper_ops();
             now.fallback_ops = j->fallback_ops();
@@ -680,7 +696,8 @@ std::string Emulator::diagnostics() {
                               per(p.cpu_with_gpu - q.cpu_with_gpu), per(p.no_encoder - q.no_encoder),
                               per(p.no_gpu_copies - q.no_gpu_copies), per(p.software - q.software));
                 out += b;
-                std::snprintf(b, sizeof b, "\nVI fields %.0f/s, captured %.0f/s", per(fields_seen_ - host_mark_.fields),
+                std::snprintf(b, sizeof b, "\nVI fields %.0f/s (started by the VI %.0f/s), captured %.0f/s",
+                              per(fields_seen_ - host_mark_.fields), per(now.vi_started - host_mark_.vi_started),
                               per(captured_ - host_mark_.captured));
                 out += b;
                 if (!capture_failure_.empty()) out += " (last capture failure: " + capture_failure_ + ")";
@@ -730,9 +747,13 @@ std::string Emulator::diagnostics() {
                 if (d != 0U) top.emplace_back(d, name);
             }
             std::sort(top.begin(), top.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+            std::snprintf(b, sizeof b, "\nGPU sync events %.0f/s, register syncs %.0f/s, FIFO blocks %.0f/s",
+                          per(now.gpu_syncs - host_mark_.gpu_syncs), per(now.reg_syncs - host_mark_.reg_syncs),
+                          per(now.blocks - host_mark_.blocks));
+            out += b;
             std::snprintf(b, sizeof b, "\nevents %.0f/s:", per(now.fired - host_mark_.fired));
             out += b;
-            for (std::size_t i = 0; i < top.size() && i < 4U; ++i) {
+            for (std::size_t i = 0; i < top.size() && i < 6U; ++i) {
                 std::snprintf(b, sizeof b, " %s %.0f", top[i].second.c_str(), per(top[i].first));
                 out += b;
             }

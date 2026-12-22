@@ -39,6 +39,12 @@ public:
     // Returns false if the event already fired or does not exist.
     bool cancel(EventId id);
     bool is_pending(EventId id) const { return index_.count(id) != 0; }
+    // Due time of a pending event (diagnostics).
+    std::optional<u64> due_time(EventId id) const {
+        const auto it = index_.find(id);
+        if (it == index_.end()) return std::nullopt;
+        return it->second.first;
+    }
 
     std::optional<u64> next_event_time() const;
     std::size_t pending() const noexcept { return queue_.size(); }

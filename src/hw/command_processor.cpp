@@ -140,6 +140,7 @@ void CommandProcessor::run_gpu() {
 }
 
 void CommandProcessor::sync_gpu_callback(u64 ticks) {
+    ++sync_runs_;
     const long long next = run_gpu_on_cpu(static_cast<long long>(ticks));
     syncing_suspended_ = next < 0;
     if (!syncing_suspended_)
@@ -172,6 +173,7 @@ long long CommandProcessor::run_gpu_on_cpu(long long ticks) {
         available -= static_cast<long long>(gpu_.cycles() - before);
         if (rp_ == end_) rp_ = base_; else rp_ += 32U;
         dist_ -= 32U;
+        ++blocks_run_;
     }
     running_ = false;
     update_status_and_interrupt();

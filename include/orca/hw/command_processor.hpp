@@ -58,6 +58,10 @@ inline constexpr u16 ST_OVERFLOW = 0x01, ST_UNDERFLOW = 0x02, ST_READ_IDLE = 0x0
 class CommandProcessor final : public mem::MmioDevice {
 public:
     // Diagnostics: host time spent executing GPU commands (ns).
+    // Diagnostics: GPU sync events run, register-access syncs, 32-byte blocks processed.
+    u64 sync_runs() const noexcept { return sync_runs_; }
+    u64 register_syncs() const noexcept { return register_syncs_; }
+    u64 blocks_run() const noexcept { return blocks_run_; }
     u64 host_ns() const noexcept { return host_ns_; }
     CommandProcessor(mem::Bus& bus, ProcessorInterface& pi, gpu::Gpu& gpu, core::Scheduler& scheduler, bool wii = false);
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
@@ -89,7 +93,7 @@ private:
     void run_gpu();                       // Dolphin FifoManager::RunGpu
     long long run_gpu_on_cpu(long long ticks); // Dolphin RunGpuOnCpu: next delay, or -1 when idle
     void sync_gpu_callback(u64 ticks);    // Dolphin SyncGPUCallback
-    void sync_for_register_access() { (void)run_gpu_on_cpu(kGpuTimeSlot); }
+    void sync_for_register_access() { ++register_syncs_; (void)run_gpu_on_cpu(kGpuTimeSlot); }
     void update_status_and_interrupt();
     static constexpr long long kGpuTimeSlot = 1000; // Dolphin GPU_TIME_SLOT_SIZE
     bool fail(std::string msg) { error_ = std::move(msg); return false; }
@@ -99,6 +103,7 @@ private:
     gpu::Gpu& gpu_;
     core::Scheduler& scheduler_;
     bool syncing_suspended_{true};
+    u64 sync_runs_{0}, register_syncs_{0}, blocks_run_{0};
     long long sync_ticks_{0};
     u16 hi_mask_;
     u16 ctrl_{0}, perf_select_{0}, unk_0a_{0};
