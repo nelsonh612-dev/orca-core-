@@ -1150,6 +1150,70 @@ TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     CHECK(lockstep_same(wait, 3000, 37, poke));
 }
 
+TEST_CASE(jit_directed_quantized_float_loads_and_stores) {
+    if (!jit::host_can_execute()) return;
+    // psq_l/psq_st in every form with GQRs of the float type (translated) and of
+    // integer types (interpreter), singles and doubles at the edges of the bit-move
+    // conversions: the same state and memory as the interpreter
+    auto PSQ = [](u32 op, u32 fd, u32 ra, u32 w, u32 q, s32 d) {
+        return op << 26 | fd << 21 | ra << 16 | w << 15 | q << 12 | (static_cast<u32>(d) & 0xFFFU);
+    };
+    auto PSQX = [](u32 xo, u32 fd, u32 ra, u32 rb, u32 w, u32 q) {
+        return 4U << 26 | fd << 21 | ra << 16 | rb << 11 | w << 10 | q << 7 | xo << 1;
+    };
+    const u32 singles[] = {0x3F800000U, 0x00000000U, 0x80000000U, 0x00000001U, 0x7F800001U, 0x7FC00000U, 0xC2F6E979U, 0x7F7FFFFFU,
+                           0x00800000U, 0x807FFFFFU, 0x3EAAAAABU, 0xFF800000U, 0x40490FDBU, 0x00400000U, 0x41200000U, 0xBF000000U};
+    auto program = [&](Machine& m) {
+        for (u32 k = 0; k < 16U; ++k) m.bus.write32(kData + 4U * k, singles[k]);
+        m.code(0x600, {B(0)});
+        m.code(0x700, {B(0)});
+        m.code(0x800, {B(0)});
+        m.code(kCode, {PSQ(56, 1, 3, 0, 0, 0),          // psq_l f1, 0(r3), W=0, GQR0 (float)
+                       PSQ(60, 1, 3, 0, 0, 0x400),      // psq_st f1, 0x400(r3)
+                       PSQ(56, 2, 3, 1, 0, 4),          // psq_l f2, 4(r3), W=1
+                       PSQ(60, 2, 3, 1, 0, 0x7FC),      // psq_st f2, 0x7FC(r3), W=1
+                       PSQ(57, 3, 4, 0, 0, 8),          // psq_lu f3, 8(r4)
+                       PSQ(61, 3, 5, 0, 0, -8),         // psq_stu f3, -8(r5)
+                       PSQX(6, 4, 3, 6, 0, 0),          // psq_lx f4, r3, r6
+                       PSQX(7, 4, 3, 7, 0, 0),          // psq_stx f4, r3, r7
+                       PSQX(38, 5, 8, 9, 0, 1),         // psq_lux f5, r8, r9 (GQR1: s16)
+                       PSQX(39, 5, 10, 9, 0, 2),        // psq_stux f5, r10, r9 (GQR2: u8 store)
+                       PSQ(56, 6, 3, 0, 3, 0x10),       // psq_l f6, 0x10(r3), GQR3 (float load, s8 store)
+                       PSQ(60, 6, 3, 0, 3, 0x600),      // psq_st f6, 0x600(r3) (integer store: interpreter)
+                       D(14, 3, 3, 4),                  // addi r3, r3, 4
+                       B(-0x34)});
+        m.s().pc = kCode;
+        m.s().msr = MSR_FP;
+        m.s().hid2 = HID2_PSE | HID2_LSQE;
+        m.s().gqr[0] = 0;
+        m.s().gqr[1] = (7U << 16) | (3U << 24);          // load s16, scale 3
+        m.s().gqr[2] = 4U | (2U << 8);                   // store u8, scale 2
+        m.s().gqr[3] = 6U;                               // load float, store s8
+        m.s().gpr[3] = kData;
+        m.s().gpr[4] = kData + 0x100U;
+        m.s().gpr[5] = kData + 0x1000U;
+        m.s().gpr[6] = 8;
+        m.s().gpr[7] = 0x500U;
+        m.s().gpr[8] = kData + 0x200U;
+        m.s().gpr[9] = 4;
+        m.s().gpr[10] = kData + 0x1800U;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(program, 4000, 700, nothing, &st));
+    std::printf("[jit] quantized loads/stores: %llu instructions in blocks, %llu by the interpreter call\n",
+                static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
+    CHECK(st.helper_steps * 3U < st.block_steps);
+    auto unaligned = [&](Machine& m) { program(m); m.s().gpr[3] = kData + 2U; };
+    CHECK(lockstep_same(unaligned, 300, 50, nothing));
+    auto no_lsqe = [&](Machine& m) { program(m); m.s().hid2 = HID2_PSE; };
+    CHECK(lockstep_same(no_lsqe, 300, 50, nothing));
+    auto fp_off = [&](Machine& m) { program(m); m.s().msr = 0; };
+    CHECK(lockstep_same(fp_off, 300, 50, nothing));
+    auto gqr_changes = [&](Machine& m) { program(m); };
+    auto flip = [](Machine& m) { m.s().gqr[0] ^= 0x00070007U; }; // float <-> s16 while running
+    CHECK(lockstep_same(gqr_changes, 2000, 97, flip));
+}
+
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {
     if (!jit::host_can_execute()) return;
     // A loop that calls a function (bl / blr) and one that calls through CTR
