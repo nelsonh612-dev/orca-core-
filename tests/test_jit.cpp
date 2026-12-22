@@ -1108,6 +1108,48 @@ TEST_CASE(jit_directed_locked_cache_dma_keeps_the_translation_cache) {
     CHECK(st.tlb_fills <= 16U);
 }
 
+TEST_CASE(jit_returns_before_a_busy_wait_loop) {
+    if (!jit::host_can_execute()) return;
+    // lwz r0, 0(r3); cmplwi r0, 0; beq -8: run() stops after one iteration instead of
+    // spinning in the block until the step budget ends (the System skips the wait)
+    Machine m(kCode);
+    m.code(kCode, {D(32, 0, 3, 0), D(10, 0, 0, 0), BC(12, 2, -8)});
+    m.s().gpr[3] = kData;
+    Jit j(*m.cpu, m.bus);
+    const Jit::Result r = j.run(1000);
+    CHECK_EQ(r.steps, 3U);
+    CHECK_EQ(m.s().pc, kCode);
+    CHECK_EQ(j.stats().busy_wait_returns, 1U);
+    // entered from other code: stops at the loop's first instruction
+    Machine e(kCode);
+    e.code(kCode, {D(14, 4, 4, 1), B(4), D(32, 0, 3, 0), D(10, 0, 0, 0), BC(12, 2, -8)});
+    e.s().gpr[3] = kData;
+    Jit je(*e.cpu, e.bus);
+    CHECK_EQ(je.run(1000).steps, 2U);
+    CHECK_EQ(e.s().pc, kCode + 8U);
+    // a loop that carries a register between iterations (a counter) is not a wait
+    Machine c(kCode);
+    c.code(kCode, {D(14, 3, 3, 1), D(11, 0, 3, 5000), BC(12, 0, -8)}); // addi r3,r3,1; cmpwi r3,5000; blt -8
+    Jit jc(*c.cpu, c.bus);
+    CHECK_EQ(jc.run(999).steps, 999U);
+    CHECK_EQ(jc.stats().busy_wait_returns, 0U);
+    // bdnz loops are not waits either
+    Machine d(kCode);
+    d.code(kCode, {D(32, 0, 3, 0), BC(16, 0, -4)});
+    d.s().ctr = 100000U;
+    d.s().gpr[3] = kData;
+    Jit jd(*d.cpu, d.bus);
+    CHECK_EQ(jd.run(1000).steps, 1000U);
+    // and the results stay those of the interpreter
+    auto wait = [](Machine& x) {
+        x.code(kCode, {D(14, 4, 4, 1), D(32, 0, 3, 0), D(10, 0, 0, 0), BC(12, 2, -8), D(14, 5, 5, 1), B(-0x14)});
+        x.s().pc = kCode;
+        x.s().gpr[3] = kData;
+    };
+    auto poke = [](Machine& x) { x.bus.write32(kData, x.r32(kData) ^ 1U); };
+    CHECK(lockstep_same(wait, 3000, 37, poke));
+}
+
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {
     if (!jit::host_can_execute()) return;
     // A loop that calls a function (bl / blr) and one that calls through CTR

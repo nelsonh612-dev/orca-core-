@@ -1853,6 +1853,69 @@ bool Jit::translate_for_test(u32 pc, std::vector<u32>& words, u32& guest_instruc
     return compile(pc, t.physical, words, guest_instructions, error);
 }
 
+namespace {
+// A block that is a busy-wait loop: at most 16 instructions ending in a branch back
+// to its own first instruction (b, or bc without CTR decrement or link), the others
+// loads without update, compares, add/logical immediates, rlwinm and register
+// logical operations. No instruction may read a GPR that the loop writes unless an
+// earlier instruction of the same iteration wrote it: each iteration then computes
+// the same values from the same memory, and only another agent (an interrupt, a
+// device, DMA) can end the wait. The System proves it again before skipping
+// (System::try_idle_skip runs one iteration and compares the state).
+bool busy_wait_loop(const u8* p, u32 count, u32 pc) {
+    if (p == nullptr || count < 2U || count > 16U) return false;
+    auto word = [&](u32 k) { return (u32{p[4 * k]} << 24) | (u32{p[4 * k + 1]} << 16) | (u32{p[4 * k + 2]} << 8) | p[4 * k + 3]; };
+    const u32 last = word(count - 1U), lop = last >> 26;
+    const u32 at = pc + 4U * (count - 1U);
+    if ((last & 3U) != 0U) return false; // AA or LK
+    if (lop == 18U) {
+        if (at + static_cast<u32>(static_cast<s32>((last & 0x03FFFFFCU) << 6) >> 6) != pc) return false;
+    } else if (lop == 16U) {
+        if ((((last >> 21) & 31U) & 4U) == 0U) return false; // decrements CTR
+        if (at + static_cast<u32>(static_cast<s32>(static_cast<s16>(last & 0xFFFCU))) != pc) return false;
+    } else {
+        return false;
+    }
+    struct Use { u32 reads{0}, writes{0}; };
+    std::array<Use, 16> u{};
+    for (u32 k = 0; k + 1U < count; ++k) {
+        const u32 ins = word(k), op = ins >> 26;
+        const unsigned rt = (ins >> 21) & 31U, ra = (ins >> 16) & 31U, rb = (ins >> 11) & 31U;
+        auto bit = [](unsigned r) { return 1U << r; };
+        Use& x = u[k];
+        switch (op) {
+        case 32: case 34: case 40: case 42:                     // lwz lbz lhz lha
+        case 14: case 15:                                       // addi addis (rA = 0: none)
+            x.reads = ra != 0U ? bit(ra) : 0U; x.writes = bit(rt); break;
+        case 10: case 11: x.reads = bit(ra); break;             // cmpli cmpi
+        case 21: case 24: case 25: case 26: case 27: case 28: case 29: // rlwinm ori oris xori xoris andi. andis.
+            x.reads = bit(rt); x.writes = bit(ra); break;
+        case 31: {
+            const u32 xo = (ins >> 1) & 0x3FFU;
+            switch (xo) {
+            case 23: case 87: case 279: case 343:               // lwzx lbzx lhzx lhax
+                x.reads = (ra != 0U ? bit(ra) : 0U) | bit(rb); x.writes = bit(rt); break;
+            case 0: case 32: x.reads = bit(ra) | bit(rb); break; // cmp cmpl
+            case 28: case 60: case 124: case 316: case 412: case 444: // and andc nor xor orc or
+                x.reads = bit(rt) | bit(rb); x.writes = bit(ra); break;
+            default: return false;
+            }
+            break;
+        }
+        default: return false;
+        }
+    }
+    u32 written = 0;
+    for (u32 k = 0; k + 1U < count; ++k) written |= u[k].writes;
+    u32 so_far = 0;
+    for (u32 k = 0; k + 1U < count; ++k) {
+        if ((u[k].reads & written & ~so_far) != 0U) return false; // value carried from the previous iteration
+        so_far |= u[k].writes;
+    }
+    return true;
+}
+} // namespace
+
 Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     if (auto nb = no_block_.find(pc); nb != no_block_.end()) {
         if (nb->second == pa) return nullptr;
@@ -1882,6 +1945,7 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     }
     auto b = std::make_unique<Block>();
     b->ea = pc; b->pa = pa; b->count = count; b->code = code; b->linked_offset = linked_offset;
+    b->busy_wait = busy_wait_loop(bus_.ram_pointer(pa, count * 4U), count, pc);
     Block* raw = b.get();
     for (const u32 w : site_words) sites_[code + w] = raw;
     blocks_[pc] = std::move(b);
@@ -2014,6 +2078,9 @@ Jit::Result Jit::run(u64 max_steps, u64 timebase_remainder) {
         std::string error;
         Block* b = lookup_or_compile(pc, t.physical, error);
         if (b == nullptr) break;
+        // back at a busy-wait loop after other work (or after one iteration of it):
+        // return, so that the System can skip the wait (never linked to itself)
+        if (b->busy_wait && total != 0U) { ++stats_.busy_wait_returns; break; }
         if (pending_site_ != nullptr) { link(pending_site_, b); pending_site_ = nullptr; }
         dispatch_fill(b);
         if (b->count > max_steps - total) break;

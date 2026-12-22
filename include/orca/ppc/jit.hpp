@@ -98,6 +98,7 @@ public:
         u64 resumed{0};      // fallbacks interpreted inside run() before the next block
         u64 recheck_exits{0}; // blocks left after an MSR change (mtmsr) for run() to re-check
         u64 dispatch_fills{0}; // dispatch-table entries written (see dispatch_)
+        u64 busy_wait_returns{0}; // run() returned before re-entering a busy-wait loop
     };
     const Stats& stats() const noexcept { return stats_; }
     // Which instructions the in-block interpreter ran, and at which ones blocks
@@ -140,6 +141,9 @@ private:
         const u32* code{nullptr};
         u32 linked_offset{0};                 // entry for linked jumps (after the prologue), in words
         bool valid{true};
+        // a busy-wait loop (see busy_wait_loop in jit.cpp): run() returns to its
+        // caller before entering it again, so the System can skip the wait
+        bool busy_wait{false};
         std::vector<const u32*> incoming;     // link sites that jump here
     };
     struct Compiler;

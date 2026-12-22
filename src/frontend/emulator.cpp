@@ -639,6 +639,7 @@ std::string Emulator::diagnostics() {
             now.tlb_calls = js.tlb_fill_calls;
             now.tlb_fills = js.tlb_fills;
             now.links = js.links;
+            now.busy = js.busy_wait_returns;
             if (const auto* cb = j->code_buffer()) now.protects = cb->protection_changes();
         }
         now.by_name = sys_->scheduler().fired_by_name();
@@ -725,9 +726,9 @@ std::string Emulator::diagnostics() {
                 out += b;
                 const auto* cb = sys_->jit()->code_buffer();
                 std::snprintf(b, sizeof b,
-                              "\nJIT memory: translation-cache fill attempts %.0f/s (%.0f filled), %.0f links/s; code buffer %s, %.0f protection changes/s",
+                              "\nJIT memory: translation-cache fill attempts %.0f/s (%.0f filled), %.0f links/s, %.0f returns before a busy-wait loop/s; code buffer %s, %.0f protection changes/s",
                               per(now.tlb_calls - host_mark_.tlb_calls), per(now.tlb_fills - host_mark_.tlb_fills),
-                              per(now.links - host_mark_.links),
+                              per(now.links - host_mark_.links), per(now.busy - host_mark_.busy),
                               cb != nullptr && cb->dual_mapped() ? "dual-mapped (no mprotect)" : "single mapping (mprotect)",
                               per(now.protects - host_mark_.protects));
             } else {
