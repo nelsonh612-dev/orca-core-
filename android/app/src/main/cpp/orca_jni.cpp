@@ -30,6 +30,8 @@
 #include <cxxabi.h>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <vector>
 #include <mutex>
@@ -269,10 +271,19 @@ std::string profile_report(Session& s) {
     std::map<orca::u32, unsigned> blocks;
     unsigned jit = 0;
     const orca::ppc::Jit* j = s.emu.system() != nullptr ? s.emu.system()->jit() : nullptr;
+    // one sorted copy of the block starts for all samples (a search per sample)
+    std::vector<std::pair<const void*, orca::u32>> starts;
+    if (j != nullptr && n != 0U) starts = j->block_starts();
     for (unsigned k = 0; k < n; ++k) {
         const std::uintptr_t pc = g_prof_pc[(tail + k) % kProfRing];
         const void* p = reinterpret_cast<const void*>(pc);
-        if (j != nullptr && j->in_code(p)) { ++jit; ++blocks[j->guest_block_at(p)]; continue; }
+        if (j != nullptr && j->in_code(p)) {
+            ++jit;
+            auto it = std::upper_bound(starts.begin(), starts.end(), p,
+                                       [](const void* a, const std::pair<const void*, orca::u32>& e) { return std::less<const void*>()(a, e.first); });
+            ++blocks[it == starts.begin() ? 0U : std::prev(it)->second];
+            continue;
+        }
         Dl_info info{};
         char b[96];
         if (dladdr(p, &info) != 0 && info.dli_fname != nullptr) {

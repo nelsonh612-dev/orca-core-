@@ -1736,6 +1736,7 @@ u32 Jit::helper_store(Jit* self, u32 ea, u32 size, u32 value, u32 pc) {
 }
 
 void Jit::tlb_fill(u32 ea, bool write) {
+    ++stats_.tlb_fill_calls;
     const CpuState& s = cpu_.state_;
     const u32 page = ea & ~0xFFFU;
     Translation t;
@@ -2098,6 +2099,19 @@ u32 Jit::guest_block_at(const void* host) const {
         }
     }
     return ea;
+}
+
+} // namespace orca::ppc
+
+namespace orca::ppc {
+
+std::vector<std::pair<const void*, u32>> Jit::block_starts() const {
+    std::vector<std::pair<const void*, u32>> v;
+    v.reserve(blocks_.size());
+    for (const auto& [addr, b] : blocks_)
+        if (b->code != nullptr) v.emplace_back(static_cast<const void*>(b->code), b->ea);
+    std::sort(v.begin(), v.end());
+    return v;
 }
 
 } // namespace orca::ppc

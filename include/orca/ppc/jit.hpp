@@ -93,6 +93,7 @@ public:
         u64 helper_steps{0}; // block instructions executed by the in-block interpreter call (FP, PS, lmw/stmw, ...)
         u64 chained{0};      // blocks entered directly after another one inside the same run()
         u64 tlb_fills{0};    // translation-cache entries created by the load/store helpers
+        u64 tlb_fill_calls{0}; // fill attempts (a refused one leaves that page on the helper path)
         u64 links{0};        // direct jumps patched between blocks
         u64 resumed{0};      // fallbacks interpreted inside run() before the next block
         u64 recheck_exits{0}; // blocks left after an MSR change (mtmsr) for run() to re-check
@@ -128,6 +129,10 @@ public:
     // the block it belongs to (0 if none).
     bool in_code(const void* host) const noexcept;
     u32 guest_block_at(const void* host) const;
+    // (host code start, guest address) of every block, sorted by host address:
+    // the profiler looks up many samples against one copy
+    std::vector<std::pair<const void*, u32>> block_starts() const;
+    const jit::CodeBuffer* code_buffer() const noexcept { return code_.get(); }
 
 private:
     struct Block {

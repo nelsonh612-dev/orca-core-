@@ -230,6 +230,24 @@ RunEnd run_jit(Jit& j, u64 n) {
 // What run() interprets in place after a block stops before it (any host): the
 // SDK's interrupt on/off functions (mfmsr / mtmsr) and other CPU-only reads;
 // never memory accesses or mtspr, whose effects the caller must time first.
+TEST_CASE(code_buffer_writes_reach_the_executable_view) {
+    jit::CodeBuffer cb(1U << 20);
+    CHECK(cb.ok());
+#if defined(__linux__)
+    CHECK(cb.dual_mapped()); // memfd: no mprotect per block or link
+#endif
+    const u32 words[] = {0xD503201FU, 0xD503201FU, 0xD65F03C0U}; // nop; nop; ret
+    const u32* at = cb.append(words);
+    CHECK(at != nullptr);
+    CHECK(cb.make_executable());
+    CHECK_EQ(at[2], 0xD65F03C0U);
+    CHECK(cb.patch(at + 1, 0xD503203FU)); // yield
+    CHECK_EQ(at[1], 0xD503203FU);
+    if (cb.dual_mapped()) CHECK_EQ(cb.protection_changes(), 0U);
+    std::printf("[jit] code buffer: %s, %llu protection changes\n", cb.dual_mapped() ? "dual-mapped" : "single mapping",
+                static_cast<unsigned long long>(cb.protection_changes()));
+}
+
 TEST_CASE(jit_resumes_only_after_cpu_only_instructions) {
     CHECK(ppc::Jit::resumes_after_interpreting(0x7C6000A6U));  // mfmsr r3
     CHECK(ppc::Jit::resumes_after_interpreting(0x7C800124U));  // mtmsr r4
