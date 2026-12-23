@@ -77,6 +77,7 @@ add_library(orca_core
     src/ios/nand_setup.cpp
     src/frontend/emulator.cpp
     src/wiimote/wiimote.cpp
+    src/wiimote/ext_encryption.cpp
     src/hw/exi_ipl.cpp
     src/hw/exi_memcard.cpp
     src/gpu/command_stream.cpp

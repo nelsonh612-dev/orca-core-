@@ -90,6 +90,7 @@ void Wiimote::reset() {
     extension_reported_ = false; // a connected extension is announced on the first update
     extension_present_ = false;
     extension_ = {};
+    ext_key_dirty_ = true;
     read_ = {};
     last_data_.clear();
     predictor_ = 0;
@@ -212,15 +213,16 @@ int Wiimote::bus_read(u8 device, u8 address, int count, u8* out) {
         if (!extension_present_) return 0;
         std::copy_n(extension_.begin() + address, n, out);
         if (extension_[0xF0] == 0xAA) {
-            // Encrypted reads. With the key area (0x40-0x4F) all zero, the
-            // cipher is x -> (x - 0x17) ^ 0x17 for every byte (WiiBrew,
-            // "Extension controllers"; the same result as the general key
-            // schedule). Other keys are not emulated.
-            if (std::any_of(extension_.begin() + 0x40, extension_.begin() + 0x50, [](u8 b) { return b != 0; })) {
-                fail("Wii Remote: extension encryption with a non-zero key is not emulated");
-                return 0;
+            // encrypted reads (Dolphin EncryptedExtension::BusRead): the tables come from
+            // the key area 0x40-0x4F, regenerated after any write to it
+            if (ext_key_dirty_) {
+                std::array<u8, 16> area{};
+                std::copy_n(extension_.begin() + 0x40, 16, area.begin());
+                ext_cipher_ = ExtCipher::from_key_area(area);
+                ext_key_dirty_ = false;
+                ++ext_key_generations_;
             }
-            for (int i = 0; i < n; ++i) out[i] = static_cast<u8>(static_cast<u8>(out[i] - 0x17U) ^ 0x17U);
+            ext_cipher_.encrypt(out, address, static_cast<u32>(n));
         }
         return n;
     default: return 0;
@@ -253,6 +255,7 @@ int Wiimote::bus_write(u8 device, u8 address, int count, const u8* in) {
                                     (extension_present_ ? "" : " (none)"), 6);
         if (!extension_present_) return 0;
         std::copy_n(in, n, extension_.begin() + address);
+        if (address + n > 0x40 && address < 0x50) ext_key_dirty_ = true;
         return n;
     default: return 0;
     }
@@ -414,6 +417,7 @@ void Wiimote::update(const InputState& in) {
     if (present != extension_present_) {
         extension_present_ = present;
         extension_ = present ? nunchuk_registers() : std::array<u8, 0x100>{};
+        ext_key_dirty_ = true;
     }
     if (present) {
         const NunchukState& n = *in.nunchuk;
@@ -437,7 +441,9 @@ void Wiimote::update(const InputState& in) {
 std::string Wiimote::trace() const {
     std::string t = std::string("extension ") + (extension_present_ ? "present" : "none") + " (reported " +
                     (extension_reported_ ? "yes" : "no") + ", " + std::to_string(status_reports_) + " status reports), mode " +
-                    hex2(mode_) + (continuous_ ? " continuous" : "") + "; out:";
+                    hex2(mode_) + (continuous_ ? " continuous" : "") +
+                    (extension_[0xF0] == 0xAA ? "; encrypted (key set " + std::to_string(ext_cipher_.matched_index) + ", " +
+                                                    std::to_string(ext_key_generations_) + " keys)" : "") + "; out:";
     for (const auto& o : trace_out_) t += " " + o;
     t += "; reads:";
     for (const auto& r : trace_reads_) t += " " + r;

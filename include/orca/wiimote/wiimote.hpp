@@ -28,6 +28,7 @@
 // (address 0x53 does not answer, as without one), unknown output reports.
 #pragma once
 #include "orca/core/bits.hpp"
+#include "orca/wiimote/ext_encryption.hpp"
 
 #include <array>
 #include <deque>
@@ -115,6 +116,9 @@ private:
 
     std::array<u8, kEepromSize> eeprom_{};
     std::array<u8, 0x100> speaker_{}, camera_{}, extension_{};
+    ExtCipher ext_cipher_{};
+    bool ext_key_dirty_{true};
+    u64 ext_key_generations_{0};
     std::deque<std::vector<u8>> out_;
     u16 buttons_{0};
     u8 battery_{0xC0};

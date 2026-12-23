@@ -222,12 +222,43 @@ TEST_CASE(wiimote_nunchuk_connection_and_data) {
     for (int i = 0; i < 6; ++i)
         CHECK_EQ(r.back()[static_cast<std::size_t>(6 + i)], static_cast<u8>(static_cast<u8>(id[i] - 0x17) ^ 0x17));
     CHECK(!e.failed());
-    // another key: explicit stop
-    CHECK(write_mem(e, 1, 0xA40040, {1}));
-    CHECK(read_mem(e, 1, 0xA40000, 6));
+    // a key as the console writes it (random bytes + key from answer set 3): the
+    // extension finds the answer set and encrypts with its tables
+    const std::array<u8, 10> rnd{0x3C, 0x91, 0x07, 0xE2, 0x5A, 0x18, 0xC4, 0x6F, 0xA3, 0x2D};
+    const auto area = orca::wiimote::ExtCipher::console_key_area(rnd, 3);
+    const auto cipher = orca::wiimote::ExtCipher::from_key_area(area);
+    CHECK_EQ(cipher.matched_index, 3);
+    CHECK(write_mem(e, 1, 0xA40040, std::vector<u8>(area.begin(), area.begin() + 6)));   // in chunks, as the SDK
+    CHECK(write_mem(e, 1, 0xA40046, std::vector<u8>(area.begin() + 6, area.begin() + 12)));
+    CHECK(write_mem(e, 1, 0xA4004C, std::vector<u8>(area.begin() + 12, area.end())));
+    CHECK(read_mem(e, 1, 0xA400FA, 6));
     e.update(in);
-    CHECK(e.failed());
-    CHECK(e.error().find("non-zero key") != std::string::npos);
+    r = drain(e);
+    std::vector<u8> got(r.back().begin() + 6, r.back().begin() + 12);
+    cipher.decrypt(got.data(), 0xFA, 6);
+    CHECK(got == std::vector<u8>(id, id + 6));
+    CHECK(std::vector<u8>(r.back().begin() + 6, r.back().begin() + 12) != std::vector<u8>(id, id + 6));
+    // data reports are encrypted from register 0
+    in.nunchuk->stick_x = 0x90;
+    in.nunchuk->c = true;
+    CHECK(send(e, {0x12, 0x00, 0x32}));
+    drain(e);
+    e.update(in);
+    r = drain(e);
+    got.assign(r.back().begin() + 3, r.back().begin() + 9);
+    cipher.decrypt(got.data(), 0, 6);
+    CHECK_EQ(got[0], 0x90U);
+    CHECK_EQ(got[5] & 3U, 1U); // C pressed, Z released
+    CHECK(!e.failed());
+    CHECK(e.trace().find("key set 3") != std::string::npos);
+    // encrypt and decrypt are inverse for every byte and address
+    for (u32 a = 0; a < 16; ++a)
+        for (unsigned v = 0; v < 256; ++v) {
+            u8 b = static_cast<u8>(v);
+            cipher.encrypt(&b, a, 1);
+            cipher.decrypt(&b, a, 1);
+            CHECK_EQ(b, static_cast<u8>(v));
+        }
 }
 
 TEST_CASE(wiimote_speaker_adpcm) {
