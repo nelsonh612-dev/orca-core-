@@ -1214,6 +1214,41 @@ TEST_CASE(jit_directed_quantized_float_loads_and_stores) {
     CHECK(lockstep_same(gqr_changes, 2000, 97, flip));
 }
 
+TEST_CASE(jit_directed_load_store_multiple) {
+    if (!jit::host_can_execute()) return;
+    // lmw/stmw translated: cached registers written back and dropped, the same state and
+    // memory as the interpreter; then unaligned (alignment exception), page crossing and
+    // a store into the code page (interpreter)
+    auto program = [](Machine& m) {
+        for (u32 k = 0; k < 64U; ++k) m.bus.write32(kData + 4U * k, 0x01010101U * k + 0x10203040U);
+        m.code(0x600, {B(0)});
+        m.code(kCode, {D(14, 20, 20, 3),         // addi r20, r20, 3   (cached, dirty)
+                       D(47, 18, 3, 0x100),      // stmw r18, 0x100(r3)
+                       D(46, 24, 3, 0),          // lmw r24, 0(r3)
+                       D(14, 25, 25, 1),         // addi r25, r25, 1  (uses a loaded register)
+                       D(47, 24, 4, -0x40),      // stmw r24, -0x40(r4)
+                       D(46, 29, 0, static_cast<u32>(kData + 0x20U)), // lmw r29, kData+0x20(0)
+                       D(14, 3, 3, 4),           // addi r3, r3, 4
+                       D(14, 4, 4, 8),           // addi r4, r4, 8
+                       B(-0x20)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = kData;
+        m.s().gpr[4] = kData + 0x800U;
+        for (unsigned r = 5; r < 32; ++r) if (r != 3U && r != 4U) m.s().gpr[r] = 0x11111111U * (r & 15U);
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(program, 3000, 400, nothing, &st));
+    std::printf("[jit] lmw/stmw: %llu instructions in blocks, %llu by the interpreter call\n",
+                static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
+    CHECK(st.helper_steps * 8U < st.block_steps);
+    auto unaligned = [&](Machine& m) { program(m); m.s().gpr[3] = kData + 2U; };
+    CHECK(lockstep_same(unaligned, 200, 30, nothing));
+    auto crossing = [&](Machine& m) { program(m); m.s().gpr[3] = kData + 0xFF0U - 0x100U; };
+    CHECK(lockstep_same(crossing, 600, 70, nothing));
+    auto into_code = [&](Machine& m) { program(m); m.s().gpr[4] = kCode + 0x140U; };
+    CHECK(lockstep_same(into_code, 300, 40, nothing));
+}
+
 TEST_CASE(jit_directed_returns_go_through_the_dispatch_table) {
     if (!jit::host_can_execute()) return;
     // A loop that calls a function (bl / blr) and one that calls through CTR

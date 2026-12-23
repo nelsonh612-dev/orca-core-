@@ -338,6 +338,7 @@ struct Jit::Compiler {
     bool fp_native(u32 ins, u32 pc, u32 i);
     bool fp_mem(u32 ins, u32 pc, u32 i);
     bool fp_psq(u32 ins, u32 pc, u32 i);
+    bool multiple(u32 ins, u32 pc, u32 i);
     void single_to_double(Reg src, Reg dst, Reg t1, Reg t2);
     void double_to_single(Reg src, Reg dst);
     bool branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends);
@@ -1397,6 +1398,71 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     return true;
 }
 
+// lmw / stmw over RAM inside one page: Cpu::op_multiple's word copies between the
+// guest registers in the state and memory through the translation cache. The cached
+// copies of the registers involved are written back first (stmw reads them from the
+// state) and dropped afterwards (lmw replaces them). Everything else (unaligned EA:
+// alignment exception, translation-cache miss, a range crossing a page, a store into
+// a page with translated code, lmw with RA in the loaded range) runs the interpreter.
+bool Jit::Compiler::multiple(u32 ins, u32 pc, u32 i) {
+    const unsigned op = ins >> 26;
+    if (op != 46U && op != 47U) return false;
+    const bool store = op == 47U;
+    const unsigned rt = F_RT(ins), ra = F_RA(ins);
+    if (!store && ra >= rt && ra != 0U) return false; // invalid form: the interpreter decides
+    if (!store && ra == 0U && rt == 0U) return false;
+    const unsigned count = 32U - rt;
+    const unsigned bytes = 4U * count;
+    to_slow.clear();
+    const Reg base = get0(ra, 255U);
+    // the registers of the range: values to the state (stmw reads them there; the
+    // interpreter's slow path does too), cached copies clean
+    for (unsigned c = 0; c < kCacheCount; ++c)
+        if (slot[c] >= static_cast<int>(rt) && dirty[c]) {
+            st(static_cast<Reg>(kCacheFirst + c), gpr_off(static_cast<unsigned>(slot[c])));
+            dirty[c] = false;
+        }
+    const s32 disp = F_SIMM(ins);
+    if (base == ZR) e.mov_imm(false, 1, static_cast<u32>(disp));
+    else if (disp >= 0 && disp < 4096) e.add_imm(false, 1, base, static_cast<u32>(disp));
+    else if (disp < 0 && disp > -4096) e.sub_imm(false, 1, base, static_cast<u32>(-disp));
+    else { e.mov_imm(false, T2, static_cast<u32>(disp)); e.add(false, 1, base, T2); }
+    e.ands_imm(false, ZR, 1, 3);
+    slow_if(Cond::NE);
+    tlb_probe(bytes, store, to_slow); // x14 = host base, x15 = write stamp pointer
+    e.add(true, 14, 14, 1);           // host address of the first word
+    for (unsigned k = 0; k < count; ++k) {
+        if (store) {
+            e.ldr(4, T0, kState, gpr_off(rt + k));
+            e.rev(false, T0, T0);
+            e.str(4, T0, 14, 4U * k);
+        } else {
+            e.ldr(4, T0, 14, 4U * k);
+            e.rev(false, T0, T0);
+            e.str(4, T0, kState, gpr_off(rt + k));
+        }
+    }
+    if (store) {
+        e.ldr(8, 13, kSelf, epoch_off);
+        e.ldr(8, 14, 13, 0);
+        e.add_imm(true, 14, 14, 1);
+        e.str(8, 14, 13, 0);
+        const auto untracked = e.cbz(true, 15);
+        e.str(8, 14, 15, 0);
+        e.bind_here(untracked);
+    }
+    const auto done = e.b();
+    for (auto l : to_slow) e.bind_here(l);
+    to_slow.clear();
+    interp_call(ins, pc, i, false, false, 0, false);
+    e.bind_here(done);
+    // lmw: the loaded registers now live in the state only
+    if (!store)
+        for (unsigned c = 0; c < kCacheCount; ++c)
+            if (slot[c] >= static_cast<int>(rt)) { slot[c] = -1; dirty[c] = false; }
+    return true;
+}
+
 void Jit::Compiler::cr1_from_fpscr() {
     ld(13, o.fpscr);
     e.lsr_imm(false, 13, 13, 28);
@@ -1578,6 +1644,7 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
         bool update = false;
         unsigned ureg = 0;
         const bool generic = !fp_class(ins, update, ureg) && interp_class(ins);
+        if (generic && multiple(ins, pc, i)) return true;
         if (!generic && fp_mem(ins, pc, i)) return true;
         if (!generic && fp_psq(ins, pc, i)) return true;
         if (!generic && native_fp && fp_native(ins, pc, i)) return true;
