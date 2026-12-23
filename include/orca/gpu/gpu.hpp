@@ -78,10 +78,11 @@ public:
     void set_backend(sw::TriangleSink* sink, std::function<void(sw::Efb&, const sw::EfbRect&, bool, bool)> download,
                      std::function<void(const sw::Efb&, const sw::EfbRect&)> upload) {
         renderer_.set_sink(sink);
+        renderer_.set_batching(sink != nullptr);
         PixelStats& s = pe_.stats();
         s.tracked = sink == nullptr || sink->attach_stats(&s);
         if (sink != nullptr && s.tracked)
-            pe_.set_stats_sync([sink](bool bbox, std::string& e) { return sink->sync_stats(bbox, e); });
+            pe_.set_stats_sync([this, sink](bool bbox, std::string& e) { return flush_draws(e) && sink->sync_stats(bbox, e); });
         else
             pe_.set_stats_sync(nullptr);
         if (sink == nullptr) set_gpu_copies({});
@@ -130,17 +131,25 @@ public:
     // CPU access to one EFB pixel (24-bit colour / depth values), from the software EFB
     // or the GPU backend that draws.
     bool efb_peek(u32 x, u32 y, u32& color, u32& depth, std::string& error) {
-        if (renderer_.sink() != nullptr) return renderer_.sink()->peek_pixel(x, y, color, depth, error);
+        if (renderer_.sink() != nullptr) return flush_draws(error) && renderer_.sink()->peek_pixel(x, y, color, depth, error);
         color = renderer_.efb().color24(x, y);
         depth = renderer_.efb().depth24(x, y);
         return true;
     }
     bool efb_poke(u32 x, u32 y, bool depth, u32 value, std::string& error) {
-        if (renderer_.sink() != nullptr) return renderer_.sink()->poke_pixel(x, y, depth, value, error);
+        if (renderer_.sink() != nullptr) return flush_draws(error) && renderer_.sink()->poke_pixel(x, y, depth, value, error);
         if (depth) renderer_.efb().set_depth24(x, y, value);
         else renderer_.efb().set_color24(x, y, value);
         return true;
     }
+    // Primitives sent to a GPU backend are drawn in batches (set_batching): the batch
+    // is drawn when a BP register changes (or one with an action is written), when
+    // the viewport changes, and before CPU access to the EFB or the statistics.
+    // Frontends call flush_draws before using the backend themselves.
+    void set_batching(bool on) noexcept { renderer_.set_batching(on); }
+    bool flush_draws(std::string& error) { return renderer_.flush_pending(error); }
+    u64 draw_batches() const noexcept { return renderer_.batches(); }
+    u64 batched_primitives() const noexcept { return renderer_.batched_primitives(); }
     // Result of the last BP 0x52 (EFB copy / clear) and how many there were.
     const sw::CopyResult& last_copy() const noexcept { return last_copy_; }
     u64 copies() const noexcept { return copies_; }

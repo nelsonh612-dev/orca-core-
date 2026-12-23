@@ -134,7 +134,10 @@ struct Twin {
         bpw(0x94, addr >> 5);
     }
     bool run() {
-        const bool a = sw.gpu.feed(cmd), b = gl.gpu.feed(cmd);
+        bool a = sw.gpu.feed(cmd), b = gl.gpu.feed(cmd);
+        // the test reads the backend directly: draw the pending batch first
+        std::string fe;
+        if (b && !gl.gpu.flush_draws(fe)) { std::printf("    gles flush: %s\n", fe.c_str()); b = false; }
         if (!a) std::printf("    software: %s\n", sw.gpu.error().c_str());
         if (!b) std::printf("    gles: %s\n", gl.gpu.error().c_str());
         cmd.clear();
@@ -789,6 +792,37 @@ TEST_CASE(gles_fast_attributes_stay_close) {
     }
 }
 
+// Primitives go to the backend in batches: identical BP rewrites and XF matrix writes
+// keep the batch, a changed BP register, a viewport change or a token end it; the
+// pixels stay the software renderer's
+TEST_CASE(gles_primitives_are_drawn_in_batches) {
+    Twin t;
+    t.scene();
+    CHECK(t.run());
+    const u64 b0 = t.gl.gpu.draw_batches();
+    const u64 p0 = t.gl.gpu.batched_primitives();
+    t.quad(0, 0, 40, 30, -0.5f, 0x3366CCFFU);
+    t.bpw(bp::GENMODE, 1U << 4);                        // same value as before: no batch end
+    t.quad(50, 0, 40, 30, -0.4f, 0xFF2010FFU);
+    t.xff(0, {1, 0, 0, 30, 0, 1, 0, 40, 0, 0, 1, 0});  // a matrix: transformed per vertex, no batch end
+    t.quad(100, 0, 40, 30, -0.3f, 0x10FF80FFU);
+    t.bpw(bp::ZMODE, 0x07U);                            // z compare always, update: ends the batch
+    t.quad(0, 100, 60, 60, -0.9f, 0xFFFFFFFFU);
+    t.xff(xf::VIEWPORT, {300.0f, 250.0f, 16777215.0f, 662.0f, 606.0f, 16777215.0f}); // ends it
+    t.quad(200, 100, 60, 60, -0.2f, 0x808080FFU);
+    t.bpw(bp::PE_TOKEN, 0x1234U);                       // a token ends it
+    t.quad(300, 100, 60, 60, -0.2f, 0x804020FFU);
+    CHECK(t.run());                                     // (the harness draws the last batch)
+    const u64 batches = t.gl.gpu.draw_batches() - b0, prims = t.gl.gpu.batched_primitives() - p0;
+    std::printf("    %llu primitives in %llu batches\n", static_cast<unsigned long long>(prims), static_cast<unsigned long long>(batches));
+    CHECK_EQ(prims, 6U);
+    CHECK_EQ(batches, 4U);
+    const Diff d = t.diff();
+    report("batches", d);
+    CHECK_EQ(d.color, 0U);
+    CHECK_EQ(d.depth, 0U);
+}
+
 TEST_CASE(gles_specialized_programs_draw) {
     Twin t;
     t.gl.be->set_specialization(0);
@@ -1106,6 +1140,8 @@ TEST_CASE(gles_timing_report) {
     CHECK(t.sw.gpu.feed(c));
     const auto t1 = std::chrono::steady_clock::now();
     CHECK(t.gl.gpu.feed(c));
+    std::string fe;
+    CHECK(t.gl.gpu.flush_draws(fe));
     sw::Efb e;
     t.gl.be->download(e);   // waits for the GPU
     const auto t2 = std::chrono::steady_clock::now();
@@ -1217,6 +1253,8 @@ TEST_CASE(gles_texture_cost_report) {
     const u64 uploads_before = t.gl.be->texture_uploads();
     const auto t0 = std::chrono::steady_clock::now();
     CHECK(t.gl.gpu.feed(c));
+    std::string fe;
+    CHECK(t.gl.gpu.flush_draws(fe));
     sw::Efb e;
     t.gl.be->download(e);
     const auto t1 = std::chrono::steady_clock::now();
@@ -1251,7 +1289,7 @@ TEST_CASE(gles_gpu_draw_program) {
         CHECK(sys.load_executable(file, err));
         const auto r = sys.run(200000000ULL);
         CHECK(r.stop == ppc::StepResult::Halted);
-        if (side >= 1) CHECK(be.draws() >= 2U);
+        if (side >= 1) CHECK(be.draws() >= 1U && sys.gpu().batched_primitives() >= 2U); // primitives drawn in batches
         if (side == 2) CHECK(sys.gpu().gpu_xfb_copies() >= 1U);
         xfb[side].resize(1280U * 480U);
         CHECK(sys.bus().dma_read(0x00400000, xfb[side]) == mem::BusStatus::Ok);

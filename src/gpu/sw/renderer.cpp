@@ -124,7 +124,15 @@ bool Renderer::draw(Primitive prim, std::span<const OutputVertex> v, const BpMem
         break;
     }
     if (!ok) error = err_;
-    if (ok && sink_ != nullptr) ok = sink_->flush(bp, xf, tev, tex, zslope_, error);
+    if (ok && sink_ != nullptr) {
+        if (batching_) {
+            pending_ = true;
+            pending_tex_ = tex;
+            ++batched_prims_;
+        } else {
+            ok = sink_->flush(bp, xf, tev, tex, zslope_, error);
+        }
+    }
     return ok;
 }
 

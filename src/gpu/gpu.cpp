@@ -191,6 +191,9 @@ bool Gpu::on_cp(u8 reg, u32 value, std::string& error) {
 
 bool Gpu::on_xf(u16 address, std::span<const u8> words_be, std::string& error) {
     cycles_ += 18U + 6U * (words_be.size() / 4U);
+    // a batch reads the viewport when it is drawn (the rest of XF is applied per vertex)
+    if (renderer_.pending() && address < xf::VIEWPORT + 6U && address + words_be.size() / 4U > xf::VIEWPORT && !flush_draws(error))
+        return false;
     return xf_.load(address, words_be, error);
 }
 
@@ -204,11 +207,28 @@ bool Gpu::on_indexed_xf(u8 array, u16 index, u16 address, u8 size, std::string& 
         error = b;
         return false;
     }
+    if (renderer_.pending() && address < xf::VIEWPORT + 6U && address + size > xf::VIEWPORT && !flush_draws(error)) return false;
     return xf_.load(address, words, error);
 }
 
 bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
     cycles_ += 12;
+    if (renderer_.pending()) {
+        // the pending batch is drawn with the state it was sent with: before a register
+        // changes, or before a write that does something (copy, token, TMEM load, ...)
+        const u32 mask = bp_.reg(bp::BP_MASK);
+        const u32 next = ((bp_.reg(reg) & ~mask) | (value & mask)) & 0xFFFFFFU;
+        bool action = false;
+        switch (reg) {
+        case bp::SET_DRAW_DONE: case bp::CLEAR_BBOX1: case bp::CLEAR_BBOX2: case bp::CLEAR_PIXEL_PERF:
+        case bp::PE_TOKEN: case bp::PE_TOKEN_INT: case bp::TRIGGER_EFB_COPY: case bp::LOAD_TLUT1: case bp::PRELOAD_MODE:
+        case bp::TEX_INVALIDATE: // the game changed texture memory
+            action = true;
+            break;
+        default: break;
+        }
+        if (reg != bp::BP_MASK && (action || next != bp_.reg(reg)) && !flush_draws(error)) return false;
+    }
     const u32 v = bp_.load(reg, value);
     const u64 into = cycles_ - batch_start_;
     char b[96];

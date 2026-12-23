@@ -127,7 +127,21 @@ public:
 class Renderer {
 public:
     // With a sink, triangles go to it and the EFB of this renderer is not drawn.
-    void set_sink(TriangleSink* sink) noexcept { sink_ = sink; }
+    void set_sink(TriangleSink* sink) noexcept { sink_ = sink; pending_ = false; }
+    // With a sink: primitives are sent to it and drawn later, as one batch, by
+    // flush_pending (Dolphin's vertex manager flushes on state changes only). The
+    // caller flushes before any state a draw reads changes, and before the EFB, the
+    // statistics or the backend are used. Off: the sink flushes after every primitive.
+    void set_batching(bool on) noexcept { batching_ = on; }
+    bool pending() const noexcept { return pending_; }
+    bool flush_pending(std::string& error) {
+        if (!pending_) return true;
+        pending_ = false;
+        ++batches_;
+        return sink_->flush(*bp_, *xf_, *tev_, pending_tex_, zslope_, error);
+    }
+    u64 batches() const noexcept { return batches_; }
+    u64 batched_primitives() const noexcept { return batched_prims_; }
     TriangleSink* sink() const noexcept { return sink_; }
     // Draws one primitive of already transformed vertices.
     bool draw(Primitive prim, std::span<const OutputVertex> verts, const BpMemory& bp, const XfMemory& xf,
@@ -144,6 +158,9 @@ public:
 private:
     using Vtx = ScreenVertex;
     TriangleSink* sink_{nullptr};
+    bool batching_{false}, pending_{false};
+    TexSource pending_tex_{};
+    u64 batches_{0}, batched_prims_{0};
     bool triangle(const Vtx& a, const Vtx& b, const Vtx& c);
     bool line(Vtx a, Vtx b);
     bool point(Vtx c);
