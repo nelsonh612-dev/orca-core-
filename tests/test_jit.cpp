@@ -1302,7 +1302,7 @@ TEST_CASE(jit_gather_pipe_stores_stay_in_the_block) {
                        B(-0x1C)});
         m.s().pc = kCode;
         m.s().msr = MSR_FP;
-        m.s().hid2 = HID2_PSE;
+        m.s().hid2 = HID2_PSE | HID2_LSQE;
         m.s().gpr[3] = 0x0C008000U;
         m.s().gpr[4] = 0x61; m.s().gpr[5] = 0xBEEF; m.s().gpr[6] = 0x12345678U;
         m.s().fpr[1].ps0 = 0x3FF8000000000000ULL;
