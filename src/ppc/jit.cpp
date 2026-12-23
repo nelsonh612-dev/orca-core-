@@ -20,6 +20,9 @@
 #include <cstring>
 
 namespace orca::ppc {
+// physical page of the write-gather pipe (hw::pi::kGatherPipeBase)
+constexpr u32 kGatherPipePage = 0x0C008000U;
+
 
 using jit::Cond;
 using jit::Emitter;
@@ -2012,7 +2015,7 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
             if (!c.locked_cache_.empty())
                 for (u32 line = lo & ~31U; line <= ((lo + size - 1U) & ~31U); line += 32U)
                     if (c.locked_cache_.count(line) != 0U) return 0; // part cache, part memory
-            if (self->bus_.ram_pointer(lo, size) == nullptr) return 0;
+            if (self->bus_.ram_pointer(lo, size) == nullptr && !(store && (lo & ~0xFFFU) == kGatherPipePage)) return 0;
         }
     }
     self->running_invalidated_ = false;
@@ -2068,7 +2071,11 @@ u32 Jit::helper_store(Jit* self, u32 ea, u32 size, u32 value, u32 pc) {
             return 1U;
         }
     }
-    if (self->bus_.ram_pointer(lo, size) == nullptr) return 0;
+    // the write-gather pipe (physical 0x0C008000-0x0C008FFF, hw::pi::kGatherPipeBase):
+    // GX commands the game writes word by word; stored here through the bus as the
+    // interpreter does, without leaving the block (Dolphin's JIT writes the pipe inline)
+    const bool pipe = (lo & ~0xFFFU) == kGatherPipePage;
+    if (!pipe && self->bus_.ram_pointer(lo, size) == nullptr) return 0;
     self->running_invalidated_ = false;
     self->current_pc_ = pc;
     self->current_pc_valid_ = true;
@@ -2076,7 +2083,8 @@ u32 Jit::helper_store(Jit* self, u32 ea, u32 size, u32 value, u32 pc) {
     self->current_pc_valid_ = false;
     if (s != mem::BusStatus::Ok) return 0; // cannot happen for RAM; keep the interpreter's handling
     if (self->running_invalidated_) return 2U;
-    self->tlb_fill(ea, true);
+    if (!pipe) self->tlb_fill(ea, true);
+    else ++self->stats_.pipe_stores;
     return 1U;
 }
 

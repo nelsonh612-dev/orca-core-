@@ -1277,6 +1277,52 @@ TEST_CASE(jit_overshoot_runs_a_block_past_the_budget) {
     CHECK_EQ(c.s().pc, b.s().pc);
 }
 
+// A device at the write-gather pipe address that records the CPU's stores
+struct PipeRecorder : mem::MmioDevice {
+    std::vector<std::pair<unsigned, u64>> writes;
+    bool mmio_read(u32, unsigned, u64& v) override { v = 0; return true; }
+    bool mmio_write(u32, unsigned size, u64 value) override { writes.emplace_back(size, value); return true; }
+    const char* mmio_name() const noexcept override { return "pipe recorder"; }
+};
+
+TEST_CASE(jit_gather_pipe_stores_stay_in_the_block) {
+    if (!jit::host_can_execute()) return;
+    // stb / sth / stw / stfs / stfd / psq_st to 0x0C008000 in a loop: the block writes
+    // them through the bus without leaving; the device sees the same stores, in the
+    // same order, as with the interpreter
+    auto program = [](Machine& m, PipeRecorder& rec) {
+        m.bus.map_mmio("GatherPipe", 0x0C008000U, 0x1000, rec);
+        m.code(kCode, {D(38, 4, 3, 0),                                  // stb r4, 0(r3)
+                       D(44, 5, 3, 0),                                  // sth r5, 0(r3)
+                       D(36, 6, 3, 0),                                  // stw r6, 0(r3)
+                       D(52, 1, 3, 0),                                  // stfs f1, 0(r3)
+                       D(54, 1, 3, 0),                                  // stfd f1, 0(r3)
+                       60U << 26 | 2U << 21 | 3U << 16,                 // psq_st f2, 0(r3) (GQR0: floats)
+                       D(14, 6, 6, 1),                                  // addi r6, r6, 1
+                       B(-0x1C)});
+        m.s().pc = kCode;
+        m.s().msr = MSR_FP;
+        m.s().hid2 = HID2_PSE;
+        m.s().gpr[3] = 0x0C008000U;
+        m.s().gpr[4] = 0x61; m.s().gpr[5] = 0xBEEF; m.s().gpr[6] = 0x12345678U;
+        m.s().fpr[1].ps0 = 0x3FF8000000000000ULL;
+        m.s().fpr[2].ps0 = 0x4000000000000000ULL; m.s().fpr[2].ps1 = 0xC008000000000000ULL;
+    };
+    PipeRecorder ra, rb;
+    Machine a(kCode), b(kCode);
+    program(a, ra);
+    program(b, rb);
+    Jit j(*b.cpu, b.bus);
+    (void)run_interp(a, 800);
+    (void)run_jit(j, 800);
+    CHECK(a.s() == b.s());
+    CHECK(ra.writes == rb.writes);
+    CHECK_EQ(ra.writes.size(), 600U);
+    std::printf("[jit] gather pipe: %llu stores from blocks, %llu instructions outside blocks\n",
+                static_cast<unsigned long long>(j.stats().pipe_stores), static_cast<unsigned long long>(j.stats().interpreter_steps));
+    CHECK(j.stats().interpreter_steps < 20U);
+}
+
 TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     if (!jit::host_can_execute()) return;
     // lwz r0, 0(r3); cmplwi r0, 0; beq -8: run() stops after one iteration instead of

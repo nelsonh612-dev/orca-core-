@@ -104,6 +104,7 @@ public:
         u64 recheck_exits{0}; // blocks left after an MSR change (mtmsr) for run() to re-check
         u64 dispatch_fills{0}; // dispatch-table entries written (see dispatch_)
         u64 busy_wait_returns{0}; // run() returned before re-entering a busy-wait loop
+        u64 pipe_stores{0};       // stores to the write-gather pipe made from a block
         u64 overshoots{0};        // blocks run although longer than the steps left (set_overshoot)
     };
     const Stats& stats() const noexcept { return stats_; }
