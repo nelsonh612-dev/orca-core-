@@ -1394,8 +1394,9 @@ TEST_CASE(jit_fast_fp_matches_the_interpreter_on_exact_operations) {
     init(b);
     Jit j(*b.cpu, b.bus);
     j.set_fast_fp(true);
-    (void)run_interp(a, 13);
-    (void)run_jit(j, 13);
+    // 14 steps: the whole block (13 operations and the branch) fits the budget
+    (void)run_interp(a, 14);
+    (void)run_jit(j, 14);
     for (unsigned r = 0; r < 32; ++r) {
         CHECK_EQ(a.s().fpr[r].ps0, b.s().fpr[r].ps0);
         CHECK_EQ(a.s().fpr[r].ps1, b.s().fpr[r].ps1);
