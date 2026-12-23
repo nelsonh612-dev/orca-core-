@@ -70,9 +70,9 @@ bool ProcessorInterface::mmio_write(u32 offset, unsigned size, u64 value) {
         update_line();
         return true;
     case 0x04: mask_ = v; update_line(); return true;
-    case 0x0C: fifo_base_ = v & pi::FIFO_ADDR_MASK; return true;
-    case 0x10: fifo_end_ = v & pi::FIFO_ADDR_MASK; return true;
-    case 0x14: fifo_wp_ = v & (pi::FIFO_ADDR_MASK | pi::FIFO_WRAP); return true;
+    case 0x0C: fifo_base_ = v & addr_mask(); return true;
+    case 0x10: fifo_end_ = v & addr_mask(); return true;
+    case 0x14: fifo_wp_ = v & (addr_mask() | pi::FIFO_WRAP); return true;
     case 0x18:
         if ((v & 1U) != 0U && fifo_reset_) fifo_reset_();
         return true;
@@ -90,7 +90,7 @@ bool ProcessorInterface::mmio_write(u32 offset, unsigned size, u64 value) {
 }
 
 bool ProcessorInterface::write_fifo_burst(const std::array<u8, 32>& burst) {
-    const u32 addr = fifo_wp_ & pi::FIFO_ADDR_MASK;
+    const u32 addr = fifo_wp_ & addr_mask();
     if (bus_.dma_write(addr, burst) != mem::BusStatus::Ok) return false;
     u32 next = addr + 32U;
     u32 wrap = fifo_wp_ & pi::FIFO_WRAP;

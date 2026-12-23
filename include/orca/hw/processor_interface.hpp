@@ -51,7 +51,8 @@ inline constexpr u32 CAUSE_RST_BUTTON = 0x00010000U; // reset button state: 1 = 
 inline constexpr u32 FIFO_WRAP = 0x20000000U;
 // PI_FLIPPER_REV of a retail console (Flipper/Hollywood revision C, as Dolphin reports)
 inline constexpr u32 kFlipperRevision = 0x246500B1U;
-inline constexpr u32 FIFO_ADDR_MASK = 0x03FFFFE0U;
+inline constexpr u32 FIFO_ADDR_MASK = 0x03FFFFE0U;      // GameCube: 64 MiB of physical space
+inline constexpr u32 FIFO_ADDR_MASK_WII = 0x1FFFFFE0U;  // Wii: MEM2 at 0x10000000 too (Dolphin GetPhysicalAddressMask)
 } // namespace pi
 
 class ProcessorInterface final : public mem::MmioDevice {
@@ -73,16 +74,16 @@ public:
     u32 fifo_write_pointer() const noexcept { return fifo_wp_; }
 
     // True when a burst can be written at the current write pointer (RAM target).
-    bool fifo_target_ok() const { return bus_.is_ram(fifo_wp_ & pi::FIFO_ADDR_MASK, 32); }
+    bool fifo_target_ok() const { return bus_.is_ram(fifo_wp_ & addr_mask(), 32); }
     // Called by the gather pipe for each 32-byte burst.
     bool write_fifo_burst(const std::array<u8, 32>& burst);
 
     // While the CPU and GPU FIFOs are linked the command processor drives the
     // write pointer (Dolphin copies CP's pointers into the PI after each burst).
     void set_fifo_from_cp(u32 write_pointer, u32 base, u32 end, bool wrapped) {
-        fifo_base_ = base & pi::FIFO_ADDR_MASK;
-        fifo_end_ = end & pi::FIFO_ADDR_MASK;
-        fifo_wp_ = (write_pointer & pi::FIFO_ADDR_MASK) | (wrapped ? pi::FIFO_WRAP : (fifo_wp_ & pi::FIFO_WRAP));
+        fifo_base_ = base & addr_mask();
+        fifo_end_ = end & addr_mask();
+        fifo_wp_ = (write_pointer & addr_mask()) | (wrapped ? pi::FIFO_WRAP : (fifo_wp_ & pi::FIFO_WRAP));
     }
     // Called after each burst has been written (command processor hook).
     void set_burst_listener(std::function<void(u32 physical)> f) { burst_listener_ = std::move(f); }
@@ -99,6 +100,10 @@ public:
     std::string mmio_error() const override { return error_.empty() ? "register not implemented" : error_; }
     // GameCube: clearing bit 2 of PI_RESET_CODE resets the drive (not on Wii).
     void set_gamecube(bool gc) noexcept { gamecube_ = gc; }
+    // The FIFO registers keep a physical address of 26 bits on a GameCube and 29 on a
+    // Wii (Dolphin: CommandProcessor::GetPhysicalAddressMask & ~31): a display list a
+    // Wii game builds in MEM2 (0x10000000+) keeps its upper bits
+    u32 addr_mask() const noexcept { return gamecube_ ? pi::FIFO_ADDR_MASK : pi::FIFO_ADDR_MASK_WII; }
     u32 reset_code() const noexcept { return reset_code_; }
 
 private:

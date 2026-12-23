@@ -59,6 +59,36 @@ TEST_CASE(scheduler_cancel_reschedule_and_lateness) {
 }
 
 // ------------------------------------------------------------ PI
+TEST_CASE(pi_fifo_registers_keep_wii_mem2_addresses) {
+    // Dolphin GetPhysicalAddressMask: 26 bits on a GameCube, 29 on a Wii. RE0 (RBHP08)
+    // builds a display list in MEM2 (0x11213A40): with the GameCube mask the gather
+    // pipe wrote it to MEM1 (0x01213A40) and GXEndDisplayList's size came out wrong
+    for (bool gc : {true, false}) {
+        mem::Bus bus;
+        bus.map_ram("mem1", 0, 0x01800000);
+        if (!gc) bus.map_ram("mem2", 0x10000000, 0x04000000);
+        hw::ProcessorInterface pi(bus, [](bool) {});
+        pi.set_gamecube(gc);
+        u64 v = 0;
+        CHECK(pi.mmio_write(0x0C, 4, 0x91213A40U));
+        CHECK(pi.mmio_write(0x10, 4, 0x91218A40U));
+        CHECK(pi.mmio_write(0x14, 4, 0x91213A40U));
+        CHECK(pi.mmio_read(0x14, 4, v));
+        CHECK_EQ(v, gc ? 0x01213A40U : 0x11213A40U);
+        CHECK(pi.mmio_read(0x0C, 4, v));
+        CHECK_EQ(v, gc ? 0x01213A40U : 0x11213A40U);
+        std::array<u8, 32> burst{};
+        burst.fill(0x61);
+        CHECK(pi.write_fifo_burst(burst));
+        CHECK(pi.mmio_read(0x14, 4, v));
+        CHECK_EQ(v, gc ? 0x01213A60U : 0x11213A60U);       // the size GXEndDisplayList computes: 0x20
+        u32 w = 0;
+        CHECK(bus.read32(gc ? 0x01213A40U : 0x11213A40U, w) == mem::BusStatus::Ok);
+        CHECK_EQ(w, 0x61616161U);
+        if (!gc) { CHECK(bus.read32(0x01213A40U, w) == mem::BusStatus::Ok); CHECK_EQ(w, 0U); } // MEM1 untouched
+    }
+}
+
 TEST_CASE(pi_interrupt_line_follows_cause_and_mask) {
     mem::Bus bus;
     bus.map_ram("ram", 0, 0x10000);
