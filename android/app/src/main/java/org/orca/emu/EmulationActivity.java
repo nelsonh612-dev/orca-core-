@@ -103,8 +103,17 @@ public final class EmulationActivity extends Activity implements SurfaceHolder.C
     }
 
     private void fail(String title, String message) {
+        // "Copiar": the whole report to the clipboard, to paste it as text (long reports
+        // need many screenshots otherwise)
         new AlertDialog.Builder(this).setTitle(title).setMessage(message)
                 .setPositiveButton(android.R.string.ok, (d, w) -> finish())
+                .setNeutralButton("Copiar", (d, w) -> {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("Orca stop report", title + ": " + message));
+                    android.widget.Toast.makeText(this, "Informe copiado", android.widget.Toast.LENGTH_LONG).show();
+                    finish();
+                })
                 .setOnCancelListener(d -> finish()).show();
     }
 

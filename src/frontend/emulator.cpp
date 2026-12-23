@@ -550,7 +550,8 @@ bool Emulator::halted_by_guest() {
         }
         error_ += ". Code";
         for (std::size_t k = 0; k < where.size(); ++k) {
-            const u32 at = where[k] - (k == 0U ? 16U : k == 1U ? 160U : 40U);
+            // the function the fault returned to: from up to 0x480 bytes before the call
+            const u32 at = where[k] - (k == 0U ? 16U : k == 1U ? 0x480U : 40U);
             std::snprintf(b, sizeof b, " [%08X:", at);
             error_ += b;
             for (u32 a = at; a < where[k] + (k == 0U ? 8U : 4U); a += 4) {
@@ -561,15 +562,19 @@ bool Emulator::halted_by_guest() {
             }
             error_ += "]";
         }
-        std::snprintf(b, sizeof b, ". Registers at the fault: r7 %08X r8 %08X r9 %08X r10 %08X r26 %08X r27 %08X r28 %08X r29 %08X r30 %08X r31 %08X",
-                      f->state.gpr[7], f->state.gpr[8], f->state.gpr[9], f->state.gpr[10], f->state.gpr[26], f->state.gpr[27],
-                      f->state.gpr[28], f->state.gpr[29], f->state.gpr[30], f->state.gpr[31]);
+        error_ += ". Registers at the fault:";
+        for (unsigned rn = 0; rn < 32U; ++rn) {
+            std::snprintf(b, sizeof b, " r%u %08X", rn, f->state.gpr[rn]);
+            error_ += b;
+        }
+        std::snprintf(b, sizeof b, " CR %08X CTR %08X DBAT4 %08X/%08X DBAT5 %08X/%08X", f->state.cr, f->state.ctr, f->state.dbat[4].upper,
+                      f->state.dbat[4].lower, f->state.dbat[5].upper, f->state.dbat[5].lower);
         error_ += b;
         std::snprintf(b, sizeof b, " DBAT0 %08X/%08X DBAT1 %08X/%08X DBAT2 %08X/%08X", f->state.dbat[0].upper, f->state.dbat[0].lower,
                       f->state.dbat[1].upper, f->state.dbat[1].lower, f->state.dbat[2].upper, f->state.dbat[2].lower);
         error_ += b;
         // the structures the faulting code works on
-        for (unsigned rn : {28U, 30U, 31U}) {
+        for (unsigned rn : {28U, 29U, 30U, 31U}) {
             const u32 base = f->state.gpr[rn];
             std::snprintf(b, sizeof b, ". Memory at r%u", rn);
             error_ += b;
