@@ -1034,12 +1034,28 @@ void Jit::Compiler::fp_slot(fpu::Op op, bool single, u8 va, u8 vb, u8 vc, u8 out
         two_sum(3, 5, va, b, 6, 7);
         e.fmov_to_x(E, 5);
         break;
-    case F::Mul:
+    case F::Mul: {
         e.fmul(3, va, vc);
         e.fnmsub(5, va, vc, 3); // a*c - s
         e.fmov_to_x(E, 5);
-        allow_zero = false;
+        // a zero result is exact (error 0, sign as IEEE) when a factor is zero (then
+        // both are finite: 0 * Inf is a NaN); a nonzero product that underflowed to
+        // zero goes to the interpreter
+        e.fmov_to_x(S, 3);
+        e.ands_imm(true, ZR, S, kMag);
+        const auto nonzero = e.b_cond(Cond::NE);
+        e.fmov_to_x(6, va);
+        e.fmov_to_x(7, vc);
+        e.and_imm(true, 6, 6, kMag);
+        e.and_imm(true, 7, 7, kMag);
+        const auto zero_a = e.cbz(true, 6);
+        const auto zero_c = e.cbz(true, 7);
+        to_slow.push_back(e.b());
+        e.bind_here(zero_a);
+        e.bind_here(zero_c);
+        e.bind_here(nonzero);
         break;
+    }
     case F::Div:
         e.fmov_to_x(S, va);
         exp_range(S, 256, 2046, false); // |a| >= 2^-767: the remainder is exact

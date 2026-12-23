@@ -836,6 +836,41 @@ TEST_CASE(jit_directed_fp_flags_of_the_second_slot) {
     }
 }
 
+TEST_CASE(jit_directed_zero_products_stay_native) {
+    if (!jit::host_can_execute()) return;
+    // fmul / fmuls / ps_mul / ps_muls0 with zero factors of both signs (exact: the
+    // translated path), times normal, subnormal, infinite and NaN values (infinite and
+    // NaN products: the interpreter), and tiny * tiny that underflows to zero (the
+    // interpreter). Same state as the interpreter at every step.
+    const u64 vals[] = {0, 0x8000000000000000ULL, 0x3FF8000000000000ULL, 0xC012000000000000ULL, 0x0000000000000003ULL,
+                        0x7FF0000000000000ULL, 0x7FF8000000000001ULL, 0x2000000000000000ULL, 0x1000000000000000ULL};
+    u64 helper = 0, blocks = 0;
+    for (u64 a : vals)
+        for (u64 c : vals) {
+            auto init = [&](Machine& m) {
+                m.code(kCode, {63U << 26 | 3U << 21 | 1U << 16 | 2U << 6 | 25U << 1,       // fmul f3, f1, f2
+                               59U << 26 | 4U << 21 | 1U << 16 | 2U << 6 | 25U << 1 | 1U,  // fmuls. f4, f1, f2
+                               4U << 26 | 5U << 21 | 1U << 16 | 2U << 6 | 25U << 1,        // ps_mul f5, f1, f2
+                               4U << 26 | 6U << 21 | 1U << 16 | 2U << 6 | 12U << 1,        // ps_muls0 f6, f1, f2
+                               B(-16)});
+                m.s().pc = kCode;
+                m.s().msr = MSR_FP;
+                m.s().hid2 = HID2_PSE;
+                m.s().fpscr = 0;
+                m.s().fpr[1].ps0 = a;
+                m.s().fpr[1].ps1 = c;
+                m.s().fpr[2].ps0 = c;
+                m.s().fpr[2].ps1 = a;
+            };
+            Jit::Stats st{};
+            CHECK(lockstep_same(init, 10, 10, nothing, &st));
+            helper += st.helper_steps;
+            blocks += st.block_steps;
+        }
+    std::printf("[jit] zero products: %llu instructions in blocks, %llu by the interpreter call\n",
+                static_cast<unsigned long long>(blocks), static_cast<unsigned long long>(helper));
+}
+
 TEST_CASE(jit_directed_division_of_tiny_numbers) {
     if (!jit::host_can_execute()) return;
     // fdiv / fdivs where a and b are tiny (some subnormal) but the quotient is normal
