@@ -15,6 +15,7 @@
 #include "cpu_internal.hpp"
 #include "orca/ppc/fpu.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace orca::ppc {

@@ -6,6 +6,7 @@
 // extension hardware, not secrets of the console.
 #include "orca/wiimote/ext_encryption.hpp"
 
+#include <algorithm>
 #include <bit>
 
 namespace orca::wiimote {

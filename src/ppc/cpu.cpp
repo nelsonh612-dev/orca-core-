@@ -6,6 +6,7 @@
 // suite (tests/encodings).
 #include "cpu_internal.hpp"
 
+#include <algorithm>
 #include <array>
 
 namespace orca::ppc {
