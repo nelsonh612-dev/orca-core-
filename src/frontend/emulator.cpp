@@ -424,7 +424,7 @@ bool Emulator::halted_by_guest() {
     // not by the loop's shape alone: a delay loop that counts down looks alike
     const u32 loop_pc = sys_->endless_loop_pc();
     if (loop_pc == 0U || st.pc < loop_pc || st.pc >= loop_pc + 4U * sys_->endless_loop_length()) return false;
-    char b[96];
+    char b[256];
     std::snprintf(b, sizeof b, "the game stopped itself: endless loop with interrupts off at %08X", loop_pc);
     error_ = b;
     error_ += " (how Nintendo's SDK halts after a fatal error, e.g. OSPanic). Calls:";
@@ -536,6 +536,45 @@ bool Emulator::halted_by_guest() {
     }
     if (auto* k = sys_->ios(); k != nullptr && !k->history().empty()) error_ += ". Last IOS requests: " + k->history();
     if (const std::string di = sys_->di().recent_commands(); !di.empty()) error_ += ". Last disc commands: " + di;
+    // the code that led to the last fault: the words before each return address of its
+    // call chain (the call itself and how its arguments were made)
+    if (const auto& f = sys_->cpu().last_fault()) {
+        std::vector<u32> where{f->state.pc, f->state.lr};
+        u32 fsp = f->state.gpr[1];
+        for (int i = 0; i < 4; ++i) {
+            u32 next = 0, lr = 0;
+            if (!read_guest32(fsp, next) || next <= fsp || !read_guest32(next + 4U, lr) || lr == 0U) break;
+            where.push_back(lr);
+            fsp = next;
+        }
+        error_ += ". Code";
+        for (std::size_t k = 0; k < where.size(); ++k) {
+            const u32 at = where[k] - (k == 0U ? 16U : 40U);
+            std::snprintf(b, sizeof b, " [%08X:", at);
+            error_ += b;
+            for (u32 a = at; a < where[k] + (k == 0U ? 8U : 4U); a += 4) {
+                u32 w = 0;
+                if (!read_guest32(a, w)) break;
+                std::snprintf(b, sizeof b, " %08X", w);
+                error_ += b;
+            }
+            error_ += "]";
+        }
+        std::snprintf(b, sizeof b, ". Registers at the fault: r7 %08X r8 %08X r9 %08X r10 %08X r26 %08X r27 %08X r28 %08X r29 %08X r30 %08X r31 %08X",
+                      f->state.gpr[7], f->state.gpr[8], f->state.gpr[9], f->state.gpr[10], f->state.gpr[26], f->state.gpr[27],
+                      f->state.gpr[28], f->state.gpr[29], f->state.gpr[30], f->state.gpr[31]);
+        error_ += b;
+        std::snprintf(b, sizeof b, " DBAT0 %08X/%08X DBAT1 %08X/%08X DBAT2 %08X/%08X", f->state.dbat[0].upper, f->state.dbat[0].lower,
+                      f->state.dbat[1].upper, f->state.dbat[1].lower, f->state.dbat[2].upper, f->state.dbat[2].lower);
+        error_ += b;
+    }
+    {
+        u32 lo = 0, hi = 0, sz = 0;
+        if (read_guest32(0x80000030U, lo) && read_guest32(0x80000034U, hi) && read_guest32(0x80003110U, sz)) {
+            std::snprintf(b, sizeof b, ". Arena low/high %08X %08X, MEM1 arena end %08X", lo, hi, sz);
+            error_ += b;
+        }
+    }
     return true;
 }
 
@@ -831,7 +870,7 @@ std::string Emulator::polling_loop(u32 hot) {
     }
     if (end == 0U) return {};
     std::string out;
-    char b[96];
+    char b[256];
     for (u32 at = start; at <= end; at += 4U) {
         u32 ins = 0;
         if (!read_guest32(at, ins)) return {};

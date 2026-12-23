@@ -532,7 +532,7 @@ TEST_CASE(di_drive_states_and_immediate_commands) {
     bus.read32(0x4000, word); CHECK_EQ(word, 0x4F524341U); // "ORCA"
     // diagnostics: the last commands with their outcome
     CHECK(di.recent_commands().find("[A8000000 00000000 00000020]error") != std::string::npos);
-    CHECK(di.recent_commands().find("[A8000040 00000000 00000020]ok") != std::string::npos);
+    CHECK(di.recent_commands().find("[A8000040 00000000 00000020 -> 00004000+20]ok") != std::string::npos); // with where it went
     CHECK(di.drive_state() == hw::di::DriveState::ReadyNoReadsMade);
     CHECK(run(0xE4010000U | 10U, 0, 0, 1));
     CHECK(di.streaming_enabled());
