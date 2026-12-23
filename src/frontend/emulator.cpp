@@ -107,6 +107,7 @@ bool Emulator::make_system(bool wii, std::string& error) {
     cfg.use_jit = settings_.jit;
     cfg.fast_disc_speed = settings_.fast_disc_speed;
     cfg.jit_overshoot = settings_.jit_overshoot;
+    cfg.jit_fast_fp = settings_.jit_fast_fp;
     // DSP ROM dumps (big-endian 16-bit words)
     std::vector<u16> irom, coef;
     const auto words = [](const std::string& path, std::size_t n, std::vector<u16>& out) {

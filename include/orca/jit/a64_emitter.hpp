@@ -144,6 +144,7 @@ public:
     void fmadd(V d, V n, V m, V a) { emit(0x1F400000U | u32{m} << 16 | u32{a} << 10 | u32{n} << 5 | d); }  // a + n*m
     void fmsub(V d, V n, V m, V a) { emit(0x1F408000U | u32{m} << 16 | u32{a} << 10 | u32{n} << 5 | d); }  // a - n*m
     void fnmsub(V d, V n, V m, V a) { emit(0x1F608000U | u32{m} << 16 | u32{a} << 10 | u32{n} << 5 | d); } // n*m - a
+    void fnmadd(V d, V n, V m, V a) { emit(0x1F600000U | u32{m} << 16 | u32{a} << 10 | u32{n} << 5 | d); } // -a - n*m
     void fneg(V d, V n) { emit(0x1E614000U | u32{n} << 5 | d); }
     void fmov_d(V d, V n) { emit(0x1E604000U | u32{n} << 5 | d); }
     void fcvt_s_from_d(V d, V n) { emit(0x1E624000U | u32{n} << 5 | d); }

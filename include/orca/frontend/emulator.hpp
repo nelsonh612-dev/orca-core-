@@ -40,6 +40,9 @@ struct Settings {
     // JIT blocks may end past an event (up to one block late), as Dolphin's JIT:
     // without it the interpreter steps up to every event (system::Config::jit_overshoot)
     bool jit_overshoot{true};
+    // JIT floating point as Dolphin's: host arithmetic without FPSCR flags/FPRF
+    // (system::Config::jit_fast_fp)
+    bool jit_fast_fp{true};
     // Dolphin's "Speed Up Disc Transfer Rate" (off by default): disc reads at the
     // drive's buffer rate instead of the seek/rotation model.
     bool fast_disc_speed{false};

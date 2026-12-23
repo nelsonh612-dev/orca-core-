@@ -316,6 +316,16 @@ TEST_CASE(jit_translates_blocks_on_any_host) {
         u32 fn = 0;
         CHECK(j.translate_for_test(kCode + 0x200U, fw, fn, err));
         CHECK_EQ(fn, 10U);
+        // the fast floating point form of the same block (Jit::set_fast_fp) after it
+        {
+            Jit jf(*m.cpu, m.bus);
+            jf.set_fast_fp(true);
+            std::vector<u32> ff;
+            u32 ffn = 0;
+            CHECK(jf.translate_for_test(kCode + 0x200U, ff, ffn, err));
+            std::printf("[jit] same FP block with fast floating point -> %zu AArch64 instructions\n", ff.size());
+            fw.insert(fw.end(), ff.begin(), ff.end());
+        }
 #ifdef ORCA_LLVM_MC
         const std::string mc2 = ORCA_LLVM_MC;
         if (!mc2.empty() && mc2.find("NOTFOUND") == std::string::npos) {
@@ -1190,8 +1200,9 @@ TEST_CASE(jit_directed_integer_quantized_psq) {
     if (!jit::host_can_execute()) return;
     // psq_l/psq_st with u8/u16/s8/s16 GQRs and scales -32..31 on the translated path:
     // loads of every byte pattern, stores of NaN, infinities, zeros of both signs,
-    // fractions, values past the type range; then a GQR change at run time (the
-    // block's check sends it to the interpreter). Same state and memory as the interpreter
+    // fractions, values past the type range; then a GQR change at run time (another
+    // type and scale: the block reads the GQR when it runs and stays on the translated
+    // path). Same state and memory as the interpreter
     auto PSQ = [](u32 op, u32 fd, u32 ra, u32 w, u32 q, s32 d) {
         return op << 26 | fd << 21 | ra << 16 | w << 15 | q << 12 | (static_cast<u32>(d) & 0xFFFU);
     };
@@ -1226,7 +1237,7 @@ TEST_CASE(jit_directed_integer_quantized_psq) {
             m.s().msr = MSR_FP;
             m.s().hid2 = HID2_PSE | HID2_LSQE;
             m.s().gqr[1] = t << 16 | sc << 24 | t | sc << 8;
-            m.s().gpr[8] = m.s().gqr[1] ^ (5U << 24) ^ (5U << 8);
+            m.s().gpr[8] = m.s().gqr[1] ^ (5U << 24) ^ (5U << 8) ^ (1U << 16) ^ 1U;
             m.s().gpr[3] = kData;
             m.s().gpr[4] = kData + 0x100U;
             m.s().gpr[5] = kData + 0x700U;
@@ -1236,6 +1247,7 @@ TEST_CASE(jit_directed_integer_quantized_psq) {
         };
         Jit::Stats st{};
         CHECK(lockstep_same(program, 1200, 150, nothing, &st));
+        CHECK(st.helper_steps * 10U < st.block_steps);
         if (variant == 0U)
             std::printf("[jit] integer psq: %llu instructions in blocks, %llu by the interpreter call\n",
                         static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
@@ -1346,6 +1358,73 @@ TEST_CASE(jit_pages_4_mib_apart_share_the_translation_cache) {
     CHECK(st.tlb_fills <= 4U);
     CHECK(Jit::tlb_index(0x80400000U) != Jit::tlb_index(0xE0000000U));
     CHECK(Jit::tlb_index(0x00100000U) != Jit::tlb_index(0x00500000U));
+}
+
+TEST_CASE(jit_fast_fp_matches_the_interpreter_on_exact_operations) {
+    if (!jit::host_can_execute()) return;
+    // Jit::set_fast_fp: double operations whose results are exact in double (and
+    // single ones whose results are exact in single) give the interpreter's values;
+    // FPSCR is not updated (compared without it). A block of fadd/fsub/fmul/fdiv/
+    // fmadd/fnmsub (double), fadds/fmuls/fmadds and ps_add/ps_mul/ps_madd/ps_sum0
+    // on small integers and halves.
+    auto init = [](Machine& m) {
+        m.code(kCode, {63U << 26 | 3U << 21 | 1U << 16 | 2U << 11 | 21U << 1,                // fadd f3,f1,f2
+                       63U << 26 | 4U << 21 | 1U << 16 | 2U << 11 | 20U << 1,                // fsub f4,f1,f2
+                       63U << 26 | 5U << 21 | 1U << 16 | 2U << 6 | 25U << 1,                 // fmul f5,f1,f2
+                       63U << 26 | 6U << 21 | 1U << 16 | 7U << 11 | 18U << 1,                // fdiv f6,f1,f7
+                       63U << 26 | 8U << 21 | 1U << 16 | 2U << 11 | 2U << 6 | 29U << 1,      // fmadd f8,f1,f2,f2
+                       63U << 26 | 9U << 21 | 1U << 16 | 2U << 11 | 7U << 6 | 30U << 1,      // fnmsub f9,f1,f7,f2
+                       59U << 26 | 10U << 21 | 1U << 16 | 2U << 11 | 21U << 1,               // fadds f10,f1,f2
+                       59U << 26 | 11U << 21 | 1U << 16 | 2U << 6 | 25U << 1,                // fmuls f11,f1,f2
+                       59U << 26 | 12U << 21 | 1U << 16 | 2U << 11 | 7U << 6 | 29U << 1,     // fmadds f12,f1,f7,f2
+                       4U << 26 | 13U << 21 | 1U << 16 | 2U << 11 | 21U << 1,                // ps_add f13,f1,f2
+                       4U << 26 | 14U << 21 | 1U << 16 | 2U << 6 | 25U << 1,                 // ps_mul f14,f1,f2
+                       4U << 26 | 15U << 21 | 1U << 16 | 2U << 11 | 7U << 6 | 29U << 1,      // ps_madd f15,f1,f7,f2
+                       4U << 26 | 16U << 21 | 1U << 16 | 2U << 11 | 7U << 6 | 10U << 1,      // ps_sum0 f16,f1,f2,f7
+                       B(0)});
+        m.s().pc = kCode;
+        m.s().msr = MSR_FP;
+        m.s().hid2 = HID2_PSE;
+        m.s().fpr[1] = {0x4008000000000000ULL, 0x3FE0000000000000ULL};  // 3, 0.5
+        m.s().fpr[2] = {0xC014000000000000ULL, 0x4020000000000000ULL};  // -5, 8
+        m.s().fpr[7] = {0x4000000000000000ULL, 0x4010000000000000ULL};  // 2, 4
+    };
+    Machine a(kCode), b(kCode);
+    init(a);
+    init(b);
+    Jit j(*b.cpu, b.bus);
+    j.set_fast_fp(true);
+    (void)run_interp(a, 13);
+    (void)run_jit(j, 13);
+    for (unsigned r = 0; r < 32; ++r) {
+        CHECK_EQ(a.s().fpr[r].ps0, b.s().fpr[r].ps0);
+        CHECK_EQ(a.s().fpr[r].ps1, b.s().fpr[r].ps1);
+    }
+    CHECK_EQ(a.s().pc, b.s().pc);
+    CHECK(j.stats().block_steps >= 13U);
+    CHECK_EQ(j.stats().helper_steps, 0U);
+}
+
+TEST_CASE(jit_directed_dcbz_stays_in_the_block) {
+    if (!jit::host_can_execute()) return;
+    // dcbz over a buffer (with indexed, unaligned addresses) in lockstep with the
+    // interpreter: zeroed lines, stamps and state the same, no interpreter calls
+    // after the first touch of each page
+    auto init = [](Machine& m) {
+        for (u32 k = 0; k < 0x800U; k += 4) m.bus.write32(kData + k, 0xA5A5A5A5U ^ k);
+        m.code(kCode, {31U << 26 | 0U << 21 | 3U << 16 | 4U << 11 | 1014U << 1,  // dcbz r3, r4
+                       D(14, 4, 4, 0x27),                                      // addi r4, r4, 0x27
+                       21U << 26 | 4U << 21 | 4U << 16 | 21U << 6 | 31U << 1,  // rlwinm r4,r4,0,21,31 (2 KiB)
+                       B(-0xC)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = kData;
+        m.s().gpr[4] = 5;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 1200, 120, nothing, &st));
+    std::printf("[jit] dcbz: %llu instructions in blocks, %llu by the interpreter call\n",
+                static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
+    CHECK(st.helper_steps <= 2U);
 }
 
 TEST_CASE(jit_returns_before_a_busy_wait_loop) {

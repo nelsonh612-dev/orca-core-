@@ -87,6 +87,12 @@ public:
     // through the in-block interpreter call only (comparisons and measurements).
     // Takes effect for blocks compiled afterwards (call clear() to recompile).
     void set_native_fp(bool on) noexcept { native_fp_ = on; }
+    // Fast floating point, as Dolphin's JIT: arithmetic with the host's instructions
+    // and a rounding to single for single ops (the C operand of single products
+    // rounded to 25 bits first, Dolphin's Force25Bit), without FPSCR exception, FI/FR
+    // or FPRF updates and with the host's NaN propagation. Off (default): every result
+    // and FPSCR bit as the interpreter, at many more host instructions per operation.
+    void set_fast_fp(bool on) noexcept { fast_fp_ = on; }
 
     // Translation without execution (tests on any host): the AArch64 words of the
     // block at `pc` and how many guest instructions it covers (0 = none).
@@ -127,8 +133,10 @@ public:
         u32 read_tag{0}, write_tag{0};
         u64 base{0};
         u64* epoch{nullptr}; // the page's write stamp in the bus (nullptr: not tracked)
-        u32 phys_page{0}, unused{0};
+        u32 phys_page{0};
+        u32 uncached{0}; // the translation's WIMG has W or I (dcbz takes an alignment exception there)
     };
+    static_assert(sizeof(TlbEntry) == 32, "the translated probe indexes 32-byte entries");
     static constexpr u32 kTlbEntries = 1024;
     // entry of a page: page-number bits 0-9 xor 10-19 (the translated probe computes the same)
     static constexpr u32 tlb_index(u32 ea) noexcept { return ((ea >> 12) ^ (ea >> 22)) & (kTlbEntries - 1U); }
@@ -238,6 +246,7 @@ private:
     Block* running_{nullptr};
     bool running_invalidated_{false};
     bool native_fp_{true};
+    bool fast_fp_{false};
     std::size_t lazy_listener_{0};
     JitExit exit_{};
     Stats stats_;

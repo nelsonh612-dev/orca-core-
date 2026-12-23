@@ -72,7 +72,6 @@ struct Jit::Compiler {
     u32 clock = 0;
 
     Compiler() { slot.fill(-1); }
-    std::array<u32, 8> gqr_now{}; // the GQRs when the block is translated (quantized psq paths)
 
     // --- state access -------------------------------------------------------
     void ld(Reg r, u32 off) { e.ldr(4, r, kState, off); }
@@ -318,6 +317,8 @@ struct Jit::Compiler {
     // instruction leaves the block itself (branches).
     Reg value_reg_ = ZR; // store value, fetched by the caller of load_store
     bool native_fp = false; // host FPCR is the default (round to nearest, no flush to zero, no default NaN)
+    bool fast_fp = false;   // Jit::set_fast_fp
+    void fp_fast(fpu::Op op, bool single, u8 va, u8 vb, u8 vc, u8 out);
     u32 tlb_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
     u64 ext_line_addr = 0;          // address of Cpu::external_line_ (bool), read after mtmsr
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
@@ -346,8 +347,9 @@ struct Jit::Compiler {
     bool fp_mem(u32 ins, u32 pc, u32 i);
     bool fp_psq(u32 ins, u32 pc, u32 i);
     bool multiple(u32 ins, u32 pc, u32 i);
-    bool fp_psq_quantized(u32 ins, u32 pc, u32 i, unsigned fs, unsigned ra, unsigned rb, bool indexed, bool update, bool store,
-                          unsigned w, unsigned gq, u32 g);
+    bool dcbz(u32 ins, u32 pc, u32 i);
+    void psq_integer(u32 ins, unsigned fs, unsigned update_ra, bool indexed, Reg base, Reg index, bool store, unsigned w,
+                     std::vector<Emitter::Label>& done);
     void single_to_double(Reg src, Reg dst, Reg t1, Reg t2);
     void double_to_single(Reg src, Reg dst);
     bool branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends);
@@ -1361,11 +1363,6 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     const unsigned w = indexed ? (ins >> 10) & 1U : (ins >> 15) & 1U;
     const unsigned gq = indexed ? (ins >> 7) & 7U : (ins >> 12) & 7U;
     const unsigned size = w != 0U ? 4U : 8U;
-    {
-        const u32 g = gqr_now[gq];
-        const unsigned qtype = store ? (g & 7U) : ((g >> 16) & 7U);
-        if (qtype >= 4U) return fp_psq_quantized(ins, pc, i, fs, ra, rb, indexed, update, store, w, gq, g);
-    }
     to_slow.clear();
     const Reg base = get0(ra, rb);
     const Reg index = indexed ? get(rb, ra) : ZR;
@@ -1375,9 +1372,11 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     ld(T0, o.msr);
     to_slow.push_back(e.tbz(T0, 13));     // MSR[FP]
     ld(T0, o.gqr + 4U * gq);
+    // the GQR type, at run time (games change GQRs between calls): float here, the
+    // integer types in the code after this path
     if (store) e.ands_imm(false, ZR, T0, 7);                // ST_TYPE
     else e.ands_imm(false, ZR, T0, 0x70000ULL);             // LD_TYPE
-    slow_if(Cond::NE);
+    const auto integer = e.b_cond(Cond::NE);
     if (indexed) {
         e.add(false, 1, base, index);
     } else {
@@ -1423,43 +1422,35 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
         e.bind_here(untracked);
     }
     if (update) st(1, gpr_off(ra));
-    const auto done = e.b();
+    std::vector<Emitter::Label> done{e.b()};
+    e.bind_here(integer);
+    psq_integer(ins, fs, update ? ra : 0U, indexed, base, index, store, w, done);
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
     interp_call(ins, pc, i, false, update, ra, false);
-    e.bind_here(done);
+    for (auto l : done) e.bind_here(l);
     if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
 }
 
-// psq_l / psq_st with an integer GQR type (u8, u16, s8, s16), as Cpu::op_psq: loads
-// give int * 2^-scale (exact in double: SCVTF, then FMUL by the power of two); stores
-// give value * 2^scale saturated to the type range and truncated toward zero, NaN 0
-// (FMUL by the power of two as ldexp, FCVTZS, then the integer clamp: the same result
-// for every input, overflow and NaN included). The GQR field is the one seen when the
-// block was translated, checked at run time: another value runs the interpreter.
-bool Jit::Compiler::fp_psq_quantized(u32 ins, u32 pc, u32 i, unsigned fs, unsigned ra, unsigned rb, bool indexed, bool update,
-                                     bool store, unsigned w, unsigned gq, u32 g) {
-    const unsigned qtype = store ? (g & 7U) : ((g >> 16) & 7U);
-    const int scale = static_cast<int>(static_cast<s32>((store ? (g >> 8) : (g >> 24)) << 26) >> 26);
-    const unsigned esize = (qtype == 4U || qtype == 6U) ? 1U : 2U;
-    const bool sign = qtype >= 6U;
+// The integer GQR types of a psq_l / psq_st whose GQR is in T0 (type not 0), decided
+// at run time: u8 (4), u16 (5), s8 (6), s16 (7), others to the interpreter (to_slow).
+// Loads: int * 2^-scale (exact in double: SCVTF, FMUL by the power of two built from
+// the scale field); stores: value * 2^scale, FCVTZS (toward zero, saturating, NaN 0)
+// and the clamp to the type, as Cpu::op_psq. One bus stamp per access (store_raw).
+// update_ra: the register written with the EA (0: none). Each type ends with a branch
+// added to `done`.
+void Jit::Compiler::psq_integer(u32 ins, unsigned fs, unsigned update_ra, bool indexed, Reg base, Reg index, bool store, unsigned w,
+                                std::vector<Emitter::Label>& done) {
     const unsigned count = w != 0U ? 1U : 2U;
-    const u32 field_mask = store ? 0x00003F07U : 0x3F070000U;
-    to_slow.clear();
-    const Reg base = get0(ra, rb);
-    const Reg index = indexed ? get(rb, ra) : ZR;
-    ld(T0, o.hid2);
-    to_slow.push_back(e.tbz(T0, 29));     // HID2[PSE]
-    to_slow.push_back(e.tbz(T0, 31));     // HID2[LSQE]
-    ld(T0, o.msr);
-    to_slow.push_back(e.tbz(T0, 13));     // MSR[FP]
-    ld(T0, o.gqr + 4U * gq);
-    e.mov_imm(false, T1, field_mask);
-    e.and_(false, T0, T0, T1);
-    e.mov_imm(false, T1, g & field_mask);
-    e.cmp(false, T0, T1);
-    slow_if(Cond::NE);
+    // the power of two in d1: 2^-scale (loads) / 2^scale (stores), scale = signed 6 bits
+    e.sbfm(false, 2, T0, store ? 8U : 24U, store ? 13U : 29U);
+    e.mov_imm(false, 3, 1023U);
+    if (store) e.add(false, 3, 3, 2);
+    else e.sub(false, 3, 3, 2);
+    e.lsl_imm(true, 3, 3, 52);
+    e.fmov_from_x(1, 3);
+    e.ubfx(false, T1, T0, store ? 0U : 16U, 3);       // the type
     if (indexed) {
         e.add(false, 1, base, index);
     } else {
@@ -1468,60 +1459,92 @@ bool Jit::Compiler::fp_psq_quantized(u32 ins, u32 pc, u32 i, unsigned fs, unsign
         else if (disp >= 0) e.add_imm(false, 1, base, static_cast<u32>(disp));
         else e.sub_imm(false, 1, base, static_cast<u32>(-disp));
     }
-    tlb_probe(esize * count, store, to_slow); // x14 = host base (x15 = write stamp pointer)
+    for (unsigned type = 4; type <= 7U; ++type) {
+        const unsigned esize = (type == 4U || type == 6U) ? 1U : 2U;
+        const bool sign = type >= 6U;
+        e.cmp_imm(false, T1, type);
+        const auto other = e.b_cond(Cond::NE);
+        tlb_probe(esize * count, store, to_slow);     // x14 = host base (x15 = write stamp pointer)
+        e.add(true, 14, 14, 1);
+        if (!store) {
+            for (unsigned k = 0; k < count; ++k) {
+                e.ldr(esize, T2, 14, esize * k);
+                if (esize == 2U) e.rev16(false, T2, T2);
+                if (sign) { if (esize == 1U) e.sxtb(true, T2, T2); else e.sxth(true, T2, T2); }
+                else if (esize == 2U) e.uxth(T2, T2);
+                e.scvtf_d_from_x(0, T2);
+                e.fmul(0, 0, 1);
+                e.fmov_to_x(5, 0);
+                e.str(8, 5, kState, fpr_off(fs, k));
+            }
+            if (w != 0U) {
+                e.mov_imm(true, 6, 0x3FF0000000000000ULL); // ps1 = 1.0
+                e.str(8, 6, kState, fpr_off(fs, 1));
+            }
+        } else {
+            const s64 lo = type == 4U || type == 5U ? 0 : (type == 6U ? -128 : -32768);
+            const s64 hi = type == 4U ? 255 : (type == 5U ? 65535 : (type == 6U ? 127 : 32767));
+            for (unsigned k = 0; k < count; ++k) {
+                e.ldr_d(0, kState, fpr_off(fs, k));
+                e.fmul(0, 0, 1);
+                e.fcvtzs_x_from_d(T2, 0);
+                e.mov_imm(true, T3, static_cast<u64>(lo));
+                e.cmp(true, T2, T3);
+                e.csel(true, T2, T3, T2, Cond::LT);
+                e.mov_imm(true, T3, static_cast<u64>(hi));
+                e.cmp(true, T2, T3);
+                e.csel(true, T2, T3, T2, Cond::GT);
+                if (esize == 2U) e.rev16(false, T2, T2);
+                e.str(esize, T2, 14, esize * k);
+            }
+            e.ldr(8, 13, kSelf, epoch_off);
+            e.ldr(8, 14, 13, 0);
+            e.add_imm(true, 14, 14, 1);
+            e.str(8, 14, 13, 0);
+            const auto untracked = e.cbz(true, 15);
+            e.str(8, 14, 15, 0);
+            e.bind_here(untracked);
+        }
+        if (update_ra != 0U) st(1, gpr_off(update_ra));
+        done.push_back(e.b());
+        e.bind_here(other);
+    }
+    to_slow.push_back(e.b());                         // types 1-3
+}
+
+// dcbz on RAM through the translation cache, as Cpu's op31 1014: the 32-byte line
+// zeroed with four 8-byte bus writes (four stamps). To the interpreter: a miss, a page
+// whose WIMG has W or I (alignment exception), a page with locked-cache lines.
+bool Jit::Compiler::dcbz(u32 ins, u32 pc, u32 i) {
+    if ((ins >> 26) != 31U || ((ins >> 1) & 0x3FFU) != 1014U) return false;
+    const unsigned ra = (ins >> 16) & 31U, rb = (ins >> 11) & 31U;
+    to_slow.clear();
+    const Reg base = get0(ra, rb);
+    const Reg index = get(rb, ra);
+    e.add(false, 1, base, index);
+    e.and_imm(false, 1, 1, 0xFFFFFFE0ULL);
+    tlb_probe(32, true, to_slow);                   // x13 = page offset, x14 = host base, x15 = stamp
+    // the entry's uncached flag: x14 was the entry address before the probe replaced it
+    e.lsr_imm(false, 13, 1, 22);
+    e.eor(false, 13, 13, 1, Shift::LSR, 12);
+    e.and_imm(false, 13, 13, kTlbEntries - 1U);
+    e.add(true, 13, kSelf, 13, Shift::LSL, 5);
+    e.ldr(4, 13, 13, tlb_off + 28U);
+    to_slow.push_back(e.cbnz(false, 13));
     e.add(true, 14, 14, 1);
-    // the power of two as a double: 2^-scale for loads, 2^scale for stores
-    const int p2 = store ? scale : -scale;
-    if (p2 != 0) {
-        e.mov_imm(true, 2, static_cast<u64>(1023 + p2) << 52);
-        e.fmov_from_x(1, 2);
-    }
-    if (!store) {
-        for (unsigned k = 0; k < count; ++k) {
-            e.ldr(esize, T0, 14, esize * k);
-            if (esize == 2U) e.rev16(false, T0, T0);
-            if (sign) { if (esize == 1U) e.sxtb(true, T0, T0); else e.sxth(true, T0, T0); }
-            else if (esize == 2U) e.uxth(T0, T0);
-            e.scvtf_d_from_x(0, T0);
-            if (p2 != 0) e.fmul(0, 0, 1);
-            e.fmov_to_x(5, 0);
-            e.str(8, 5, kState, fpr_off(fs, k));
-        }
-        if (w != 0U) {
-            e.mov_imm(true, 6, 0x3FF0000000000000ULL); // ps1 = 1.0
-            e.str(8, 6, kState, fpr_off(fs, 1));
-        }
-    } else {
-        const s64 lo = qtype == 4U || qtype == 5U ? 0 : (qtype == 6U ? -128 : -32768);
-        const s64 hi = qtype == 4U ? 255 : (qtype == 5U ? 65535 : (qtype == 6U ? 127 : 32767));
-        for (unsigned k = 0; k < count; ++k) {
-            e.ldr_d(0, kState, fpr_off(fs, k));
-            if (p2 != 0) e.fmul(0, 0, 1);
-            e.fcvtzs_x_from_d(T0, 0);
-            e.mov_imm(true, T1, static_cast<u64>(lo));
-            e.cmp(true, T0, T1);
-            e.csel(true, T0, T1, T0, Cond::LT);
-            e.mov_imm(true, T1, static_cast<u64>(hi));
-            e.cmp(true, T0, T1);
-            e.csel(true, T0, T1, T0, Cond::GT);
-            if (esize == 2U) e.rev16(false, T0, T0);
-            e.str(esize, T0, 14, esize * k);
-        }
-        e.ldr(8, 13, kSelf, epoch_off);       // one bus write for the whole access, as store_raw
-        e.ldr(8, 14, 13, 0);
-        e.add_imm(true, 14, 14, 1);
-        e.str(8, 14, 13, 0);
-        const auto untracked = e.cbz(true, 15);
-        e.str(8, 14, 15, 0);
-        e.bind_here(untracked);
-    }
-    if (update) st(1, gpr_off(ra));
+    for (unsigned k = 0; k < 4; ++k) e.str(8, ZR, 14, 8U * k);
+    e.ldr(8, 13, kSelf, epoch_off);
+    e.ldr(8, 14, 13, 0);
+    e.add_imm(true, 14, 14, 4);
+    e.str(8, 14, 13, 0);
+    const auto untracked = e.cbz(true, 15);
+    e.str(8, 14, 15, 0);
+    e.bind_here(untracked);
     const auto done = e.b();
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
-    interp_call(ins, pc, i, false, update, ra, false);
+    interp_call(ins, pc, i, false, false, 0, false);
     e.bind_here(done);
-    if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
 }
 
@@ -1596,6 +1619,36 @@ void Jit::Compiler::cr1_from_fpscr() {
     set_cr_field_reg(1, 13);
 }
 
+// Jit::set_fast_fp: one operation with the host's instructions (a in va, b in vb, c in vc)
+void Jit::Compiler::fp_fast(fpu::Op op, bool single, u8 va, u8 vb, u8 vc, u8 out) {
+    using F = fpu::Op;
+    if (single && (op == F::Mul || op == F::MAdd || op == F::MSub || op == F::NMAdd || op == F::NMSub)) {
+        // Dolphin Force25Bit: C's mantissa rounded to 25 bits (half up at bit 27)
+        e.fmov_to_x(13, vc);
+        e.and_imm(true, 14, 13, 0x8000000ULL);
+        e.and_imm(true, 13, 13, 0xFFFFFFFFF8000000ULL);
+        e.add(true, 13, 13, 14);
+        e.fmov_from_x(3, 13);
+        vc = 3;
+    }
+    switch (op) {
+    case F::Add: e.fadd(out, va, vb); break;
+    case F::Sub: e.fsub(out, va, vb); break;
+    case F::Mul: e.fmul(out, va, vc); break;
+    case F::Div: e.fdiv(out, va, vb); break;
+    case F::MAdd: e.fmadd(out, va, vc, vb); break;   // a*c + b
+    case F::MSub: e.fnmsub(out, va, vc, vb); break;  // a*c - b
+    case F::NMAdd: e.fnmadd(out, va, vc, vb); break; // -(a*c + b)
+    case F::NMSub: e.fmsub(out, va, vc, vb); break;  // b - a*c
+    case F::Round: e.fcvt_s_from_d(out, vb); e.fcvt_d_from_s(out, out); return;
+    default: break;
+    }
+    if (single) {
+        e.fcvt_s_from_d(out, out);
+        e.fcvt_d_from_s(out, out);
+    }
+}
+
 bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
     using F = fpu::Op;
     const unsigned op = ins >> 26, fd = F_RT(ins), fa = F_RA(ins), fb = F_RB(ins), fc = (ins >> 6) & 31U;
@@ -1658,6 +1711,13 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
     switch (k) {
     case K::Arith:
         load3(0, 0, 0);
+        if (fast_fp) {
+            fp_fast(aop, single, 0, 1, 2, 24);
+            e.str_d(24, kState, fpr_off(fd, 0));
+            if (single) e.str_d(24, kState, fpr_off(fd, 1));
+            if (rc) cr1_from_fpscr();
+            break;
+        }
         fp_slot(aop, single, 0, 1, 2, 24);
         e.str_d(24, kState, fpr_off(fd, 0));
         if (single) e.str_d(24, kState, fpr_off(fd, 1));
@@ -1668,6 +1728,16 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
     case K::Pair: case K::Scalar: {
         // slot 0, then slot 1; FPSCR: exceptions of both, FI/FR/FPRF of slot 0
         const unsigned cslot0 = k == K::Scalar ? (xo5 & 1U) : 0U, cslot1 = k == K::Scalar ? (xo5 & 1U) : 1U;
+        if (fast_fp) {
+            load3(0, 0, cslot0);
+            fp_fast(aop, true, 0, 1, 2, 24);
+            load3(1, 1, cslot1);
+            fp_fast(aop, true, 0, 1, 2, 25);
+            e.str_d(24, kState, fpr_off(fd, 0));
+            e.str_d(25, kState, fpr_off(fd, 1));
+            if (rc) cr1_from_fpscr();
+            break;
+        }
         load3(0, 0, cslot0);
         fp_slot(aop, true, 0, 1, 2, 24);
         e.mov(false, 0, T1);
@@ -1688,6 +1758,13 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
         e.ldr_d(0, kState, fpr_off(fa, 0));
         e.ldr_d(1, kState, fpr_off(fb, 1));
         e.ldr_d(25, kState, fpr_off(fc, xo5 == 10U ? 1U : 0U));
+        if (fast_fp) {
+            fp_fast(F::Add, true, 0, 1, 2, 24);
+            e.str_d(24, kState, fpr_off(fd, xo5 == 10U ? 0U : 1U));
+            e.str_d(25, kState, fpr_off(fd, xo5 == 10U ? 1U : 0U));
+            if (rc) cr1_from_fpscr();
+            break;
+        }
         fp_slot(F::Add, true, 0, 1, 2, 24);
         e.str_d(24, kState, fpr_off(fd, xo5 == 10U ? 0U : 1U));
         e.str_d(25, kState, fpr_off(fd, xo5 == 10U ? 1U : 0U));
@@ -1772,6 +1849,7 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
         unsigned ureg = 0;
         const bool generic = !fp_class(ins, update, ureg) && interp_class(ins);
         if (generic && multiple(ins, pc, i)) return true;
+    if (generic && dcbz(ins, pc, i)) return true;
         if (!generic && fp_mem(ins, pc, i)) return true;
         if (!generic && fp_psq(ins, pc, i)) return true;
         if (!generic && native_fp && fp_native(ins, pc, i)) return true;
@@ -2044,6 +2122,11 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
     // an FP load or store went through here because the translation cache missed:
     // fill it, so the next ones on that page take the translated path
     if (fp && memory) self->tlb_fill(ea, store);
+    // dcbz went through here: fill the translation cache for its line's page
+    if ((ins >> 26) == 31U && ((ins >> 1) & 0x3FFU) == 1014U) {
+        const unsigned ra = (ins >> 16) & 31U, rb = (ins >> 11) & 31U;
+        self->tlb_fill(((ra == 0U ? 0U : s.gpr[ra]) + s.gpr[rb]) & ~31U, true);
+    }
     // lmw / stmw went through here (translation cache miss): fill it for that page
     if ((ins >> 26) == 46U || (ins >> 26) == 47U) {
         const unsigned ra = (ins >> 16) & 31U;
@@ -2118,6 +2201,7 @@ void Jit::tlb_fill(u32 ea, bool write) {
     en.base = base;
     en.phys_page = pp;
     en.epoch = locked ? nullptr : bus_.page_epoch_pointer(pp); // the bus has no page stamp for the cache
+    en.uncached = (t.wimg & 0xCU) != 0U ? 1U : 0U;          // WIMG W or I
     (write ? en.write_tag : en.read_tag) = tag;
     ++stats_.tlb_fills;
 }
@@ -2157,7 +2241,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     Compiler c;
     c.link_ctx_off = static_cast<u32>(reinterpret_cast<const char*>(&link_context_) - reinterpret_cast<const char*>(this));
     c.native_fp = native_fp_;
-    c.gqr_now = cpu_.state_.gqr;
+    c.fast_fp = fast_fp_;
     c.tlb_off = static_cast<u32>(reinterpret_cast<const char*>(tlb_.data()) - reinterpret_cast<const char*>(this));
     c.ext_line_addr = reinterpret_cast<u64>(&cpu_.external_line_);
     c.epoch_off = static_cast<u32>(reinterpret_cast<const char*>(&bus_write_epoch_) - reinterpret_cast<const char*>(this));

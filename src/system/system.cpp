@@ -35,6 +35,7 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
         if (!jit_->can_execute()) jit_.reset();
         if (jit_) jit_->set_timing(config_.cycles_per_instruction, clocks_.cpu_cycles_per_timebase_tick);
         if (jit_) jit_->set_overshoot(config_.jit_overshoot);
+        if (jit_) jit_->set_fast_fp(config_.jit_fast_fp);
     }
     bus_.map_mmio("EFB", gpu::kEfbPhysicalBase, gpu::kEfbPhysicalSize, *efb_access_);
     pi_->set_burst_listener([this](u32) { cp_->on_gather_burst(); });

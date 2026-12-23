@@ -91,6 +91,9 @@ struct SystemConfig {
     // JIT blocks may end past the next event by less than their length (Jit::set_overshoot),
     // as in Dolphin: events fire up to one block late. Off: instruction-exact event times.
     bool jit_overshoot{false};
+    // JIT floating point as Dolphin's (Jit::set_fast_fp): host arithmetic, no FPSCR
+    // exception/FPRF updates. Off: bit-exact with the interpreter, several times slower.
+    bool jit_fast_fp{false};
     // Dolphin's "Speed Up Disc Transfer Rate" (FastDiscSpeed, default off): disc
     // reads are timed at the drive's buffer rate instead of seeking and reading.
     bool fast_disc_speed{false};
