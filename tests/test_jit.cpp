@@ -1108,6 +1108,49 @@ TEST_CASE(jit_directed_locked_cache_dma_keeps_the_translation_cache) {
     CHECK(st.tlb_fills <= 16U);
 }
 
+TEST_CASE(jit_directed_full_locked_cache_page_stays_in_the_block) {
+    if (!jit::host_can_execute()) return;
+    // A DMA of 128 lines fills the locked-cache page at 0xE0000000 (the SDK's scratch
+    // pad). Integer, float and paired accesses to it then take the translated path
+    // (the page is mapped to the Cpu's store), integer-GQR ones run through the
+    // in-block interpreter call: no exits from the block, results as the interpreter
+    auto PSQ = [](u32 op, u32 fd, u32 ra, u32 w, u32 q, s32 d) {
+        return op << 26 | fd << 21 | ra << 16 | w << 15 | q << 12 | (static_cast<u32>(d) & 0xFFFU);
+    };
+    auto init = [&](Machine& m) {
+        for (u32 k = 0; k < 1024U; ++k) m.bus.write32(0x20000U + 4U * k, 0x3F800000U + k * 0x1000U);
+        m.code(kCode, {31U << 26 | 5U << 21 | SPR(922) << 11 | 467U << 1,   // mtspr DMAU, r5
+                       31U << 26 | 6U << 21 | SPR(923) << 11 | 467U << 1,   // mtspr DMAL, r6 (128 lines)
+                       D(32, 8, 9, 0x10),                                   // lwz r8, 0x10(r9)
+                       D(36, 8, 9, 0x404),                                  // stw r8, 0x404(r9)
+                       D(48, 1, 9, 0x20),                                   // lfs f1, 0x20(r9)
+                       D(52, 1, 9, 0x7F0),                                  // stfs f1, 0x7F0(r9)
+                       PSQ(56, 2, 9, 0, 0, 0x40),                           // psq_l f2, 0x40(r9) (float)
+                       PSQ(60, 2, 9, 0, 0, 0x600),                          // psq_st f2, 0x600(r9)
+                       PSQ(56, 3, 9, 0, 1, 0x80),                           // psq_l f3, 0x80(r9) (GQR1 s16)
+                       PSQ(60, 3, 9, 0, 1, 0xC0),                           // psq_st f3, 0xC0(r9)
+                       D(14, 9, 9, 4),                                      // addi r9, r9, 4
+                       21U << 26 | 9U << 21 | 9U << 16 | 21U << 6 | 31U << 1, // rlwinm r9, r9, 0, 21, 31 (2 KiB walk)
+                       25U << 26 | 9U << 21 | 9U << 16 | 0xE000U,           // oris r9, r9, 0xE000
+                       B(-0x2C)});
+        m.s().pc = kCode;
+        m.s().msr = MSR_FP;
+        m.s().hid2 = HID2_LCE | HID2_PSE | HID2_LSQE;
+        m.s().gqr[0] = 0;
+        m.s().gqr[1] = (7U << 16) | (2U << 24) | 7U | (2U << 8); // s16 both ways, scale 2
+        m.s().gpr[5] = 0x00020000U;                      // memory 0x20000, length field 0 = 128 lines
+        m.s().gpr[6] = 0xE0000000U | 0x10U | 0x2U;       // locked cache 0xE0000000, load, trigger
+        m.s().gpr[9] = 0xE0000000U;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 6000, 600, nothing, &st));
+    std::printf("[jit] full locked-cache page: %llu block instructions, %llu by the in-block interpreter call, %llu outside blocks, %llu fills\n",
+                static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps),
+                static_cast<unsigned long long>(st.interpreter_steps), static_cast<unsigned long long>(st.tlb_fills));
+    CHECK(st.interpreter_steps * 50U < st.block_steps);
+    CHECK(st.helper_steps * 3U < st.block_steps); // only the two GQR1 accesses per iteration
+}
+
 TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     if (!jit::host_can_execute()) return;
     // lwz r0, 0(r3); cmplwi r0, 0; beq -8: run() stops after one iteration instead of

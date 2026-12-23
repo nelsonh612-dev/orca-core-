@@ -117,6 +117,9 @@ public:
     // Direct access to the write stamps (JIT stores to RAM): the global counter and
     // the stamp of a physical page (nullptr outside the tracked range).
     u64* write_epoch_pointer() noexcept { return &write_epoch_; }
+    // a CPU store that went to the locked cache (not the bus) still counts as a write
+    // for the stamp, so the JIT (which stamps every store it makes) stays in step
+    void count_cache_write() noexcept { ++write_epoch_; }
     u64* page_epoch_pointer(u32 address) noexcept {
         return (address >> kPageShift) < kEpochPages ? &page_epoch_[address >> kPageShift] : nullptr;
     }

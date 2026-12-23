@@ -21,6 +21,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <memory>
 #include <unordered_map>
 
 namespace orca::ppc {
@@ -91,6 +92,8 @@ public:
     static constexpr std::size_t kLockedCacheLines = 512; // 16 KiB
     std::size_t locked_cache_lines() const noexcept { return locked_cache_.size(); }
     bool locked_cache_line(u32 physical, std::array<u8, 32>& out) const;
+    // host bytes of a physical page whose 128 lines are all in the locked cache, else null
+    u8* locked_page_host(u32 physical_page);
 
     Exception last_exception() const noexcept { return last_exception_; }
     // The state just before the last DSI, ISI, alignment or program exception
@@ -181,7 +184,12 @@ private:
     u64 retired_{0};
     std::size_t observer_id_{0};
     IcacheInvalidateHandler icbi_handler_;
-    std::unordered_map<u32, std::array<u8, 32>> locked_cache_;
+    // line address -> its 32 bytes, which live in a 4 KiB store per physical page
+    // (kept until the Cpu goes away, so the JIT's translation cache can point into a
+    // page whose 128 lines are all locked)
+    std::unordered_map<u32, u8*> locked_cache_;
+    std::unordered_map<u32, std::unique_ptr<std::array<u8, 4096>>> locked_store_;
+    u8* locked_line_storage(u32 line);
     u64 locked_cache_generation_{0}; // changes whenever a line is added or the cache is discarded
     // physical page -> locked lines in it (the JIT's translation cache never maps such a page)
     std::unordered_map<u32, u32> locked_pages_;

@@ -233,12 +233,24 @@ Cpu::Outcome Cpu::translate_data(u32 ea, u32 size, bool write, u32& pa_lo, u32& 
 bool Cpu::locked_cache_line(u32 physical, std::array<u8, 32>& out) const {
     const auto it = locked_cache_.find(physical & ~31U);
     if (it == locked_cache_.end()) return false;
-    out = it->second;
+    std::copy_n(it->second, 32, out.begin());
     return true;
 }
 
+u8* Cpu::locked_line_storage(u32 line) {
+    auto& page = locked_store_[line >> 12];
+    if (!page) page = std::make_unique<std::array<u8, 4096>>();
+    return page->data() + (line & 0xFE0U);
+}
+
+u8* Cpu::locked_page_host(u32 physical_page) {
+    const auto it = locked_pages_.find(physical_page >> 12);
+    if (it == locked_pages_.end() || it->second != 128U) return nullptr;
+    return locked_store_.at(physical_page >> 12)->data();
+}
+
 namespace {
-bool phys_accessible(const std::unordered_map<u32, std::array<u8, 32>>& lc, mem::Bus& bus, u32 pa, u32 n) {
+bool phys_accessible(const std::unordered_map<u32, u8*>& lc, mem::Bus& bus, u32 pa, u32 n) {
     if (lc.empty()) return bus.is_mapped(pa, n);
     for (u32 i = 0; i < n; ++i)
         if (lc.find((pa + i) & ~31U) == lc.end() && !bus.is_mapped(pa + i, 1)) return false;
@@ -270,6 +282,7 @@ bool Cpu::phys_write(u32 pa, unsigned size, u64 value) {
          locked_cache_.find((pa + size - 1U) & ~31U) == locked_cache_.end()))
         return bus_.write(pa, size, value) == mem::BusStatus::Ok;
     if (!phys_accessible(locked_cache_, bus_, pa, size)) return false;
+    bus_.count_cache_write();
     for (unsigned i = 0; i < size; ++i) {
         const u32 a = pa + i;
         const auto b = static_cast<u8>(value >> ((size - 1U - i) * 8U));
@@ -1011,7 +1024,7 @@ Cpu::Outcome Cpu::op_cache_x(u32 ins, unsigned xo, bool& handled) {
         Outcome o = translate_data(ea & ~31U, 32, true, lo, hi, split, wimg);
         if (!o.ok()) return o;
         if ((wimg & (WIMG_W | WIMG_I)) != 0U) return Outcome::alignment(ea); // 750CL: write-through / cache-inhibited
-        if (const auto it = locked_cache_.find(lo); it != locked_cache_.end()) { it->second.fill(0); return o; }
+        if (const auto it = locked_cache_.find(lo); it != locked_cache_.end()) { std::fill_n(it->second, 32, u8{0}); return o; }
         if (!bus_.is_ram(lo, 32)) return Outcome::stop(StepResult::MemoryFault, "dcbz outside RAM", lo);
         for (u32 i = 0; i < 32U; i += 8U) (void)bus_.write64(lo + i, 0);
         return o;

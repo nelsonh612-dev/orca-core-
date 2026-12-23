@@ -518,11 +518,13 @@ Cpu::Outcome Cpu::op_dcbz_l(u32 ins) {
     auto it = locked_cache_.find(lo);
     if (it == locked_cache_.end()) {
         if (locked_cache_.size() >= kLockedCacheLines) return Outcome::unsupported("locked cache full (more than 16 KiB of lines)");
-        locked_cache_.emplace(lo, std::array<u8, 32>{});
+        u8* line = locked_line_storage(lo);
+        std::fill_n(line, 32, u8{0});
+        locked_cache_.emplace(lo, line);
         ++locked_pages_[lo >> 12];
         ++locked_cache_generation_;
     } else {
-        it->second.fill(0);
+        std::fill_n(it->second, 32, u8{0});
     }
     return o;
 }
@@ -549,15 +551,22 @@ Cpu::Outcome Cpu::locked_cache_dma(u32 dmal) {
             (void)bus_.dma_read(mem_addr + k * 32U, line);
             // only a new line changes which pages hold locked lines (and so the
             // JIT's translation cache); new contents of an existing line do not
-            const auto [it, added] = locked_cache_.insert_or_assign(lc_addr + k * 32U, line);
-            (void)it;
+            const u32 at = lc_addr + k * 32U;
+            auto it = locked_cache_.find(at);
+            const bool added = it == locked_cache_.end();
+            if (added) it = locked_cache_.emplace(at, locked_line_storage(at)).first;
+            std::copy(line.begin(), line.end(), it->second);
             if (added) { ++locked_pages_[(lc_addr + k * 32U) >> 12]; ++locked_cache_generation_; }
         }
     } else {
         for (u32 k = 0; k < lines; ++k)
             if (locked_cache_.find(lc_addr + k * 32U) == locked_cache_.end())
                 return Outcome::unsupported("locked-cache DMA from a line that was never allocated");
-        for (u32 k = 0; k < lines; ++k) (void)bus_.dma_write(mem_addr + k * 32U, locked_cache_[lc_addr + k * 32U]);
+        for (u32 k = 0; k < lines; ++k) {
+            std::array<u8, 32> line{};
+            std::copy_n(locked_cache_[lc_addr + k * 32U], 32, line.begin());
+            (void)bus_.dma_write(mem_addr + k * 32U, line);
+        }
     }
     s.dmal = dmal & ~2U;
     return Outcome::done();

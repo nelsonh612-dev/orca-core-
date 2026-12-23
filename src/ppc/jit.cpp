@@ -1854,8 +1854,14 @@ u32 Jit::helper_load(Jit* self, u32 ea, u32 size, JitExit* out) {
     Cpu& c = self->cpu_;
     u32 lo = 0, hi = 0, split = 0; u8 wimg = 0;
     if (!c.translate_data(ea, size, false, lo, hi, split, wimg).ok() || split != size) return 0;
-    if (!c.locked_cache_.empty() && c.locked_cache_.count(lo & ~31U) != 0U) return 0;
-    const u8* p = self->bus_.ram_pointer(lo, size);
+    const u8* p = nullptr;
+    if (!c.locked_cache_.empty()) {
+        if (const auto it = c.locked_cache_.find(lo & ~31U); it != c.locked_cache_.end()) {
+            if ((lo & 31U) + size > 32U) return 0; // crosses a line: the interpreter
+            p = it->second + (lo & 31U);
+        }
+    }
+    if (p == nullptr) p = self->bus_.ram_pointer(lo, size);
     if (p == nullptr) return 0;
     u32 v = 0;
     for (u32 k = 0; k < size; ++k) v = (v << 8) | p[k];
@@ -1878,10 +1884,16 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
     if (memory) {
         u32 lo = 0, hi = 0, split = 0; u8 wimg = 0;
         if (!c.translate_data(ea, size, store, lo, hi, split, wimg).ok() || split != size) return 0;
-        if (!c.locked_cache_.empty())
-            for (u32 line = lo & ~31U; line <= ((lo + size - 1U) & ~31U); line += 32U)
-                if (c.locked_cache_.count(line) != 0U) return 0;
-        if (self->bus_.ram_pointer(lo, size) == nullptr) return 0;
+        // RAM, or bytes all in locked-cache lines (the interpreter reads and writes those)
+        bool in_cache = !c.locked_cache_.empty();
+        for (u32 line = lo & ~31U; in_cache && line <= ((lo + size - 1U) & ~31U); line += 32U)
+            in_cache = c.locked_cache_.count(line) != 0U;
+        if (!in_cache) {
+            if (!c.locked_cache_.empty())
+                for (u32 line = lo & ~31U; line <= ((lo + size - 1U) & ~31U); line += 32U)
+                    if (c.locked_cache_.count(line) != 0U) return 0; // part cache, part memory
+            if (self->bus_.ram_pointer(lo, size) == nullptr) return 0;
+        }
     }
     self->running_invalidated_ = false;
     self->current_pc_ = pc;
@@ -1927,7 +1939,15 @@ u32 Jit::helper_store(Jit* self, u32 ea, u32 size, u32 value, u32 pc) {
     Cpu& c = self->cpu_;
     u32 lo = 0, hi = 0, split = 0; u8 wimg = 0;
     if (!c.translate_data(ea, size, true, lo, hi, split, wimg).ok() || split != size) return 0;
-    if (!c.locked_cache_.empty() && c.locked_cache_.count(lo & ~31U) != 0U) return 0;
+    if (!c.locked_cache_.empty()) {
+        if (const auto it = c.locked_cache_.find(lo & ~31U); it != c.locked_cache_.end()) {
+            if ((lo & 31U) + size > 32U) return 0; // crosses a line: the interpreter
+            for (u32 k = 0; k < size; ++k) it->second[(lo & 31U) + k] = static_cast<u8>(value >> ((size - 1U - k) * 8U));
+            self->bus_.count_cache_write();      // as Cpu::phys_write
+            self->tlb_fill(ea, true);
+            return 1U;
+        }
+    }
     if (self->bus_.ram_pointer(lo, size) == nullptr) return 0;
     self->running_invalidated_ = false;
     self->current_pc_ = pc;
@@ -1950,16 +1970,22 @@ void Jit::tlb_fill(u32 ea, bool write) {
         return;
     const u32 pp = t.physical & ~0xFFFU;
     u8* host = bus_.ram_pointer(pp, 0x1000U);
+    bool locked = false;
+    if (!cpu_.locked_pages_.empty() && cpu_.locked_pages_.count(pp >> 12) != 0U) {
+        // a page of the locked cache (as the games' 0xE0000000 scratchpad): mapped only
+        // when all its 128 lines are locked; its bytes then live in the Cpu's store
+        host = cpu_.locked_page_host(pp);
+        locked = true;
+    }
     if (host == nullptr) return;
-    if (!cpu_.locked_pages_.empty() && cpu_.locked_pages_.count(pp >> 12) != 0U) return;
-    if (write && (bus_.is_code_page(pp) || bus_.observes_cpu_writes() || bus_.is_watched_page(pp))) return;
+    if (write && !locked && (bus_.is_code_page(pp) || bus_.observes_cpu_writes() || bus_.is_watched_page(pp))) return;
     TlbEntry& en = tlb_[(ea >> 12) & (kTlbEntries - 1U)];
     const u32 tag = page | 1U;
     const u64 base = static_cast<u64>(reinterpret_cast<std::uintptr_t>(host)) - page;
     if (en.base != base || en.phys_page != pp) { en.read_tag = 0; en.write_tag = 0; } // another page: drop both kinds
     en.base = base;
     en.phys_page = pp;
-    en.epoch = bus_.page_epoch_pointer(pp);
+    en.epoch = locked ? nullptr : bus_.page_epoch_pointer(pp); // the bus has no page stamp for the cache
     (write ? en.write_tag : en.read_tag) = tag;
     ++stats_.tlb_fills;
 }
