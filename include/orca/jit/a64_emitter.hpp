@@ -151,6 +151,8 @@ public:
     void fcvt_d_from_s(V d, V n) { emit(0x1E22C000U | u32{n} << 5 | d); }
     void fmov_to_x(Reg d, V n) { emit(0x9E660000U | u32{n} << 5 | d); }
     void scvtf_d_from_x(V d, Reg n) { emit(0x9E620000U | u32{n} << 5 | d); }   // signed 64-bit integer -> double
+    void fcvtzs_w_from_d(Reg d, V n) { emit(0x1E780000U | u32{n} << 5 | d); }  // double -> signed 32-bit, toward zero, saturating, NaN -> 0
+    void fcvtns_w_from_d(Reg d, V n) { emit(0x1E600000U | u32{n} << 5 | d); }  // double -> signed 32-bit, nearest (ties to even), saturating
     void fcvtzs_x_from_d(Reg d, V n) { emit(0x9E780000U | u32{n} << 5 | d); }  // double -> signed 64-bit, toward zero, saturating, NaN -> 0
     void fmov_from_x(V d, Reg n) { emit(0x9E670000U | u32{n} << 5 | d); }
     void fcmp(V n, V m) { emit(0x1E602000U | u32{m} << 16 | u32{n} << 5); }

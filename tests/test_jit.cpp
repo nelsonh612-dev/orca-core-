@@ -1395,7 +1395,7 @@ TEST_CASE(jit_fast_fp_matches_the_interpreter_on_exact_operations) {
     // single ones whose results are exact in single) give the interpreter's values;
     // FPSCR is not updated (compared without it). A block of fadd/fsub/fmul/fdiv/
     // fmadd/fnmsub (double), fadds/fmuls/fmadds and ps_add/ps_mul/ps_madd/ps_sum0
-    // on small integers and halves.
+    // on small integers and halves; fctiw/fctiwz with ties, NaN and saturation.
     auto init = [](Machine& m) {
         m.code(kCode, {63U << 26 | 3U << 21 | 1U << 16 | 2U << 11 | 21U << 1,                // fadd f3,f1,f2
                        63U << 26 | 4U << 21 | 1U << 16 | 2U << 11 | 20U << 1,                // fsub f4,f1,f2
@@ -1410,6 +1410,12 @@ TEST_CASE(jit_fast_fp_matches_the_interpreter_on_exact_operations) {
                        4U << 26 | 14U << 21 | 1U << 16 | 2U << 6 | 25U << 1,                 // ps_mul f14,f1,f2
                        4U << 26 | 15U << 21 | 1U << 16 | 2U << 11 | 7U << 6 | 29U << 1,      // ps_madd f15,f1,f7,f2
                        4U << 26 | 16U << 21 | 1U << 16 | 2U << 11 | 7U << 6 | 10U << 1,      // ps_sum0 f16,f1,f2,f7
+                       63U << 26 | 17U << 21 | 24U << 11 | 15U << 1,                          // fctiwz f17,f24 (-2.75)
+                       63U << 26 | 18U << 21 | 1U << 11 | 14U << 1,                           // fctiw f18,f1 (3)
+                       63U << 26 | 19U << 21 | 25U << 11 | 14U << 1,                          // fctiw f19,f25 (2.5: ties to even)
+                       63U << 26 | 20U << 21 | 26U << 11 | 15U << 1,                          // fctiwz f20,f26 (NaN)
+                       63U << 26 | 21U << 21 | 27U << 11 | 15U << 1,                          // fctiwz f21,f27 (1e10: saturates)
+                       63U << 26 | 22U << 21 | 28U << 11 | 14U << 1,                          // fctiw f22,f28 (-1e10)
                        B(0)});
         m.s().pc = kCode;
         m.s().msr = MSR_FP;
@@ -1417,21 +1423,26 @@ TEST_CASE(jit_fast_fp_matches_the_interpreter_on_exact_operations) {
         m.s().fpr[1] = {0x4008000000000000ULL, 0x3FE0000000000000ULL};  // 3, 0.5
         m.s().fpr[2] = {0xC014000000000000ULL, 0x4020000000000000ULL};  // -5, 8
         m.s().fpr[7] = {0x4000000000000000ULL, 0x4010000000000000ULL};  // 2, 4
+        m.s().fpr[24] = {0xC006000000000000ULL, 0};                     // -2.75
+        m.s().fpr[25] = {0x4004000000000000ULL, 0};                     // 2.5
+        m.s().fpr[26] = {0x7FF8000000000001ULL, 0};                     // NaN
+        m.s().fpr[27] = {0x4202A05F20000000ULL, 0};                     // 1e10
+        m.s().fpr[28] = {0xC202A05F20000000ULL, 0};                     // -1e10
     };
     Machine a(kCode), b(kCode);
     init(a);
     init(b);
     Jit j(*b.cpu, b.bus);
     j.set_fast_fp(true);
-    // 14 steps: the whole block (13 operations and the branch) fits the budget
-    (void)run_interp(a, 14);
-    (void)run_jit(j, 14);
+    // 20 steps: the whole block (19 operations and the branch) fits the budget
+    (void)run_interp(a, 20);
+    (void)run_jit(j, 20);
     for (unsigned r = 0; r < 32; ++r) {
         CHECK_EQ(a.s().fpr[r].ps0, b.s().fpr[r].ps0);
         CHECK_EQ(a.s().fpr[r].ps1, b.s().fpr[r].ps1);
     }
     CHECK_EQ(a.s().pc, b.s().pc);
-    CHECK(j.stats().block_steps >= 13U);
+    CHECK(j.stats().block_steps >= 19U);
     CHECK_EQ(j.stats().helper_steps, 0U);
 }
 

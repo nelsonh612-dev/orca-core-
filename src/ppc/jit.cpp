@@ -1687,7 +1687,7 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
     const unsigned op = ins >> 26, fd = F_RT(ins), fa = F_RA(ins), fb = F_RB(ins), fc = (ins >> 6) & 31U;
     const unsigned xo5 = (ins >> 1) & 31U, xo10 = (ins >> 1) & 0x3FFU;
     const bool rc = F_RC(ins);
-    enum class K { None, Arith, Pair, Sum, Scalar, Move, Sel, Cmp, Merge };
+    enum class K { None, Arith, Pair, Sum, Scalar, Move, Sel, Cmp, Merge, ToInt };
     K k = K::None;
     F aop = F::Add;
     bool single = false;
@@ -1708,6 +1708,7 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
         if (arith5(xo5, aop)) k = K::Arith;
         else if (xo5 == 23U) k = K::Sel;
         else if (xo10 == 12U) { k = K::Arith; aop = F::Round; single = true; }
+        else if ((xo10 == 14U || xo10 == 15U) && fast_fp) k = K::ToInt; // fctiw / fctiwz
         else if (xo10 == 0U || xo10 == 32U) k = K::Cmp;
         else if (xo10 == 40U || xo10 == 72U || xo10 == 136U || xo10 == 264U) k = K::Move;
     } else if (op == 59U) {
@@ -1729,7 +1730,7 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
     ld(T0, o.msr);
     to_slow.push_back(e.tbz(T0, 13)); // MSR[FP]
     if (ps) { ld(T0, o.hid2); to_slow.push_back(e.tbz(T0, 29)); } // HID2[PSE]
-    if (k == K::Arith || k == K::Pair || k == K::Sum || k == K::Scalar || k == K::Cmp) {
+    if (k == K::Arith || k == K::Pair || k == K::Sum || k == K::Scalar || k == K::Cmp || k == K::ToInt) {
         ld(T0, o.fpscr);
         e.mov_imm(false, T1, k == K::Cmp ? kFpEnables : (kFpEnables | fpu::RN_MASK));
         e.tst(false, T0, T1);
@@ -1742,6 +1743,22 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
         e.ldr_d(2, kState, fpr_off(fc, slot_c));
     };
     switch (k) {
+    case K::ToInt:
+        // fctiw / fctiwz with fast floating point (Dolphin JitArm64::fctiwx): FCVTNS
+        // (nearest, ties to even: FPSCR[RN] is 0 here) or FCVTZS, both saturating to the
+        // int32 range as the PowerPC does; a NaN gives 0x80000000; the high word is
+        // the interpreter's (kUndefinedHigh). FPSCR not updated (fast mode).
+        e.ldr_d(1, kState, fpr_off(fb, 0));
+        if (xo10 == 15U) e.fcvtzs_w_from_d(T0, 1);
+        else e.fcvtns_w_from_d(T0, 1);
+        e.fcmp(1, 1);
+        e.mov_imm(false, T1, 0x80000000U);
+        e.csel(false, T0, T1, T0, Cond::VS);
+        e.mov_imm(true, T2, 0xFFF8000000000000ULL);
+        e.orr(true, T0, T2, T0);
+        e.str(8, T0, kState, fpr_off(fd, 0));
+        if (rc) cr1_from_fpscr();
+        break;
     case K::Arith:
         load3(0, 0, 0);
         if (fast_fp) {
