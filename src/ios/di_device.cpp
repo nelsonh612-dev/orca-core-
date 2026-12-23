@@ -1,5 +1,7 @@
 #include "orca/ios/di_device.hpp"
 
+#include <memory>
+
 #include <array>
 #include <cstdio>
 
@@ -170,15 +172,28 @@ std::optional<Result> DiDevice::start(Kernel& k, const Pending& p) {
         if (!drive_.begin_host_read()) return done(di_res::kDriveError);
         const u64 at = u64{position} << 2;
         if (at > partition_->size() || length > partition_->size() - at) return done(di_res::kDriveError); // the drive's "block out of bounds"
-        std::vector<u8> data(length);
-        if (!partition_->read(at, data)) // inside the partition, but corrupt or missing in the image
+        auto data = std::make_shared<std::vector<u8>>(length);
+        if (!partition_->read(at, *data)) // inside the partition, but corrupt or missing in the image
             return Result::stop("IOS /dev/di: partition read at 0x" + hex(position) + " failed: " + partition_->last_error());
-        if (!k.write_bytes(p.out, data)) return Result::stop("IOS /dev/di: read destination is not in RAM");
         // Dolphin PerformDecryptingRead: the reply comes when the drive model says the read ends
         const u64 cycles = drive_.schedule_partition_read(at, length, partition_->data_offset());
-        if (cycles == 0U) return done(di_res::kSuccess);
-        const u64 per_tick = k.ticks_to_cycles(1);
-        return Result::reply(di_res::kSuccess, (cycles + per_tick - 1U) / per_tick);
+        if (cycles == 0U) {
+            if (!k.write_bytes(p.out, *data)) return Result::stop("IOS /dev/di: read destination is not in RAM");
+            return done(di_res::kSuccess);
+        }
+        // The data reaches memory when the read ends, with the reply (as Dolphin writes it
+        // when the transfer completes), not when the request is made: a game that streams
+        // a file through two buffers may still be using the one the next read goes to.
+        // Other /dev/di requests wait for it, as for a drive command.
+        running_ = p;
+        Kernel* kp = &k;
+        k.scheduler().schedule_at(k.scheduler().now() + cycles, "IOS DI read done", [this, kp, data, p](u64, u64) {
+            if (!kp->write_bytes(p.out, *data)) { kp->stop("IOS /dev/di: read destination is not in RAM"); return; }
+            running_.reset();
+            kp->reply(p.request, di_res::kSuccess, 0);
+            next(*kp);
+        });
+        return std::nullopt;
     }
     case 0x7A: return write_out(reg(DICVR));
     case 0x83: return write_out(last_length_);

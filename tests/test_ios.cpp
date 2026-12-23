@@ -1218,6 +1218,29 @@ struct DiRig {
 };
 } // namespace
 
+TEST_CASE(di_device_partition_read_data_arrives_with_the_reply) {
+    // with the drive timed, the data of a partition read reaches memory when the read
+    // ends (with the reply), as Dolphin writes it at the end of the transfer: until
+    // then the buffer keeps what the game left there
+    DiRig t;
+    t.r.bus.write32(0x2200, 0x8B000000U);
+    t.r.bus.write32(0x2204, 0x50000U >> 2);
+    CHECK_EQ(ioctlv(t.r, 0x8B, {{0x2200, 0x20}, {0, 0}, {0, 0}}, {{0x9000, 0x49E4}, {0x2300, 4}}), ios::di_res::kSuccess);
+    CHECK_EQ(t.ioctl(0x70, {}, 0x10001000U, 0x20), ios::di_res::kSuccess);
+    t.drive.set_ticks_per_second(243000000ULL / 4U);
+    for (u32 a = 0x8000; a < 0x8000 + 0x8000; a += 4) t.r.bus.write32(a, 0xCAFEF00DU);
+    for (u32 i = 0; i < 8; ++i) t.r.bus.write32(0x2100 + 4 * i, i == 0 ? 0x71000000U : (i == 1 ? 0x8000U : 0U));
+    t.r.block(0x1000, 6, 0, {0x71, 0x2100, 0x20, 0x8000, 0x8000});
+    t.r.send(0x1000);
+    CHECK(t.r.service(2000) == std::optional<u32>(0U)); // acknowledged, read under way
+    CHECK_EQ(t.r.mem32(0x8000), 0xCAFEF00DU);           // nothing written yet
+    CHECK_EQ(t.r.mem32(0xFFFC), 0xCAFEF00DU);
+    CHECK(t.r.service(100000000) == std::optional<u32>(0x1000U));
+    CHECK_EQ(t.r.mem32(0x1004), static_cast<u32>(ios::di_res::kSuccess));
+    const auto plain = test_wii::plain_data(3);
+    CHECK(read_mem(t.r, 0x8000, 0x8000) == std::vector<u8>(plain.begin(), plain.begin() + 0x8000));
+}
+
 TEST_CASE(di_device_drive_commands_partitions_and_reads) {
     DiRig t;
     // a partition read before opening one: refused
