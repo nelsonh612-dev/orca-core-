@@ -1445,7 +1445,7 @@ bool Jit::Compiler::multiple(u32 ins, u32 pc, u32 i) {
     if (store) {
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
-        e.add_imm(true, 14, 14, 1);
+        e.add_imm(true, 14, 14, count); // one bus write (and stamp) per word, as the interpreter
         e.str(8, 14, 13, 0);
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
@@ -1905,6 +1905,12 @@ u32 Jit::helper_exec(Jit* self, u32 ins, u32 pc) {
     // an FP load or store went through here because the translation cache missed:
     // fill it, so the next ones on that page take the translated path
     if (fp && memory) self->tlb_fill(ea, store);
+    // lmw / stmw went through here (translation cache miss): fill it for that page
+    if ((ins >> 26) == 46U || (ins >> 26) == 47U) {
+        const unsigned ra = (ins >> 16) & 31U;
+        const u32 d = static_cast<u32>(static_cast<s32>(static_cast<s16>(ins & 0xFFFFU)));
+        self->tlb_fill((ra == 0U ? 0U : s.gpr[ra]) + d, (ins >> 26) == 47U);
+    }
     // dcbst / dcbf / dcbi went through here because the translation cache missed: fill
     // it, so the next ones on that page stay on the translated path (as loads do)
     if ((ins >> 26) == 31U) {
