@@ -1446,7 +1446,15 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
         const GLsizeiptr vstride = static_cast<GLsizeiptr>((g.fast ? kFastFloats : 2U) * sizeof(float));
         const GLintptr v_at = g.ring_push(g.vbo_ring, GL_ARRAY_BUFFER, verts_.data(), static_cast<GLsizeiptr>(verts_.size() * sizeof(float)), vstride);
-        const auto first = static_cast<GLint>(v_at / vstride);
+        // the vertices start at v_at: point the attributes there and draw from vertex 0.
+        // (Drawing with first = v_at / stride gave a black image on the Mali-G52: its
+        // gl_PrimitiveID there does not restart at 0 for the draw, so the slope lookups
+        // in the texture buffer fell outside the range.)
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(vstride), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(v_at)));
+        if (g.fast)
+            for (GLuint k = 0; k < 9; ++k)
+                glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(vstride),
+                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(v_at) + (2 + 4 * k) * sizeof(float)));
         // statistics: upload what the CPU changed (BP 0x55-0x57) and arm the shader
         const bool bbox_on = g.stats != nullptr && g.stats_supported && g.stats->bbox_armed;
         const bool quads_on = g.stats != nullptr && g.stats_supported && g.stats->quads_armed;
@@ -1469,7 +1477,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
             for (const Range& ry : yr) {
                 glUniform2f(P.u_off, static_cast<float>(rx.off), static_cast<float>(ry.off));
                 glScissor(rx.start, ry.start, rx.end - rx.start, ry.end - ry.start);
-                glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(g.fast ? tris_.size() * 3U : verts_.size() / 2U));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g.fast ? tris_.size() * 3U : verts_.size() / 2U));
                 ++draws_;
                 if (P.id != g.main_prog.id) ++g.spec_draws;
             }
