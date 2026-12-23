@@ -194,14 +194,16 @@ bool SerialInterface::start_transfer() {
     }
     scheduler_.schedule_in(0, "SI transfer", [this, channel, in_len, response](u64, u64) {
         const unsigned sh = si::sisr_shift(channel);
+        // Dolphin RunSIBuffer: COMERR is the result of this transfer (set only when the
+        // channel gave no response, which also sets NOREP); a response of another length
+        // than INLNGTH is only logged there, with no error bit
+        comcsr_ &= ~si::COMERR;
         if (!response) {
             sisr_ |= si::SR_NOREP << sh;
             comcsr_ |= si::COMERR;
         } else {
             const auto n = static_cast<u32>(std::min<std::size_t>(response->size(), in_len));
             for (u32 i = 0; i < n; ++i) io_[i] = (*response)[i];
-            if (response->size() < in_len) { sisr_ |= si::SR_UNRUN << sh; comcsr_ |= si::COMERR; }
-            if (response->size() > in_len) { sisr_ |= si::SR_OVRUN << sh; comcsr_ |= si::COMERR; }
         }
         comcsr_ &= ~si::TSTART;
         comcsr_ |= si::TCINT;

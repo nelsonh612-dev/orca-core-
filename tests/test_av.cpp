@@ -309,10 +309,15 @@ TEST_CASE(si_errors_and_interrupts) {
     CHECK(!t.pi.line());
     t.w(0x38, si::SR_NOREP << si::sisr_shift(1));      // w1c
     CHECK_EQ(t.r(0x38), 0U);
+    // Dolphin RunSIBuffer: a response of another length than INLNGTH is only logged;
+    // COMERR is the result of the last transfer (no response), with no OVRUN/UNRUN
     t.transfer(0, {0x00}, 2);                          // device answers 3 bytes, 2 expected
-    CHECK((t.r(0x38) & (si::SR_OVRUN << si::sisr_shift(0))) != 0U);
+    CHECK_EQ(t.r(0x38), 0U);
+    CHECK_EQ(t.r(0x34) & si::COMERR, 0U);              // cleared by the successful transfer
+    CHECK_EQ(t.r(0x80) >> 16, 0x0900U);                // first 2 bytes of the status
     t.transfer(0, {0x40, 0x03, 0x00}, 10);             // 8 bytes for 10 expected
-    CHECK((t.r(0x38) & (si::SR_UNRUN << si::sisr_shift(0))) != 0U);
+    CHECK_EQ(t.r(0x38), 0U);
+    CHECK_EQ(t.r(0x34) & si::COMERR, 0U);
     t.transfer(0, {0x40, 0x00, 0x00}, 8);              // Dolphin CMD_DIRECT: data in the current mode
     CHECK_EQ(t.r(0x84) & 0xFFFF0000U, 0x80800000U);
     CHECK_EQ(t.pad->analog_mode, 3U);
