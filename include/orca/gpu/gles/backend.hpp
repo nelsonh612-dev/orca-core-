@@ -125,6 +125,12 @@ public:
     // The threshold of backends initialized from now on; `background` false
     // builds each program at once (its first use draws with it).
     static void set_default_specialization(int threshold, bool background = true) noexcept;
+    // With `background`: build the programs on a thread of their own, in an EGL context
+    // that shares objects with the current one (on by default; off = the driver's
+    // KHR_parallel_shader_compile where it exists). True once such a thread runs.
+    static void set_default_specialization_thread(bool on) noexcept;
+    bool specialization_thread() const noexcept;
+    u64 specialization_compile_ns() const noexcept; // time the thread spent compiling
     // Attributes interpolated by the GPU (Dolphin's approach) instead of evaluated per
     // pixel from per-triangle slopes in the software rasterizer's operation order:
     // far less work per pixel, values can differ in the last bits (not bit-exact).
@@ -162,6 +168,7 @@ public:
 private:
     static int default_spec_threshold_;
     static bool default_spec_background_;
+    static bool default_spec_thread_;
     static bool default_fast_attributes_;
     u64 xfb_encodes_{0}, presented_{0}, texture_copy_encodes_{0}, tex_from_copies_{0};
     struct Impl;

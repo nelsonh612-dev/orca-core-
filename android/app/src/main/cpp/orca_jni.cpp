@@ -539,10 +539,16 @@ void run_loop(Session* s) {
             s->status = b + s->renderer;
 #ifdef ORCA_HAVE_GLES
             if (s->backend) {
-                char g[200];
-                std::snprintf(g, sizeof g, " (%s attributes, %llu specialized shaders, %llu of %llu draws; %llu textures from GPU copies; %llu fields from the GPU)",
+                char g[260];
+                char how[64];
+                if (s->backend->specialization_thread())
+                    std::snprintf(how, sizeof how, " compiled on a thread in %.0f ms", static_cast<double>(s->backend->specialization_compile_ns()) / 1e6);
+                else
+                    std::snprintf(how, sizeof how, " compiled on the emulation thread");
+                std::snprintf(g, sizeof g, " (%s attributes, %llu specialized shaders%s, %llu of %llu draws; %llu textures from GPU copies; %llu fields from the GPU)",
                               s->backend->fast_attributes() ? "GPU-interpolated" : "exact",
                               static_cast<unsigned long long>(s->backend->specialized_builds()),
+                              how,
                               static_cast<unsigned long long>(s->backend->specialized_draws()),
                               static_cast<unsigned long long>(s->backend->draws()),
                               static_cast<unsigned long long>(s->backend->textures_from_copies()),

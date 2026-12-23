@@ -10,6 +10,8 @@
 #include "test_framework.hpp"
 #include "test_port.hpp"
 
+#include <chrono>
+#include <thread>
 #include <GLES3/gl32.h>
 
 #include <algorithm>
@@ -179,6 +181,8 @@ std::vector<u8> tile565() {
 }
 
 } // namespace
+
+static bool g_specialized = false;
 
 TEST_CASE(gles_flat_coverage_and_depth) {
     Twin t;
@@ -805,6 +809,36 @@ TEST_CASE(gles_specialized_programs_draw) {
     CHECK_EQ(d.depth, 0U);
 }
 
+// Specialized programs built on the compiler thread (a second EGL context sharing the
+// objects): the draws use the ubershader until the program is linked, then the
+// specialized one; the pixels are the software renderer's throughout
+TEST_CASE(gles_specialized_programs_on_the_compiler_thread) {
+    gles::Backend::set_default_specialization(0, true);
+    gles::Backend::set_default_specialization_thread(true);
+    {
+        Twin t;
+        t.scene();
+        t.quad(0, 0, 32, 16, -0.5f, 0x3366CCFFU);
+        CHECK(t.run());
+        for (int k = 0; k < 400 && t.gl.be->specialized_draws() == 0U; ++k) {
+            t.quad(40, 0, 32, 16, -0.5f, 0x80FF20FFU);
+            CHECK(t.run());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(t.gl.be->specialization_thread());
+        CHECK(t.gl.be->specialized_builds() >= 1U);
+        CHECK(t.gl.be->specialized_draws() >= 1U);
+        std::printf("    compiler thread: %llu programs, %.1f ms compiling\n",
+                    static_cast<unsigned long long>(t.gl.be->specialized_builds()),
+                    static_cast<double>(t.gl.be->specialization_compile_ns()) / 1e6);
+        const Diff d = t.diff();
+        report("specialized on the compiler thread", d);
+        CHECK_EQ(d.color, 0U);
+        CHECK_EQ(d.depth, 0U);
+    }
+    gles::Backend::set_default_specialization(g_specialized ? 0 : -1, false);
+}
+
 // Specialized programs with their loops written out (texture coordinates, indirect
 // stages, TEV stages): several stages, indirect texturing and textures, drawn until the
 // specialized programs are in use, must give the software renderer's pixels.
@@ -1251,6 +1285,7 @@ int main(int argc, char** argv) {
     // every test with the ubershader, or (argument "specialized") with each
     // pipeline configuration drawn by its specialized program from the first
     // draw: both must give the same results
+    g_specialized = specialized;
     gles::Backend::set_default_specialization(specialized ? 0 : -1, false);
     return ::orca::test::run_all(specialized ? "gles-specialized" : "gles");
 }

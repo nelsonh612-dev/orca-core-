@@ -18,6 +18,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <array>
@@ -283,11 +288,97 @@ struct Backend::Impl {
         std::array<u32, 74> values{};
         DrawProg prog;
         u32 seen{0};
-        int state{0};              // 0 not built, 1 compiling (parallel), 2 ready, -1 failed
+        int state{0};              // 0 not built, 1 compiling (in the background), 2 ready, -1 failed
+        std::atomic<GLuint> built{0};   // compiler thread: the linked program
+        std::atomic<bool> built_done{false};
     };
-    std::unordered_map<u64, std::vector<Spec>> specs;
+    // a deque: the compiler thread holds pointers to its entries
+    std::unordered_map<u64, std::deque<Spec>> specs;
     int spec_threshold{-1};        // draws of a configuration before it is specialized; -1 = never
     bool parallel_compile{false};
+    // Specialized programs compiled and linked on a thread of their own, in an EGL
+    // context that shares objects with the emulation's: the draws keep the ubershader
+    // until the program is ready, so a new configuration never stalls the frame (the
+    // Mali driver compiles one specialized program in a few hundred ms).
+    struct Job { Spec* sp; std::string src; };
+    std::thread compiler;
+    std::mutex cmu;
+    std::condition_variable ccv;
+    std::deque<Job> jobs;
+    bool cquit{false};
+    EGLDisplay cdpy{EGL_NO_DISPLAY};
+    EGLContext cctx{EGL_NO_CONTEXT};
+    EGLSurface csurf{EGL_NO_SURFACE};
+    bool compile_thread{false}, want_thread{false}, thread_tried{false};
+    std::atomic<u64> bg_compile_ns{0};
+    bool start_compiler() {
+        cdpy = eglGetCurrentDisplay();
+        const EGLContext main = eglGetCurrentContext();
+        if (cdpy == EGL_NO_DISPLAY || main == EGL_NO_CONTEXT) return false;
+        EGLint cid = 0;
+        eglQueryContext(cdpy, main, EGL_CONFIG_ID, &cid);
+        EGLConfig cfg = nullptr;
+        if (cid != 0) {
+            const EGLint want[] = {EGL_CONFIG_ID, cid, EGL_NONE};
+            EGLint got = 0;
+            if (eglChooseConfig(cdpy, want, &cfg, 1, &got) == EGL_FALSE || got != 1) return false;
+        }
+        const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+        cctx = eglCreateContext(cdpy, cfg, main, attrs);
+        if (cctx == EGL_NO_CONTEXT) return false;
+        const char* ext = eglQueryString(cdpy, EGL_EXTENSIONS);
+        const bool surfaceless = ext != nullptr && std::strstr(ext, "EGL_KHR_surfaceless_context") != nullptr;
+        if (!surfaceless) {
+            const EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+            csurf = cfg != nullptr ? eglCreatePbufferSurface(cdpy, cfg, pb) : EGL_NO_SURFACE;
+            if (csurf == EGL_NO_SURFACE) { eglDestroyContext(cdpy, cctx); cctx = EGL_NO_CONTEXT; return false; }
+        }
+        compiler = std::thread([this] { compiler_loop(); });
+        return true;
+    }
+    void compiler_loop() {
+        const bool current = eglMakeCurrent(cdpy, csurf, csurf, cctx) != EGL_FALSE;
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(cmu);
+                ccv.wait(lk, [this] { return cquit || !jobs.empty(); });
+                if (cquit) break;
+                job = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            GLuint p = 0;
+            if (current) {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::string e;
+                const GLuint fs = compile(GL_FRAGMENT_SHADER, job.src.c_str(), e);
+                if (fs != 0) {
+                    p = glCreateProgram();
+                    glAttachShader(p, vs_shader);
+                    glAttachShader(p, fs);
+                    glLinkProgram(p);
+                    glDeleteShader(fs);
+                    glFinish(); // complete before the emulation's context uses it
+                } else {
+                    std::fprintf(stderr, "specialized shader: %s\n", e.c_str());
+                }
+                bg_compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            }
+            job.sp->built.store(p, std::memory_order_relaxed);
+            job.sp->built_done.store(true, std::memory_order_release);
+        }
+        if (current) eglMakeCurrent(cdpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    void stop_compiler() {
+        if (!compiler.joinable()) return;
+        { std::lock_guard<std::mutex> lk(cmu); cquit = true; }
+        ccv.notify_all();
+        compiler.join();
+        if (csurf != EGL_NO_SURFACE) eglDestroySurface(cdpy, csurf);
+        if (cctx != EGL_NO_CONTEXT) eglDestroyContext(cdpy, cctx);
+        csurf = EGL_NO_SURFACE;
+        cctx = EGL_NO_CONTEXT;
+    }
     GLuint vs_shader{0};
     bool fast{false};              // attributes as varyings (set_default_fast_attributes)
     std::string frag_prefix;
@@ -419,6 +510,7 @@ struct Backend::Impl {
     u32 tri_base{0};
 
     ~Impl() {
+        stop_compiler();
         if (prog != 0) glDeleteProgram(prog);
         if (vbo != 0) glDeleteBuffers(1, &vbo);
         if (vao != 0) glDeleteVertexArrays(1, &vao);
@@ -907,11 +999,17 @@ void main() {
         for (auto& e : list)
             if (e.values == v) { sp = &e; break; }
         if (sp == nullptr) {
-            list.push_back(Spec{});
-            sp = &list.back();
+            sp = &list.emplace_back();
             sp->values = v;
         }
         if (sp->state == 2) return sp->prog;
+        if (sp->state == 1 && compile_thread) {
+            if (!sp->built_done.load(std::memory_order_acquire)) return main_prog;
+            sp->prog.id = sp->built.load(std::memory_order_relaxed);
+            if (sp->prog.id == 0) { sp->state = -1; return main_prog; }
+            finish_spec(*sp);
+            return sp->state == 2 ? sp->prog : main_prog;
+        }
         if (sp->state == 1) {
             GLint done = 0;
             glGetProgramiv(sp->prog.id, 0x91B1 /* GL_COMPLETION_STATUS_KHR */, &done);
@@ -921,7 +1019,7 @@ void main() {
         }
         if (sp->state == 0 && ++sp->seen > static_cast<u32>(spec_threshold)) {
             start_spec(*sp);
-            if (!parallel_compile && sp->state == 1) finish_spec(*sp);
+            if (!parallel_compile && !compile_thread && sp->state == 1) finish_spec(*sp);
             if (sp->state == 2) return sp->prog;
         }
         return main_prog;
@@ -953,6 +1051,17 @@ void main() {
             return;
         }
         const std::string full = frag_prefix + src;
+        if (want_thread && !thread_tried) { thread_tried = true; compile_thread = start_compiler(); }
+        if (compile_thread) {
+            {
+                std::lock_guard<std::mutex> lk(cmu);
+                jobs.push_back(Job{&sp, full});
+            }
+            ccv.notify_one();
+            sp.state = 1;
+            ++spec_builds;
+            return;
+        }
         std::string e;
         const GLuint fs = compile(GL_FRAGMENT_SHADER, full.c_str(), e);
         if (fs == 0) { sp.state = -1; std::fprintf(stderr, "specialized shader: %s\n", e.c_str()); return; }
@@ -1244,6 +1353,7 @@ bool Backend::init(std::string& error) {
             }
         }
     g.spec_threshold = default_spec_threshold_;
+    g.want_thread = default_spec_background_ && default_spec_thread_; // started at the first specialized program
     if (g.stats_supported) {
         glGenBuffers(1, &g.stats_buf);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, g.stats_buf);
@@ -1800,6 +1910,10 @@ bool Backend::default_fast_attributes_ = false;
 void Backend::set_default_fast_attributes(bool on) noexcept { default_fast_attributes_ = on; }
 bool Backend::fast_attributes() const noexcept { return impl_->fast; }
 bool Backend::default_spec_background_ = true;
+bool Backend::default_spec_thread_ = true;
+void Backend::set_default_specialization_thread(bool on) noexcept { default_spec_thread_ = on; }
+bool Backend::specialization_thread() const noexcept { return impl_->compile_thread; }
+u64 Backend::specialization_compile_ns() const noexcept { return impl_->bg_compile_ns.load(); }
 void Backend::set_default_specialization(int threshold, bool background) noexcept {
     default_spec_threshold_ = threshold;
     default_spec_background_ = background;
