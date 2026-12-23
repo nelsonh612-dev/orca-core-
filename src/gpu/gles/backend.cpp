@@ -292,6 +292,32 @@ struct Backend::Impl {
     bool fast{false};              // attributes as varyings (set_default_fast_attributes)
     std::string frag_prefix;
     GLuint prog{0}, vao{0}, vbo{0}, fbo{0}, efb[2]{0, 0}, dummy{0}, tri_buf{0}, tri_tex{0};
+    // Per-draw vertex and slope data go into two stream rings: each draw writes after the
+    // previous one (unsynchronized map; the GPU still reads the earlier ranges) and the
+    // buffer is orphaned only when the ring wraps. A glBufferData per draw made the
+    // driver allocate and free new storage for every draw.
+    struct Ring { GLsizeiptr size{0}, head{0}; u64 wraps{0}; };
+    Ring vbo_ring, tri_ring;
+    GLint tbo_align{16};
+    // returns the offset of the bytes in the buffer bound to target
+    GLintptr ring_push(Ring& r, GLenum target, const void* data, GLsizeiptr bytes, GLsizeiptr align) {
+        GLsizeiptr at = (r.head + align - 1) / align * align;
+        if (r.size == 0 || at + bytes > r.size) {
+            if (bytes > r.size) r.size = std::max<GLsizeiptr>(GLsizeiptr{4} << 20, bytes * 2);
+            glBufferData(target, r.size, nullptr, GL_STREAM_DRAW);
+            ++r.wraps;
+            at = 0;
+        }
+        void* dst = glMapBufferRange(target, at, bytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (dst == nullptr) {
+            glBufferSubData(target, at, bytes, data);
+        } else {
+            std::memcpy(dst, data, static_cast<std::size_t>(bytes));
+            glUnmapBuffer(target);
+        }
+        r.head = at + bytes;
+        return at;
+    }
     // Display (XFB) copies encoded on the GPU (see encode_xfb): 0 = not set up yet
     // encoded copies stay in a ring of textures (Present shows them from there)
     static constexpr int kXfbSlots = 4;
@@ -1231,6 +1257,8 @@ bool Backend::init(std::string& error) {
     }
     glGenBuffers(1, &g.tri_buf);
     glGenTextures(1, &g.tri_tex);
+    glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, &g.tbo_align);
+    if (g.tbo_align < 16) g.tbo_align = 16;
     glGenVertexArrays(1, &g.vao);
     glGenBuffers(1, &g.vbo);
     glBindVertexArray(g.vao);
@@ -1408,14 +1436,17 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
                 triangle_slopes(t[0], t[1], t[2], ox, oy, slopes_);
             }
             glBindBuffer(GL_TEXTURE_BUFFER, g.tri_buf);
-            glBufferData(GL_TEXTURE_BUFFER, static_cast<GLsizeiptr>(slopes_.size() * sizeof(float)), slopes_.data(), GL_STREAM_DRAW);
+            const auto sb = static_cast<GLsizeiptr>(slopes_.size() * sizeof(float));
+            const GLintptr so_at = g.ring_push(g.tri_ring, GL_TEXTURE_BUFFER, slopes_.data(), sb, g.tbo_align);
             glActiveTexture(GL_TEXTURE8);
             glBindTexture(GL_TEXTURE_BUFFER, g.tri_tex);
-            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g.tri_buf);
+            glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, g.tri_buf, so_at, sb);
             glUniform1i(P.u_tri, 8);
         }
         glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts_.size() * sizeof(float)), verts_.data(), GL_STREAM_DRAW);
+        const GLsizeiptr vstride = static_cast<GLsizeiptr>((g.fast ? kFastFloats : 2U) * sizeof(float));
+        const GLintptr v_at = g.ring_push(g.vbo_ring, GL_ARRAY_BUFFER, verts_.data(), static_cast<GLsizeiptr>(verts_.size() * sizeof(float)), vstride);
+        const auto first = static_cast<GLint>(v_at / vstride);
         // statistics: upload what the CPU changed (BP 0x55-0x57) and arm the shader
         const bool bbox_on = g.stats != nullptr && g.stats_supported && g.stats->bbox_armed;
         const bool quads_on = g.stats != nullptr && g.stats_supported && g.stats->quads_armed;
@@ -1438,7 +1469,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
             for (const Range& ry : yr) {
                 glUniform2f(P.u_off, static_cast<float>(rx.off), static_cast<float>(ry.off));
                 glScissor(rx.start, ry.start, rx.end - rx.start, ry.end - ry.start);
-                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g.fast ? tris_.size() * 3U : verts_.size() / 2U));
+                glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(g.fast ? tris_.size() * 3U : verts_.size() / 2U));
                 ++draws_;
                 if (P.id != g.main_prog.id) ++g.spec_draws;
             }
