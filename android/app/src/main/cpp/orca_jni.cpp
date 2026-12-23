@@ -542,7 +542,8 @@ void run_loop(Session* s) {
                 char g[320];
                 char how[64];
                 if (s->backend->specialization_thread())
-                    std::snprintf(how, sizeof how, " compiled on a thread in %.0f ms", static_cast<double>(s->backend->specialization_compile_ns()) / 1e6);
+                    std::snprintf(how, sizeof how, ", %llu done on a thread in %.0f ms", static_cast<unsigned long long>(s->backend->specialization_compiled()),
+                                  static_cast<double>(s->backend->specialization_compile_ns()) / 1e6);
                 else
                     std::snprintf(how, sizeof how, " compiled on the emulation thread");
                 auto* sys = s->emu.system();

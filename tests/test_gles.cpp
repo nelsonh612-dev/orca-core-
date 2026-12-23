@@ -862,6 +862,7 @@ TEST_CASE(gles_specialized_programs_on_the_compiler_thread) {
         CHECK(t.gl.be->specialization_thread());
         CHECK(t.gl.be->specialized_builds() >= 1U);
         CHECK(t.gl.be->specialized_draws() >= 1U);
+        CHECK(t.gl.be->specialization_compiled() >= 1U);
         std::printf("    compiler thread: %llu programs, %.1f ms compiling\n",
                     static_cast<unsigned long long>(t.gl.be->specialized_builds()),
                     static_cast<double>(t.gl.be->specialization_compile_ns()) / 1e6);
@@ -917,6 +918,98 @@ TEST_CASE(gles_specialized_unrolled_programs_match) {
     report("specialized, unrolled", d);
     CHECK_EQ(d.color, 0U);
     CHECK_EQ(d.depth, 0U);
+}
+
+// Generated programs (fragment_gen.cpp) against the ubershader on random pipeline
+// configurations: TEV stages with random combiners, orders, swap tables and konst
+// selects, indirect stages, alpha tests, z modes, z textures, fog and blending (invalid
+// ones included). The same commands go to two backends, one drawing every configuration
+// with its generated program from the first draw, one with the ubershader only: the
+// EFBs (colour and depth) must be the same.
+TEST_CASE(gles_generated_programs_match_the_ubershader) {
+    Twin gen, uber;
+    gen.gl.be->set_specialization(0);
+    uber.gl.be->set_specialization(-1);
+    u32 seed = 0x2545F491U;
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    auto both = [&](auto&& f) { f(gen); f(uber); };
+    both([](Twin& t) {
+        t.scene();
+        t.ram(0x2000, tile565());
+        t.ram(0x3000, std::vector<u8>(32, 0x5C));
+        t.tex_scene(4, 4, 4, 0x2000);
+        t.bpw(0x80, 1U | (1U << 2) | (1U << 4));
+    });
+    unsigned configs = 0, mismatched = 0;
+    for (int k = 0; k < 48; ++k) {
+        std::vector<std::pair<u32, u32>> w;
+        const u32 nstages = rnd() % 6U, nind = rnd() % 3U, ncol = 1U + rnd() % 2U;
+        w.push_back({bp::GENMODE, 1U | (ncol << 4) | (nstages << 10) | (nind << 16)});
+        for (u32 st = 0; st <= nstages; ++st) {
+            w.push_back({0xC0U + 2U * st, rnd() & 0xFFFFFFU});
+            w.push_back({0xC1U + 2U * st, rnd() & 0xFFFFFFU});
+            // a valid indirect stage (the GPU rejects the others): matrix id 0-2 with a
+            // matrix, wraps 0-6
+            u32 ind = 0;
+            if ((rnd() & 1U) != 0U) {
+                const u32 mi = rnd() % 4U, mid = mi == 0U ? 0U : rnd() % 3U;
+                ind = (rnd() & 0x10007FU) | ((rnd() % 4U) << 7) | (mi << 9) | (mid << 11) | ((rnd() % 7U) << 13) | ((rnd() % 7U) << 16);
+            }
+            w.push_back({0x10U + st, ind});
+        }
+        for (u32 r = 0x28; r <= 0x2A; ++r) {
+            // texture map 0, raster channel 0, 1, 5, 6 or 7 for both stages
+            static const u32 chans[5] = {0, 1, 5, 6, 7};
+            const u32 v = (rnd() & 0x078078U) | (chans[rnd() % 5U] << 7) | (chans[rnd() % 5U] << 19);
+            w.push_back({r, v});
+        }
+        w.push_back({bp::IREF, rnd() & 0xFFFFFFU & ~0x1C7U});
+        for (u32 r = 0x06; r <= 0x0E; ++r) w.push_back({r, rnd() & 0xFFFFFFU});
+        w.push_back({0x25, rnd() & 0xFFFFU});
+        for (u32 r = 0xF6; r <= 0xFD; ++r) w.push_back({r, rnd() & 0xFFFFFFU});
+        w.push_back({bp::ALPHA_COMPARE, rnd() & 0xFFFFFFU});
+        w.push_back({bp::BLENDMODE, (rnd() & 0xFFE7U) | 0x18U});
+        w.push_back({bp::ZMODE, rnd() & 0x1FU});
+        w.push_back({0x43, (rnd() & 1U) << 6});
+        w.push_back({0xF4, rnd() & 0xFFFFFFU});
+        w.push_back({0xF5, (rnd() & 3U) == 0U ? ((rnd() % 3U) | ((rnd() % 3U) << 2)) : 0U});
+        w.push_back({0x42, rnd() & 0x1FFU});
+        // fog: A = 0.5, C = 0.25 (exponent/mantissa fields), random type, projection, range
+        w.push_back({0xEE, (126U << 11)});
+        w.push_back({0xEF, 0x400000U});
+        w.push_back({0xF0, 1U});
+        w.push_back({0xF2, rnd() & 0xFFFFFFU});
+        w.push_back({0xE8, 0x156U | ((rnd() & 1U) << 10)});
+        for (u32 r = 0xE9; r <= 0xED; ++r) w.push_back({r, 0x100100U});
+        w.push_back({0xF1, (125U << 11) | ((rnd() & 0xFU) << 20)});
+        const float x0 = static_cast<float>(rnd() % 560U), y0 = static_cast<float>(rnd() % 460U);
+        const float z = -0.1f - 0.8f * static_cast<float>(rnd() % 100U) / 100.0f;
+        const u32 c0 = rnd(), c1 = rnd();
+        both([&](Twin& t) {
+            for (const auto& [r, v] : w) t.bpw(r, v);
+            t.tprim(0x80, {{x0, y0, z, c0, 0, 0}, {x0 + 70, y0, z, c1, 3, 0}, {x0 + 70, y0 + 60, z * 0.5f, c0 ^ c1, 3, 3}, {x0, y0 + 60, z, c1, 0, 3}});
+            CHECK(t.run());
+        });
+        ++configs;
+        sw::Efb a, b;
+        gen.gl.be->download(a);
+        uber.gl.be->download(b);
+        unsigned diff = 0;
+        for (u32 y = 0; y < sw::kEfbHeight; ++y)
+            for (u32 x = 0; x < sw::kEfbWidth; ++x)
+                if (a.color24(x, y) != b.color24(x, y) || a.depth24(x, y) != b.depth24(x, y)) ++diff;
+        if (diff != 0U) {
+            if (mismatched == 0U) std::printf("    configuration %d: %u pixels differ\n", k, diff);
+            ++mismatched;
+        }
+    }
+    std::printf("    %u random configurations, %llu generated programs, %llu of %llu draws with them, %u differ from the ubershader\n",
+                configs, static_cast<unsigned long long>(gen.gl.be->specialized_builds()),
+                static_cast<unsigned long long>(gen.gl.be->specialized_draws()), static_cast<unsigned long long>(gen.gl.be->draws()),
+                mismatched);
+    CHECK(gen.gl.be->specialized_draws() >= 40U);
+    CHECK_EQ(uber.gl.be->specialized_draws(), 0U);
+    CHECK_EQ(mismatched, 0U);
 }
 
 // Presentation from the GPU: a display copy kept on the GPU, shown for a VI

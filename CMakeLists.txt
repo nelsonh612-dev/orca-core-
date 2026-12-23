@@ -166,7 +166,7 @@ if(ORCA_GLES)
     find_library(ORCA_EGL_LIB NAMES EGL libEGL.so.1)
     find_library(ORCA_GLES_LIB NAMES GLESv3 GLESv2 libGLESv2.so.2)
     if(ORCA_EGL_LIB AND ORCA_GLES_LIB)
-        add_library(orca_gles src/gpu/gles/backend.cpp src/gpu/gles/shaders.cpp)
+        add_library(orca_gles src/gpu/gles/backend.cpp src/gpu/gles/shaders.cpp src/gpu/gles/fragment_gen.cpp)
         target_include_directories(orca_gles PUBLIC include)
         # Khronos headers (third_party/khronos, unmodified) as system headers: their own
         # code is not held to Orca's warning flags

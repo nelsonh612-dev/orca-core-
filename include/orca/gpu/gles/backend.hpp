@@ -131,6 +131,7 @@ public:
     static void set_default_specialization_thread(bool on) noexcept;
     bool specialization_thread() const noexcept;
     u64 specialization_compile_ns() const noexcept; // time the thread spent compiling
+    u64 specialization_compiled() const noexcept;   // programs the thread finished
     // Attributes interpolated by the GPU (Dolphin's approach) instead of evaluated per
     // pixel from per-triangle slopes in the software rasterizer's operation order:
     // far less work per pixel, values can differ in the last bits (not bit-exact).
