@@ -1151,6 +1151,62 @@ TEST_CASE(jit_directed_full_locked_cache_page_stays_in_the_block) {
     CHECK(st.helper_steps * 3U < st.block_steps); // only the two GQR1 accesses per iteration
 }
 
+TEST_CASE(jit_directed_integer_quantized_psq) {
+    if (!jit::host_can_execute()) return;
+    // psq_l/psq_st with u8/u16/s8/s16 GQRs and scales -32..31 on the translated path:
+    // loads of every byte pattern, stores of NaN, infinities, zeros of both signs,
+    // fractions, values past the type range; then a GQR change at run time (the
+    // block's check sends it to the interpreter). Same state and memory as the interpreter
+    auto PSQ = [](u32 op, u32 fd, u32 ra, u32 w, u32 q, s32 d) {
+        return op << 26 | fd << 21 | ra << 16 | w << 15 | q << 12 | (static_cast<u32>(d) & 0xFFFU);
+    };
+    const u64 doubles[] = {0x7FF8000000000000ULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x8000000000000000ULL, 0,
+                           0x3FE0000000000000ULL, 0xBFE8000000000000ULL, 0x406FE00000000000ULL, 0x4070000000000000ULL,
+                           0xC060000000000000ULL, 0x40DFFFC000000000ULL, 0xC0E0000000000000ULL, 0x4330000000000001ULL,
+                           0x0000000000000001ULL, 0x3FF8000000000000ULL, 0xC05FC00000000000ULL, 0x7FEFFFFFFFFFFFFFULL};
+    for (u32 variant = 0; variant < 12U; ++variant) {
+        const u32 types[4] = {4, 5, 6, 7};
+        const int scales[12] = {0, 1, -1, 7, -8, 31, -32, 3, 16, -16, 5, -3};
+        const u32 t = types[variant % 4U];
+        const u32 sc = static_cast<u32>(scales[variant]) & 0x3FU;
+        auto program = [&](Machine& m) {
+            for (u32 k = 0; k < 64U; ++k) m.bus.write32(kData + 4U * k, 0x80FF7F01U * (k + 1U) ^ (k << 9));
+            m.code(0x600, {B(0)});
+            m.code(0x700, {B(0)});
+            m.code(0x800, {B(0)});
+            m.code(kCode, {PSQ(56, 1, 3, 0, 1, 0),          // psq_l f1, 0(r3) (pair)
+                           PSQ(56, 2, 3, 1, 1, 3),          // psq_l f2, 3(r3), W=1 (unaligned)
+                           PSQ(60, 1, 3, 0, 1, 0x400),      // psq_st f1 (pair back)
+                           PSQ(60, 4, 3, 0, 1, 0x500),      // psq_st f4 (special values)
+                           PSQ(60, 5, 3, 1, 1, 0x601),      // psq_st f5, W=1
+                           PSQ(57, 6, 4, 0, 1, 2),          // psq_lu f6, 2(r4)
+                           PSQ(61, 6, 5, 0, 1, -4),         // psq_stu f6, -4(r5)
+                           D(14, 3, 3, 2),                  // addi r3, r3, 2
+                           D(14, 7, 7, 1),                  // addi r7, r7, 1
+                           D(11, 0, 7, 40),                 // cmpwi r7, 40
+                           BC(4, 2, 8),                     // bne +8
+                           31U << 26 | 8U << 21 | SPR(913) << 11 | 467U << 1, // mtspr GQR1, r8 (another scale)
+                           B(-0x30)});
+            m.s().pc = kCode;
+            m.s().msr = MSR_FP;
+            m.s().hid2 = HID2_PSE | HID2_LSQE;
+            m.s().gqr[1] = t << 16 | sc << 24 | t | sc << 8;
+            m.s().gpr[8] = m.s().gqr[1] ^ (5U << 24) ^ (5U << 8);
+            m.s().gpr[3] = kData;
+            m.s().gpr[4] = kData + 0x100U;
+            m.s().gpr[5] = kData + 0x700U;
+            m.s().fpr[4].ps0 = doubles[variant];
+            m.s().fpr[4].ps1 = doubles[16U - variant];
+            m.s().fpr[5].ps0 = doubles[variant + 4U];
+        };
+        Jit::Stats st{};
+        CHECK(lockstep_same(program, 1200, 150, nothing, &st));
+        if (variant == 0U)
+            std::printf("[jit] integer psq: %llu instructions in blocks, %llu by the interpreter call\n",
+                        static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
+    }
+}
+
 TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     if (!jit::host_can_execute()) return;
     // lwz r0, 0(r3); cmplwi r0, 0; beq -8: run() stops after one iteration instead of

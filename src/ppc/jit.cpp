@@ -69,6 +69,7 @@ struct Jit::Compiler {
     u32 clock = 0;
 
     Compiler() { slot.fill(-1); }
+    std::array<u32, 8> gqr_now{}; // the GQRs when the block is translated (quantized psq paths)
 
     // --- state access -------------------------------------------------------
     void ld(Reg r, u32 off) { e.ldr(4, r, kState, off); }
@@ -339,6 +340,8 @@ struct Jit::Compiler {
     bool fp_mem(u32 ins, u32 pc, u32 i);
     bool fp_psq(u32 ins, u32 pc, u32 i);
     bool multiple(u32 ins, u32 pc, u32 i);
+    bool fp_psq_quantized(u32 ins, u32 pc, u32 i, unsigned fs, unsigned ra, unsigned rb, bool indexed, bool update, bool store,
+                          unsigned w, unsigned gq, u32 g);
     void single_to_double(Reg src, Reg dst, Reg t1, Reg t2);
     void double_to_single(Reg src, Reg dst);
     bool branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends);
@@ -1332,6 +1335,11 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     const unsigned w = indexed ? (ins >> 10) & 1U : (ins >> 15) & 1U;
     const unsigned gq = indexed ? (ins >> 7) & 7U : (ins >> 12) & 7U;
     const unsigned size = w != 0U ? 4U : 8U;
+    {
+        const u32 g = gqr_now[gq];
+        const unsigned qtype = store ? (g & 7U) : ((g >> 16) & 7U);
+        if (qtype >= 4U) return fp_psq_quantized(ins, pc, i, fs, ra, rb, indexed, update, store, w, gq, g);
+    }
     to_slow.clear();
     const Reg base = get0(ra, rb);
     const Reg index = indexed ? get(rb, ra) : ZR;
@@ -1381,6 +1389,99 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
         }
         e.str_reg(size, 3, 14, 1);
         e.ldr(8, 13, kSelf, epoch_off);
+        e.ldr(8, 14, 13, 0);
+        e.add_imm(true, 14, 14, 1);
+        e.str(8, 14, 13, 0);
+        const auto untracked = e.cbz(true, 15);
+        e.str(8, 14, 15, 0);
+        e.bind_here(untracked);
+    }
+    if (update) st(1, gpr_off(ra));
+    const auto done = e.b();
+    for (auto l : to_slow) e.bind_here(l);
+    to_slow.clear();
+    interp_call(ins, pc, i, false, update, ra, false);
+    e.bind_here(done);
+    if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
+    return true;
+}
+
+// psq_l / psq_st with an integer GQR type (u8, u16, s8, s16), as Cpu::op_psq: loads
+// give int * 2^-scale (exact in double: SCVTF, then FMUL by the power of two); stores
+// give value * 2^scale saturated to the type range and truncated toward zero, NaN 0
+// (FMUL by the power of two as ldexp, FCVTZS, then the integer clamp: the same result
+// for every input, overflow and NaN included). The GQR field is the one seen when the
+// block was translated, checked at run time: another value runs the interpreter.
+bool Jit::Compiler::fp_psq_quantized(u32 ins, u32 pc, u32 i, unsigned fs, unsigned ra, unsigned rb, bool indexed, bool update,
+                                     bool store, unsigned w, unsigned gq, u32 g) {
+    const unsigned qtype = store ? (g & 7U) : ((g >> 16) & 7U);
+    const int scale = static_cast<int>(static_cast<s32>((store ? (g >> 8) : (g >> 24)) << 26) >> 26);
+    const unsigned esize = (qtype == 4U || qtype == 6U) ? 1U : 2U;
+    const bool sign = qtype >= 6U;
+    const unsigned count = w != 0U ? 1U : 2U;
+    const u32 field_mask = store ? 0x00003F07U : 0x3F070000U;
+    to_slow.clear();
+    const Reg base = get0(ra, rb);
+    const Reg index = indexed ? get(rb, ra) : ZR;
+    ld(T0, o.hid2);
+    to_slow.push_back(e.tbz(T0, 29));     // HID2[PSE]
+    to_slow.push_back(e.tbz(T0, 31));     // HID2[LSQE]
+    ld(T0, o.msr);
+    to_slow.push_back(e.tbz(T0, 13));     // MSR[FP]
+    ld(T0, o.gqr + 4U * gq);
+    e.mov_imm(false, T1, field_mask);
+    e.and_(false, T0, T0, T1);
+    e.mov_imm(false, T1, g & field_mask);
+    e.cmp(false, T0, T1);
+    slow_if(Cond::NE);
+    if (indexed) {
+        e.add(false, 1, base, index);
+    } else {
+        const s32 disp = static_cast<s32>(static_cast<u32>(ins & 0xFFFU) << 20) >> 20;
+        if (base == ZR) e.mov_imm(false, 1, static_cast<u32>(disp));
+        else if (disp >= 0) e.add_imm(false, 1, base, static_cast<u32>(disp));
+        else e.sub_imm(false, 1, base, static_cast<u32>(-disp));
+    }
+    tlb_probe(esize * count, store, to_slow); // x14 = host base (x15 = write stamp pointer)
+    e.add(true, 14, 14, 1);
+    // the power of two as a double: 2^-scale for loads, 2^scale for stores
+    const int p2 = store ? scale : -scale;
+    if (p2 != 0) {
+        e.mov_imm(true, 2, static_cast<u64>(1023 + p2) << 52);
+        e.fmov_from_x(1, 2);
+    }
+    if (!store) {
+        for (unsigned k = 0; k < count; ++k) {
+            e.ldr(esize, T0, 14, esize * k);
+            if (esize == 2U) e.rev16(false, T0, T0);
+            if (sign) { if (esize == 1U) e.sxtb(true, T0, T0); else e.sxth(true, T0, T0); }
+            else if (esize == 2U) e.uxth(T0, T0);
+            e.scvtf_d_from_x(0, T0);
+            if (p2 != 0) e.fmul(0, 0, 1);
+            e.fmov_to_x(5, 0);
+            e.str(8, 5, kState, fpr_off(fs, k));
+        }
+        if (w != 0U) {
+            e.mov_imm(true, 6, 0x3FF0000000000000ULL); // ps1 = 1.0
+            e.str(8, 6, kState, fpr_off(fs, 1));
+        }
+    } else {
+        const s64 lo = qtype == 4U || qtype == 5U ? 0 : (qtype == 6U ? -128 : -32768);
+        const s64 hi = qtype == 4U ? 255 : (qtype == 5U ? 65535 : (qtype == 6U ? 127 : 32767));
+        for (unsigned k = 0; k < count; ++k) {
+            e.ldr_d(0, kState, fpr_off(fs, k));
+            if (p2 != 0) e.fmul(0, 0, 1);
+            e.fcvtzs_x_from_d(T0, 0);
+            e.mov_imm(true, T1, static_cast<u64>(lo));
+            e.cmp(true, T0, T1);
+            e.csel(true, T0, T1, T0, Cond::LT);
+            e.mov_imm(true, T1, static_cast<u64>(hi));
+            e.cmp(true, T0, T1);
+            e.csel(true, T0, T1, T0, Cond::GT);
+            if (esize == 2U) e.rev16(false, T0, T0);
+            e.str(esize, T0, 14, esize * k);
+        }
+        e.ldr(8, 13, kSelf, epoch_off);       // one bus write for the whole access, as store_raw
         e.ldr(8, 14, 13, 0);
         e.add_imm(true, 14, 14, 1);
         e.str(8, 14, 13, 0);
@@ -2025,6 +2126,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     Compiler c;
     c.link_ctx_off = static_cast<u32>(reinterpret_cast<const char*>(&link_context_) - reinterpret_cast<const char*>(this));
     c.native_fp = native_fp_;
+    c.gqr_now = cpu_.state_.gqr;
     c.tlb_off = static_cast<u32>(reinterpret_cast<const char*>(tlb_.data()) - reinterpret_cast<const char*>(this));
     c.ext_line_addr = reinterpret_cast<u64>(&cpu_.external_line_);
     c.epoch_off = static_cast<u32>(reinterpret_cast<const char*>(&bus_write_epoch_) - reinterpret_cast<const char*>(this));
