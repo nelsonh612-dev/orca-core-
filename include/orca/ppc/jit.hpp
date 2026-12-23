@@ -122,7 +122,7 @@ public:
         u64* epoch{nullptr}; // the page's write stamp in the bus (nullptr: not tracked)
         u32 phys_page{0}, unused{0};
     };
-    static constexpr u32 kTlbEntries = 256;
+    static constexpr u32 kTlbEntries = 1024;
 
 private:
 public:
@@ -166,8 +166,8 @@ private:
                  std::vector<u32>* sites = nullptr);
     void invalidate(u32 address, u32 size);
 
-    // First members: translated code reaches them with small offsets from x21 (this).
-    std::array<TlbEntry, kTlbEntries> tlb_{};
+    // First members: translated code reaches them with small offsets from x21 (this);
+    // the translation cache follows them (its entries are indexed from its start).
     u64* bus_write_epoch_{nullptr};
     // Block linking: a link site jumps to its target only while link_context_ (the
     // current instruction-translation context) equals the id patched into the site.
@@ -180,6 +180,9 @@ private:
         u64 cycles_per_tick{0};  // +16: 0 = time base reads not translated
         u64 steps_before{0};     // +24: steps run() completed before the current C++ block entry
     } time_{};
+    // 1024 entries (4 MiB of guest pages): with 256 the working sets of RE0 and the
+    // GBIE08 mansion kept evicting each other (over a million refills per second)
+    std::array<TlbEntry, kTlbEntries> tlb_{};
     // Dispatch table for exits whose target is only known at run time (blr, bctr):
     // translated code looks the target up here and jumps to its linked entry
     // without returning to run() (as Dolphin's ARM64 dispatcher does with its

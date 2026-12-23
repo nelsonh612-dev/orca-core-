@@ -172,14 +172,17 @@ struct Jit::Compiler {
         add_steps(steps);
         e.ubfx(false, 13, pc, 2, 10);                   // index (kDispatchEntries = 1024)
         e.add(true, 14, kSelf, 13, Shift::LSL, 4);      // 16-byte entries
-        e.ldr(4, 15, 14, dispatch_off);                 // entry EA
+        // the table lies past the translation cache: its offset goes into the base
+        if ((dispatch_off & 0xFFFU) != 0U) e.add_imm(true, 14, 14, dispatch_off & 0xFFFU);
+        if ((dispatch_off >> 12) != 0U) e.add_imm(true, 14, 14, dispatch_off >> 12, true);
+        e.ldr(4, 15, 14, 0);                            // entry EA
         e.cmp(false, 15, pc);
         const auto miss_ea = e.b_cond(Cond::NE);
-        e.ldr(4, 15, 14, dispatch_off + 4U);            // entry context
+        e.ldr(4, 15, 14, 4);                            // entry context
         e.ldr(4, 13, kSelf, link_ctx_off);
         e.cmp(false, 15, 13);
         const auto miss_ctx = e.b_cond(Cond::NE);
-        e.ldr(8, 15, 14, dispatch_off + 8U);            // linked entry of the block
+        e.ldr(8, 15, 14, 8);                            // linked entry of the block
         e.br(15);
         e.bind_here(miss_ea);
         e.bind_here(miss_ctx);
@@ -494,7 +497,7 @@ bool fp_memory_operand(u32 ins, const CpuState& s, u32& ea, u32& size, bool& sto
 static constexpr u32 kExitNormal = 0, kExitFallback = 1, kExitRecheck = 2;
 
 void Jit::Compiler::tlb_probe(unsigned size, bool write, std::vector<Emitter::Label>& miss) {
-    e.ubfx(false, 13, 1, 12, 8);                    // entry index (kTlbEntries = 256)
+    e.ubfx(false, 13, 1, 12, 10);                   // entry index (kTlbEntries = 1024)
     e.add(true, 14, kSelf, 13, Shift::LSL, 5);      // 32-byte entries
     e.ldr(4, 15, 14, tlb_off + (write ? 4U : 0U));  // tag
     e.and_imm(false, 13, 1, 0xFFFFF000ULL);
@@ -2135,7 +2138,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
         c.time_off = static_cast<u32>(reinterpret_cast<const char*>(&time_) - reinterpret_cast<const char*>(this));
     // both must be reachable with scaled LDR offsets from x21 (they are the first members)
     if (c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
-        c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off + 8U >= 16384U ||
+        c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off >= (1U << 24) ||
         (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U) {
         error = "Jit layout: translation cache out of reach";
         return false;
