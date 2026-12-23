@@ -105,8 +105,8 @@ u32 random_insn(Rng& r, u32 at, u32 code_end) {
     case 14: return X31(r.u(2) ? 0U : 32U, r.u(8) << 2, anyreg(), anyreg());         // cmp/cmpl
     case 15: return X31(19, reg(), 0, 0);                                            // mfcr
     case 16: return 31U << 26 | anyreg() << 21 | r.u(256) << 12 | 144U << 1;        // mtcrf
-    case 17: { const u32 sprs[] = {1, 8, 9};                                         // mfspr/mtspr XER LR CTR
-               const u32 n = sprs[r.u(3)];
+    case 17: { const u32 sprs[] = {1, 8, 9, 1, 8, 9, 912, 915, 919, 272, 275, 26, 27, 18, 19, 1008, 1009}; // mfspr/mtspr
+               const u32 n = sprs[r.u(17)];
                return 31U << 26 | (r.u(2) ? reg() : anyreg()) << 21 | SPR(n) << 11 | (r.u(2) ? 339U : 467U) << 1; }
     case 18: { const u32 xos[] = {257, 129, 289, 225, 33, 449, 417, 193};          // CR logical
                return XL(xos[r.u(8)], r.u(32), r.u(32), r.u(32)); }
@@ -1025,6 +1025,35 @@ TEST_CASE(jit_directed_msr_changes_beyond_ee_and_problem_state) {
     auto user = [](Machine& m) {
         m.code(0x700, {B(0)});                                        // program exception handler: b .
         m.code(kCode, {D(14, 7, 7, 1), X31(83, 3, 0, 0), B(-0x8)});   // r7++; mfmsr r3 (privileged)
+        m.s().pc = kCode;
+        m.s().msr |= 0x4000U;                                         // MSR[PR]
+    };
+    CHECK(lockstep_same(user, 200, 50, nothing));
+}
+
+TEST_CASE(jit_directed_plain_sprs_stay_in_the_block) {
+    if (!jit::host_can_execute()) return;
+    // mtspr / mfspr of GQRs, SPRGs, SRR0/1, DSISR, DAR, HID0/1 and mfspr HID2 (games set
+    // GQRs around paired-single code): in the block, no interpreter call; in problem state
+    // the privileged access raises the program exception as in the interpreter
+    auto MT = [](u32 n, u32 r) { return 31U << 26 | r << 21 | SPR(n) << 11 | 467U << 1; };
+    auto MF = [](u32 n, u32 r) { return 31U << 26 | r << 21 | SPR(n) << 11 | 339U << 1; };
+    auto init = [&](Machine& m) {
+        m.code(kCode, {MT(912, 3), MT(917, 4), MT(272, 3), MT(275, 4), MT(26, 3), MT(27, 4), MT(18, 3), MT(19, 4),
+                       MF(912, 5), MF(917, 6), MF(272, 7), MF(275, 8), MF(26, 9), MF(27, 10), MF(18, 11), MF(19, 12),
+                       MF(1008, 13), MF(1009, 14), MF(920, 15), MT(1009, 14),
+                       D(14, 3, 3, 0x111), D(15, 4, 4, 0x2468), B(-0x58)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0x00070007U;
+        m.s().gpr[4] = 0x3F05AB00U;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 2300, 230, nothing, &st));
+    CHECK_EQ(st.helper_steps, 0U);
+    CHECK_EQ(st.fallback_exits, 0U);
+    auto user = [&](Machine& m) {
+        m.code(0x700, {B(0)});
+        m.code(kCode, {D(14, 7, 7, 1), MT(913, 7), MF(272, 8), B(-0xC)});
         m.s().pc = kCode;
         m.s().msr |= 0x4000U;                                         // MSR[PR]
     };

@@ -50,6 +50,27 @@ const Offsets& offsets() {
     return o;
 }
 
+// Offset in CpuState of an SPR that mfspr (read) / mtspr (write) access as plain
+// state, as Cpu::read_spr / write_spr do; 0 for the others. All of these are privileged.
+u32 plain_spr_offset(unsigned n, bool read) {
+    static const CpuState s{};
+    auto off = [&](const void* p) { return static_cast<u32>(reinterpret_cast<const char*>(p) - reinterpret_cast<const char*>(&s)); };
+    if (n >= spr::GQR0 && n < spr::GQR0 + 8U) return off(&s.gqr[n - spr::GQR0]);
+    if (n >= spr::SPRG0 && n <= spr::SPRG3) return off(&s.sprg[n - spr::SPRG0]);
+    switch (n) {
+    case spr::SRR0: return off(&s.srr0);
+    case spr::SRR1: return off(&s.srr1);
+    case spr::DSISR: return off(&s.dsisr);
+    case spr::DAR: return off(&s.dar);
+    case spr::EAR: return off(&s.ear);
+    case spr::HID0: return off(&s.hid0);
+    case spr::HID1: return off(&s.hid1);
+    case spr::HID4: return off(&s.hid4);
+    case spr::HID2: return read ? off(&s.hid2) : 0U;
+    default: return 0U;
+    }
+}
+
 constexpr u32 ppc_mask(unsigned mb, unsigned me) {
     const u32 a = 0xFFFFFFFFU >> mb, b = me == 31U ? 0xFFFFFFFFU : ~(0xFFFFFFFFU >> (me + 1U));
     return mb <= me ? (a & b) : (a | b);
@@ -784,10 +805,22 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         if (xo10 == 371U) return false;
         [[fallthrough]];
     }
-    case 467: { // mfspr / mtspr: only XER, LR, CTR
+    case 467: { // mfspr / mtspr: XER, LR, CTR, and the SPRs that are plain state with no
+                // side effect in Cpu::read_spr / write_spr (GQRs, SPRGs, SRR0/1, DSISR, DAR,
+                // EAR, HID0/1/4; HID2 read only: writing it can discard the locked cache).
+                // The privileged ones in problem state leave for the interpreter, which
+                // raises the exception, as mfmsr.
         const unsigned n = ((ins >> 16) & 0x1FU) | (((ins >> 11) & 0x1FU) << 5);
         u32 off;
-        if (n == 1U) off = o.xer; else if (n == 8U) off = o.lr; else if (n == 9U) off = o.ctr; else return false;
+        if (n == 1U) off = o.xer; else if (n == 8U) off = o.lr; else if (n == 9U) off = o.ctr;
+        else {
+            off = plain_spr_offset(n, xo10 == 339U);
+            if (off == 0U) return false;
+            ld(T0, o.msr);
+            const auto supervisor = e.tbz(T0, 14); // MSR[PR]
+            exit_const(pc, i, kExitFallback);
+            e.bind_here(supervisor);
+        }
         if (xo10 == 339U) { ld(T0, off); e.mov(false, def(rt), T0); }
         else {
             const Reg s = get(rt);
