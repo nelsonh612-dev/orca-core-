@@ -130,6 +130,8 @@ public:
         u32 phys_page{0}, unused{0};
     };
     static constexpr u32 kTlbEntries = 1024;
+    // entry of a page: page-number bits 0-9 xor 10-19 (the translated probe computes the same)
+    static constexpr u32 tlb_index(u32 ea) noexcept { return ((ea >> 12) ^ (ea >> 22)) & (kTlbEntries - 1U); }
 
 private:
 public:

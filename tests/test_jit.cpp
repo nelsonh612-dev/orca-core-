@@ -1323,6 +1323,31 @@ TEST_CASE(jit_gather_pipe_stores_stay_in_the_block) {
     CHECK(j.stats().interpreter_steps < 20U);
 }
 
+TEST_CASE(jit_pages_4_mib_apart_share_the_translation_cache) {
+    if (!jit::host_can_execute()) return;
+    // a loop that reads one page and writes another 4 MiB away (a buffer and its copy):
+    // with the entry chosen by the low page bits only they took the same entry and
+    // refilled it on every access; both now stay in the cache
+    auto init = [](Machine& m) {
+        m.code(kCode, {D(32, 5, 3, 0), D(36, 5, 4, 0), D(14, 3, 3, 4), D(14, 4, 4, 4),
+                       21U << 26 | 3U << 21 | 3U << 16 | 22U << 6 | 31U << 1 | 0U, // rlwinm r3,r3,0,22,31 (1 KiB walk)
+                       25U << 26 | 3U << 21 | 3U << 16 | 0x0010U,             // oris r3,r3,0x0010
+                       21U << 26 | 4U << 21 | 4U << 16 | 22U << 6 | 31U << 1, // rlwinm r4,r4,0,22,31
+                       25U << 26 | 4U << 21 | 4U << 16 | 0x0050U,             // oris r4,r4,0x0050
+                       B(-0x20)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0x00100000U;
+        m.s().gpr[4] = 0x00500000U;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 4000, 400, nothing, &st));
+    std::printf("[jit] pages 4 MiB apart: %llu fills for %llu block instructions\n",
+                static_cast<unsigned long long>(st.tlb_fills), static_cast<unsigned long long>(st.block_steps));
+    CHECK(st.tlb_fills <= 4U);
+    CHECK(Jit::tlb_index(0x80400000U) != Jit::tlb_index(0xE0000000U));
+    CHECK(Jit::tlb_index(0x00100000U) != Jit::tlb_index(0x00500000U));
+}
+
 TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     if (!jit::host_can_execute()) return;
     // lwz r0, 0(r3); cmplwi r0, 0; beq -8: run() stops after one iteration instead of

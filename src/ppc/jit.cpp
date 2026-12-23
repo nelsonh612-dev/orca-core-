@@ -500,7 +500,11 @@ bool fp_memory_operand(u32 ins, const CpuState& s, u32& ea, u32& size, bool& sto
 static constexpr u32 kExitNormal = 0, kExitFallback = 1, kExitRecheck = 2;
 
 void Jit::Compiler::tlb_probe(unsigned size, bool write, std::vector<Emitter::Label>& miss) {
-    e.ubfx(false, 13, 1, 12, 10);                   // entry index (kTlbEntries = 1024)
+    // entry index: page bits 0-9 xor 10-19 (Jit::tlb_index), so pages 4 MiB apart (a
+    // buffer at 0x80400000 and the locked cache at 0xE0000000) do not evict each other
+    e.lsr_imm(false, 13, 1, 22);
+    e.eor(false, 13, 13, 1, Shift::LSR, 12);
+    e.and_imm(false, 13, 13, kTlbEntries - 1U);
     e.add(true, 14, kSelf, 13, Shift::LSL, 5);      // 32-byte entries
     e.ldr(4, 15, 14, tlb_off + (write ? 4U : 0U));  // tag
     e.and_imm(false, 13, 1, 0xFFFFF000ULL);
@@ -2107,7 +2111,7 @@ void Jit::tlb_fill(u32 ea, bool write) {
     }
     if (host == nullptr) return;
     if (write && !locked && (bus_.is_code_page(pp) || bus_.observes_cpu_writes() || bus_.is_watched_page(pp))) return;
-    TlbEntry& en = tlb_[(ea >> 12) & (kTlbEntries - 1U)];
+    TlbEntry& en = tlb_[tlb_index(ea)];
     const u32 tag = page | 1U;
     const u64 base = static_cast<u64>(reinterpret_cast<std::uintptr_t>(host)) - page;
     if (en.base != base || en.phys_page != pp) { en.read_tag = 0; en.write_tag = 0; } // another page: drop both kinds
