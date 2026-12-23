@@ -535,6 +535,7 @@ bool Emulator::halted_by_guest() {
         }
     }
     if (auto* k = sys_->ios(); k != nullptr && !k->history().empty()) error_ += ". Last IOS requests: " + k->history();
+    if (auto* k = sys_->ios(); k != nullptr && !k->di_history().empty()) error_ += ". Last /dev/di requests (length position -> buffer): " + k->di_history();
     if (const std::string di = sys_->di().recent_commands(); !di.empty()) error_ += ". Last disc commands: " + di;
     // the code that led to the last fault: the words before each return address of its
     // call chain (the call itself and how its arguments were made)
@@ -549,7 +550,7 @@ bool Emulator::halted_by_guest() {
         }
         error_ += ". Code";
         for (std::size_t k = 0; k < where.size(); ++k) {
-            const u32 at = where[k] - (k == 0U ? 16U : 40U);
+            const u32 at = where[k] - (k == 0U ? 16U : k == 1U ? 160U : 40U);
             std::snprintf(b, sizeof b, " [%08X:", at);
             error_ += b;
             for (u32 a = at; a < where[k] + (k == 0U ? 8U : 4U); a += 4) {
@@ -567,6 +568,18 @@ bool Emulator::halted_by_guest() {
         std::snprintf(b, sizeof b, " DBAT0 %08X/%08X DBAT1 %08X/%08X DBAT2 %08X/%08X", f->state.dbat[0].upper, f->state.dbat[0].lower,
                       f->state.dbat[1].upper, f->state.dbat[1].lower, f->state.dbat[2].upper, f->state.dbat[2].lower);
         error_ += b;
+        // the structures the faulting code works on
+        for (unsigned rn : {28U, 30U, 31U}) {
+            const u32 base = f->state.gpr[rn];
+            std::snprintf(b, sizeof b, ". Memory at r%u", rn);
+            error_ += b;
+            for (u32 a = base; a < base + 32U; a += 4) {
+                u32 w = 0;
+                if (!read_guest32(a, w)) break;
+                std::snprintf(b, sizeof b, " %08X", w);
+                error_ += b;
+            }
+        }
     }
     {
         u32 lo = 0, hi = 0, sz = 0;

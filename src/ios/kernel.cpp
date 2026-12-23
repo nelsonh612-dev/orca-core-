@@ -170,6 +170,10 @@ void Kernel::execute(u32 address) {
     }
     history_.push_back(last_request_);
     if (history_.size() > 10U) history_.pop_front();
+    if (last_request_.rfind("/dev/di ", 0) == 0U) {
+        di_history_.push_back(last_request_);
+        if (di_history_.size() > 16U) di_history_.pop_front();
+    }
 }
 
 std::string Kernel::describe(const Request& r) {
@@ -183,6 +187,18 @@ std::string Kernel::describe(const Request& r) {
     const Device* d = r.fd < kMaxFds ? fds_[r.fd] : nullptr;
     std::string out = (d != nullptr ? d->path() : "fd " + std::to_string(r.fd)) + " " + c;
     if (r.command == 6U || r.command == 7U) out += " 0x" + hex(r.args[0]);
+    // /dev/di ioctls: the command block (length and position of reads) and where the reply goes
+    if (r.command == 6U && d != nullptr && d->path() == "/dev/di") {
+        u32 w1 = 0, w2 = 0;
+        if (read32(r.args[1] + 4U, w1) && read32(r.args[1] + 8U, w2))
+            out += " (" + hex(w1) + " " + hex(w2) + " -> " + hex(r.args[3]) + ")";
+    }
+    return out;
+}
+
+std::string Kernel::di_history() const {
+    std::string out;
+    for (const auto& h : di_history_) out += (out.empty() ? "" : "; ") + h;
     return out;
 }
 

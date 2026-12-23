@@ -141,6 +141,7 @@ public:
     std::string activity() const;
     // The last requests (at most 10) with their results, oldest first.
     std::string history() const;
+    std::string di_history() const; // the last 16 /dev/di requests, with their read arguments
 
     // Completes a deferred request `delay_ticks` from now.
     void reply(u32 request_address, s32 value, u64 delay_ticks);
@@ -191,6 +192,7 @@ private:
     std::map<u32, std::string> pending_desc_; // deferred request address -> what it is
     std::string last_request_;
     std::deque<std::string> history_; // the last requests with their results
+    std::deque<std::string> di_history_;
     std::string describe(const Request& r);
     std::deque<u32> requests_, replies_;
     u64 last_reply_time_{0};
