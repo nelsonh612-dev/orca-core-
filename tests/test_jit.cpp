@@ -1207,6 +1207,41 @@ TEST_CASE(jit_directed_integer_quantized_psq) {
     }
 }
 
+TEST_CASE(jit_overshoot_runs_a_block_past_the_budget) {
+    if (!jit::host_can_execute()) return;
+    // a 6-instruction block (5 addi, then a branch away) with 2 steps left: exact mode
+    // has the interpreter take one step; with overshoot the block runs whole (and
+    // only it: the linked target is not entered)
+    auto program = [](Machine& m) {
+        m.code(kCode, {D(14, 3, 3, 1), D(14, 3, 3, 1), D(14, 3, 3, 1), D(14, 3, 3, 1), D(14, 3, 3, 1), B(0x40)});
+        m.code(kCode + 0x54U, {D(14, 4, 4, 1), B(-0x58)});
+    };
+    Machine a(kCode);
+    program(a);
+    Jit ja(*a.cpu, a.bus);
+    CHECK_EQ(ja.run(2).steps, 1U);
+    CHECK_EQ(a.s().gpr[3], 1U);
+    CHECK_EQ(ja.stats().overshoots, 0U);
+    Machine b(kCode);
+    program(b);
+    Jit jb(*b.cpu, b.bus);
+    jb.set_overshoot(true);
+    CHECK_EQ(jb.run(2).steps, 6U);
+    CHECK_EQ(b.s().gpr[3], 5U);
+    CHECK_EQ(b.s().pc, kCode + 0x54U);
+    CHECK_EQ(jb.stats().overshoots, 1U);
+    // with enough budget the next call goes on through linked blocks as usual
+    const u64 more = jb.run(1000).steps;
+    CHECK(more <= 1000U && more >= 994U);
+    // and the same state as the interpreter after the same number of steps
+    Machine c(kCode);
+    program(c);
+    for (u64 k = 0; k < 6U + more; ++k) CHECK(c.cpu->step() == StepResult::Executed);
+    CHECK_EQ(c.s().gpr[3], b.s().gpr[3]);
+    CHECK_EQ(c.s().gpr[4], b.s().gpr[4]);
+    CHECK_EQ(c.s().pc, b.s().pc);
+}
+
 TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     if (!jit::host_can_execute()) return;
     // lwz r0, 0(r3); cmplwi r0, 0; beq -8: run() stops after one iteration instead of

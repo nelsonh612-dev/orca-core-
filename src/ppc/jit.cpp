@@ -2419,13 +2419,18 @@ Jit::Result Jit::run(u64 max_steps, u64 timebase_remainder) {
         if (b->busy_wait && total != 0U) { ++stats_.busy_wait_returns; break; }
         if (pending_site_ != nullptr) { link(pending_site_, b); pending_site_ = nullptr; }
         dispatch_fill(b);
-        if (b->count > max_steps - total) break;
+        bool past = false;
+        if (b->count > max_steps - total) {
+            if (!overshoot_ || total != 0U) break;
+            past = true;                // the only block of this call: it may end past the event
+            ++stats_.overshoots;
+        }
         if (!code_->make_executable()) break;
         running_ = b;
         running_invalidated_ = false;
         time_.steps_before = total;
         exit_ = {};
-        exit_.limit = static_cast<u32>(std::min<u64>(max_steps - total, 0xFFFFFFFFULL));
+        exit_.limit = static_cast<u32>(std::min<u64>(past ? b->count : max_steps - total, 0xFFFFFFFFULL));
         const u32 kind = reinterpret_cast<Fn>(reinterpret_cast<std::uintptr_t>(b->code))(&s, &exit_, this);
         running_ = nullptr;
         const u64 steps = exit_.steps;

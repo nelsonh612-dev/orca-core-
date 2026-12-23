@@ -56,6 +56,11 @@ public:
     // `timebase_remainder`: the caller's cycles not yet turned into time base ticks
     // (used with set_timing, see Time).
     Result run(u64 max_steps, u64 timebase_remainder = 0);
+    // Off (default): run() never passes max_steps; a block longer than the steps left
+    // is not entered and the interpreter steps up to the event, one call each. On: a
+    // block run() starts with may end past max_steps (by less than its length), as
+    // Dolphin's JIT lets the downcount go negative; the caller's event fires then.
+    void set_overshoot(bool on) noexcept { overshoot_ = on; }
 
     // How the caller advances the time base: after every instruction it adds
     // `cycles_per_instruction` cycles and turns each `cycles_per_tick` of them into
@@ -99,6 +104,7 @@ public:
         u64 recheck_exits{0}; // blocks left after an MSR change (mtmsr) for run() to re-check
         u64 dispatch_fills{0}; // dispatch-table entries written (see dispatch_)
         u64 busy_wait_returns{0}; // run() returned before re-entering a busy-wait loop
+        u64 overshoots{0};        // blocks run although longer than the steps left (set_overshoot)
     };
     const Stats& stats() const noexcept { return stats_; }
     // Which instructions the in-block interpreter ran, and at which ones blocks
@@ -183,6 +189,7 @@ private:
     // 1024 entries (4 MiB of guest pages): with 256 the working sets of RE0 and the
     // GBIE08 mansion kept evicting each other (over a million refills per second)
     std::array<TlbEntry, kTlbEntries> tlb_{};
+    bool overshoot_{false};
     // Dispatch table for exits whose target is only known at run time (blr, bctr):
     // translated code looks the target up here and jumps to its linked entry
     // without returning to run() (as Dolphin's ARM64 dispatcher does with its

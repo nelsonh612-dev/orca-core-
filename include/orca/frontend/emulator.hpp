@@ -37,6 +37,9 @@ namespace orca::frontend {
 
 struct Settings {
     bool jit{true};
+    // JIT blocks may end past an event (up to one block late), as Dolphin's JIT:
+    // without it the interpreter steps up to every event (system::Config::jit_overshoot)
+    bool jit_overshoot{true};
     // Dolphin's "Speed Up Disc Transfer Rate" (off by default): disc reads at the
     // drive's buffer rate instead of the seek/rotation model.
     bool fast_disc_speed{false};
@@ -152,7 +155,7 @@ private:
         u64 cycles{0}, run{0}, gpu{0}, dsp{0}, events_ns{0}, slices{0}, fired{0};
         u64 copies{0}, readback{0}, encode{0}, upload{0};
         u64 jit_steps{0}, jit_runs{0}, interp{0}, compiled{0}, invalidations{0}, helper{0}, fallbacks{0}, resumed{0};
-        u64 tlb_calls{0}, tlb_fills{0}, links{0}, protects{0}, busy{0};
+        u64 tlb_calls{0}, tlb_fills{0}, links{0}, protects{0}, busy{0}, overshoots{0};
         std::unordered_map<std::string, u64> by_name;
         gpu::Gpu::CopyPaths paths;
         std::unordered_map<u32, u64> helper_ops, fallback_ops;
