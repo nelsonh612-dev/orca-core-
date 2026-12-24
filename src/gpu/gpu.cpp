@@ -213,8 +213,10 @@ bool Gpu::on_cp(u8 reg, u32 value, std::string& error) {
 
 bool Gpu::on_xf(u16 address, std::span<const u8> words_be, std::string& error) {
     cycles_ += 18U + 6U * (words_be.size() / 4U);
-    // a batch reads the viewport when it is drawn (the rest of XF is applied per vertex)
-    if (renderer_.pending() && address < xf::VIEWPORT + 6U && address + words_be.size() / 4U > xf::VIEWPORT && !flush_draws(error))
+    // a batch reads the viewport when it is drawn (the rest of XF is applied per vertex);
+    // a hardware-geometry batch reads all of XF then
+    if (renderer_.pending() && (hw_pending_ || (address < xf::VIEWPORT + 6U && address + words_be.size() / 4U > xf::VIEWPORT)) &&
+        !flush_draws(error))
         return false;
     return xf_.load(address, words_be, error);
 }
@@ -229,7 +231,8 @@ bool Gpu::on_indexed_xf(u8 array, u16 index, u16 address, u8 size, std::string& 
         error = b;
         return false;
     }
-    if (renderer_.pending() && address < xf::VIEWPORT + 6U && address + size > xf::VIEWPORT && !flush_draws(error)) return false;
+    if (renderer_.pending() && (hw_pending_ || (address < xf::VIEWPORT + 6U && address + size > xf::VIEWPORT)) && !flush_draws(error))
+        return false;
     return xf_.load(address, words, error);
 }
 
@@ -375,6 +378,31 @@ bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
 bool Gpu::on_primitive(Primitive prim, u8 vat, u16 count, u32 vertex_size, std::span<const u8> data,
                        std::string& error) {
     cycles_ += static_cast<u64>(count) * 12U + 6U;
+    sw::TriangleSink* sink = renderer_.sink();
+    const bool tri = prim == Primitive::Quads || prim == Primitive::Quads2 || prim == Primitive::Triangles ||
+                     prim == Primitive::TriangleStrip || prim == Primitive::TriangleFan;
+    // z freeze needs the z slope of the last unfrozen triangle, which only the software
+    // geometry stage computes: once a game freezes z, its triangles stay on that path
+    // (the first frozen draw may use a stale slope)
+    if (tri && ((bp_.reg(bp::GENMODE) >> 19) & 1U) != 0U) zfreeze_seen_ = true;
+    const bool hw = sink != nullptr && tri && !zfreeze_seen_ && sink->hw_geometry();
+    // a batch is all hardware primitives or all software-transformed ones
+    if (renderer_.pending() && hw != hw_pending_ && !flush_draws(error)) return false;
+    hw_pending_ = hw;
+    if (hw) {
+        std::vector<sw::InputVertex>& in = prim_inputs_;
+        in.clear();
+        in.reserve(count);
+        for (u32 i = 0; i < count; ++i) {
+            sw::InputVertex v;
+            if (!decoder_.decode(cp_, xf_, bus_, phys_mask_, vat, data.subspan(static_cast<std::size_t>(i) * vertex_size, vertex_size), v, error))
+                return false;
+            if (!v.skip) in.push_back(v);
+        }
+        sink->hw_primitive(prim, in);
+        renderer_.mark_pending(bp_, xf_, tev_, sw::TexSource{&bus_, phys_mask_, tmem_});
+        return true;
+    }
     sw::TexScale scale{};
     for (unsigned i = 0; i < 8; ++i)
         scale[i] = {static_cast<float>((bp_.reg(static_cast<u8>(bp::SU_SSIZE + 2U * i)) & 0xFFFFU) + 1U),

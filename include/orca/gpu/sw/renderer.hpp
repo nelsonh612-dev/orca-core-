@@ -122,6 +122,12 @@ public:
         error = "the GPU backend does not track the bounding box / counters";
         return false;
     }
+    // Hardware geometry: the sink takes triangle primitives as decoded vertices and
+    // transforms, lights, clips and culls them itself (on the GPU), with the XF state
+    // of the next flush (the caller flushes before XF changes). Lines and points still
+    // come as triangles from the software geometry stage.
+    virtual bool hw_geometry() const { return false; }
+    virtual void hw_primitive(Primitive /*prim*/, std::span<const InputVertex> /*v*/) {}
 };
 
 class Renderer {
@@ -141,6 +147,13 @@ public:
         return sink_->flush(*bp_, *xf_, *tev_, pending_tex_, zslope_, error);
     }
     u64 batches() const noexcept { return batches_; }
+    // A primitive given to the sink directly (TriangleSink::hw_primitive) joins the batch.
+    void mark_pending(const BpMemory& bp, const XfMemory& xf, const TevState& tev, const TexSource& tex) {
+        bp_ = &bp; xf_ = &xf; tev_ = &tev;
+        pending_ = true;
+        pending_tex_ = tex;
+        ++batched_prims_;
+    }
     u64 batched_primitives() const noexcept { return batched_prims_; }
     TriangleSink* sink() const noexcept { return sink_; }
     // Draws one primitive of already transformed vertices.

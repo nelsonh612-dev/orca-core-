@@ -137,6 +137,13 @@ public:
     // far less work per pixel, values can differ in the last bits (not bit-exact).
     // Applies to backends initialized from now on; off by default.
     static void set_default_fast_attributes(bool on) noexcept;
+    // Hardware geometry (the low-end path): triangle primitives go to the GPU as the
+    // game's decoded vertices; a vertex shader transforms and lights them, the GPU
+    // clips, culls and interpolates (TriangleSink::hw_primitive). Not bit-exact; implies
+    // fast attributes. Backends initialized from now on; off by default.
+    static void set_default_hw_geometry(bool on) noexcept;
+    bool hw_geometry() const override;
+    void hw_primitive(Primitive prim, std::span<const sw::InputVertex> v) override;
     bool fast_attributes() const noexcept;
     u64 specialized_draws() const noexcept;
     u64 specialized_builds() const noexcept;
@@ -155,6 +162,7 @@ public:
     u64 presented() const noexcept { return presented_; }
 
     u64 draws() const noexcept { return draws_; }
+    u64 hw_draws() const noexcept { return hw_draws_; } // draws whose geometry the GPU transformed
     u64 texture_uploads() const noexcept { return tex_uploads_; }
     // Texture binds that had to hash the texel bytes (their RAM pages were written since
     // the last check, or the texture is in TMEM).
@@ -171,6 +179,11 @@ private:
     static bool default_spec_background_;
     static bool default_spec_thread_;
     static bool default_fast_attributes_;
+    static bool default_hw_geometry_;
+    static constexpr std::size_t kHwWords = 33; // words per hardware-geometry vertex
+    std::vector<u32> hw_verts_;
+    u64 hw_count_{0};                           // vertices in hw_verts_
+    void clear_batch();
     u64 xfb_encodes_{0}, presented_{0}, texture_copy_encodes_{0}, tex_from_copies_{0};
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -178,6 +191,7 @@ private:
     std::vector<float> verts_;
     std::vector<float> slopes_;
     u64 draws_{0};
+    u64 hw_draws_{0};
     u64 tex_uploads_{0};
     u64 tex_hashes_{0};
     u64 tex_cache_hits_{0}, tex_hash_ns_{0}, tex_upload_ns_{0}, tex_upload_bytes_{0};

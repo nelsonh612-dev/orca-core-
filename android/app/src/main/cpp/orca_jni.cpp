@@ -209,6 +209,10 @@ bool start_gles(Session& s, std::string& error) {
     // per-pixel evaluation (2efe048 / 5999739: RE GC 66-98 ms per frame against 63-65;
     // RE0 19-28 against 8-18), so the exact path stays
     orca::gpu::gles::Backend::set_default_fast_attributes(false);
+    // geometry on the GPU (the low-end path): the vertex shader transforms, lights and
+    // generates texture coordinates, the GPU clips and interpolates; the CPU only decodes
+    // the vertices. Not bit-exact (colours within 1-2, edges may differ by a pixel).
+    orca::gpu::gles::Backend::set_default_hw_geometry(true);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
@@ -647,8 +651,13 @@ void run_loop(Session* s) {
                     std::snprintf(how, sizeof how, " compiled on the emulation thread");
                 auto* sys = s->emu.system();
                 const unsigned long long prims = sys != nullptr ? sys->gpu().batched_primitives() : 0ULL;
+                char attrs[64];
+                if (s->backend->hw_geometry())
+                    std::snprintf(attrs, sizeof attrs, "geometry on the GPU in %llu draws,", static_cast<unsigned long long>(s->backend->hw_draws()));
+                else
+                    std::snprintf(attrs, sizeof attrs, "%s", s->backend->fast_attributes() ? "GPU-interpolated" : "exact");
                 std::snprintf(g, sizeof g, " (%s attributes, %llu specialized shaders%s, %llu of %llu draws for %llu primitives; %llu textures from GPU copies; %llu fields from the GPU)",
-                              s->backend->fast_attributes() ? "GPU-interpolated" : "exact",
+                              attrs,
                               static_cast<unsigned long long>(s->backend->specialized_builds()),
                               how,
                               static_cast<unsigned long long>(s->backend->specialized_draws()),

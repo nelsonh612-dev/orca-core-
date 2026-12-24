@@ -246,8 +246,10 @@ struct TexRange {
 struct DrawProg {
     GLuint id{0};
     GLint u_off{-1}, u_bp{-1}, u_reg{-1}, u_kon{-1}, u_vp{-1}, u_zs0{-1}, u_zs1{-1}, u_tex{-1}, u_lvl{-1}, u_tri{-1};
-    GLint u_stats_on{-1}, u_tri_base{-1};
+    GLint u_stats_on{-1}, u_tri_base{-1}, u_texscale{-1};
     void locate() {
+        u_texscale = glGetUniformLocation(id, "u_texscale");
+        if (const GLuint blk = glGetUniformBlockIndex(id, "XfBlock"); blk != GL_INVALID_INDEX) glUniformBlockBinding(id, blk, 1);
         u_off = glGetUniformLocation(id, "u_off");
         u_bp = glGetUniformLocation(id, "u_bp");
         u_reg = glGetUniformLocation(id, "u_reg");
@@ -391,6 +393,9 @@ struct Backend::Impl {
     }
     GLuint vs_shader{0};
     bool fast{false};              // attributes as varyings (set_default_fast_attributes)
+    bool hw{false};                // hardware geometry (set_default_hw_geometry; implies fast)
+    GLuint xf_ubo{0};
+    GLint ubo_align{256};
     std::string frag_prefix;
     GLuint prog{0}, vao{0}, vbo{0}, fbo{0}, efb[2]{0, 0}, dummy{0}, tri_buf{0}, tri_tex{0};
     // Per-draw vertex and slope data go into two stream rings: each draw writes after the
@@ -398,7 +403,7 @@ struct Backend::Impl {
     // buffer is orphaned only when the ring wraps. A glBufferData per draw made the
     // driver allocate and free new storage for every draw.
     struct Ring { GLsizeiptr size{0}, head{0}; u64 wraps{0}; };
-    Ring vbo_ring, tri_ring;
+    Ring vbo_ring, tri_ring, xf_ring;
     GLint tbo_align{16};
     // returns the offset of the bytes in the buffer bound to target
     GLintptr ring_push(Ring& r, GLenum target, const void* data, GLsizeiptr bytes, GLsizeiptr align) {
@@ -1303,8 +1308,9 @@ bool Backend::init(std::string& error) {
         if (std::strcmp(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i))), "GL_EXT_shader_framebuffer_fetch") == 0) fetch = true;
     if (!fetch) { error = "GL_EXT_shader_framebuffer_fetch is required"; return false; }
     Impl& g = *impl_;
-    g.fast = default_fast_attributes_;
-    const GLuint vs = compile(GL_VERTEX_SHADER, g.fast ? kVertexShaderFast : kVertexShader, error);
+    g.hw = default_hw_geometry_;
+    g.fast = default_fast_attributes_ || g.hw;
+    const GLuint vs = compile(GL_VERTEX_SHADER, g.hw ? kVertexShaderHw : g.fast ? kVertexShaderFast : kVertexShader, error);
     if (vs == 0) return false;
     // Bounding box / quad counters need one storage buffer and one image in the fragment
     // stage; without them the shader is built without that code and the PE reports it.
@@ -1313,7 +1319,7 @@ bool Backend::init(std::string& error) {
     glGetIntegerv(GL_MAX_FRAGMENT_IMAGE_UNIFORMS, &frag_images);
     g.stats_supported = frag_ssbo >= 1 && frag_images >= 1;
     g.frag_prefix = std::string("#version 320 es\n#define ORCA_STATS ") + (g.stats_supported ? "1" : "0") +
-                    "\n#define ORCA_FAST " + (g.fast ? "1" : "0") + "\n";
+                    "\n#define ORCA_FAST " + (g.fast ? "1" : "0") + "\n#define ORCA_HW " + (g.hw ? "1" : "0") + "\n";
     const std::string fsrc = g.frag_prefix + kFragmentShader;
     const GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc.c_str(), error);
     if (fs == 0) { glDeleteShader(vs); return false; }
@@ -1365,7 +1371,12 @@ bool Backend::init(std::string& error) {
     glBindVertexArray(g.vao);
     glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
     glEnableVertexAttribArray(0);
-    if (g.fast) { // position + 9 vec4 of attributes per vertex
+    if (g.hw) { // the decoded vertex (kHwWords words); pointers set per draw
+        for (GLuint k = 1; k < 10; ++k) glEnableVertexAttribArray(k);
+        glGenBuffers(1, &g.xf_ubo);
+        glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &g.ubo_align);
+        if (g.ubo_align < 16) g.ubo_align = 16;
+    } else if (g.fast) { // position + 9 vec4 of attributes per vertex
         constexpr GLsizei stride = kFastFloats * sizeof(float);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, nullptr);
         for (GLuint k = 0; k < 9; ++k) {
@@ -1405,9 +1416,55 @@ void Backend::triangle(const sw::ScreenVertex& a, const sw::ScreenVertex& b, con
     tris_.push_back({a, b, c});
 }
 
+bool Backend::hw_geometry() const { return impl_->hw; }
+
+// One decoded vertex for kVertexShaderHw: position, 3 normals, 2 colours (bits), 8 x ST,
+// matrix indices (bytes). Triangle primitives become a triangle list.
+void Backend::hw_primitive(Primitive prim, std::span<const sw::InputVertex> v) {
+    auto put = [&](const sw::InputVertex& x) {
+        const std::size_t at = hw_verts_.size();
+        hw_verts_.resize(at + kHwWords);
+        u32* o = hw_verts_.data() + at;
+        auto f = [](float a) { return std::bit_cast<u32>(a); };
+        o[0] = f(x.pos.x); o[1] = f(x.pos.y); o[2] = f(x.pos.z);
+        for (unsigned k = 0; k < 3; ++k) { o[3 + 3 * k] = f(x.normal[k].x); o[4 + 3 * k] = f(x.normal[k].y); o[5 + 3 * k] = f(x.normal[k].z); }
+        o[12] = x.color[0]; o[13] = x.color[1];
+        for (unsigned t = 0; t < 8; ++t) { o[14 + 2 * t] = f(x.tex[t][0]); o[15 + 2 * t] = f(x.tex[t][1]); }
+        const auto& m = x.tex_mtx;
+        o[30] = x.pos_mtx | (u32{m[0]} << 8) | (u32{m[1]} << 16) | (u32{m[2]} << 24);
+        o[31] = m[3] | (u32{m[4]} << 8) | (u32{m[5]} << 16) | (u32{m[6]} << 24);
+        o[32] = m[7];
+        ++hw_count_;
+    };
+    const std::size_t n = v.size();
+    auto tri = [&](std::size_t a, std::size_t b, std::size_t c) { put(v[a]); put(v[b]); put(v[c]); };
+    switch (prim) {
+    case Primitive::Quads: case Primitive::Quads2:
+        for (std::size_t i = 0; i + 3 < n; i += 4) { tri(i, i + 1, i + 2); tri(i, i + 2, i + 3); }
+        break;
+    case Primitive::Triangles:
+        for (std::size_t i = 0; i + 2 < n; i += 3) tri(i, i + 1, i + 2);
+        break;
+    case Primitive::TriangleStrip:
+        for (std::size_t i = 0; i + 2 < n; ++i) { if ((i & 1U) == 0U) tri(i, i + 1, i + 2); else tri(i, i + 2, i + 1); }
+        break;
+    case Primitive::TriangleFan:
+        for (std::size_t i = 2; i < n; ++i) tri(0, i - 1, i);
+        break;
+    default: break;
+    }
+}
+
+void Backend::clear_batch() {
+    tris_.clear();
+    hw_verts_.clear();
+    hw_count_ = 0;
+}
+
 bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& tev, const sw::TexSource& tex,
                     const sw::SlopeState& zslope, std::string& error) {
-    if (tris_.empty()) return true;
+    if (tris_.empty() && hw_count_ == 0U) return true;
+    const bool hw_batch = hw_count_ != 0U;
     Impl& g = *impl_;
     char eb[128];
     const u32 gen = bp.reg(bp::GENMODE);
@@ -1419,19 +1476,19 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         const bool odd = (st & 1U) != 0U;
         const u32 ind = bp.reg(static_cast<u8>(bp::IND_CMD + st));
         const u32 mi = bits(ind, 9, 2), mid = bits(ind, 11, 2), sw = bits(ind, 13, 3), tw = bits(ind, 16, 3);
-        if (mid > 2U || sw > 6U || tw > 6U) { std::snprintf(eb, sizeof eb, "invalid indirect stage %u setup %06X", st, ind); error = eb; tris_.clear(); return false; }
-        if (mi == 0U && mid != 0U) { std::snprintf(eb, sizeof eb, "indirect stage %u: matrix id without matrix", st); error = eb; tris_.clear(); return false; }
+        if (mid > 2U || sw > 6U || tw > 6U) { std::snprintf(eb, sizeof eb, "invalid indirect stage %u setup %06X", st, ind); error = eb; clear_batch(); return false; }
+        if (mi == 0U && mid != 0U) { std::snprintf(eb, sizeof eb, "indirect stage %u: matrix id without matrix", st); error = eb; clear_batch(); return false; }
         const u32 chan = bits(order, odd ? 19 : 7, 3);
-        if (chan >= 2U && chan <= 4U) { std::snprintf(eb, sizeof eb, "TEV stage %u uses invalid colour channel %u", st, chan); error = eb; tris_.clear(); return false; }
+        if (chan >= 2U && chan <= 4U) { std::snprintf(eb, sizeof eb, "TEV stage %u uses invalid colour channel %u", st, chan); error = eb; clear_batch(); return false; }
         if (bits(order, odd ? 18 : 6, 1) != 0U && ngen > 0U) used[bits(order, odd ? 12 : 0, 3)] = true;
     }
     for (u32 i = 0; i < nind && i < 4U; ++i) used[bits(bp.reg(bp::IREF), 6U * i, 3)] = true;
     const u32 zt2 = bp.reg(bp::ZTEX2);
-    if (bits(zt2, 2, 2) != 0U && bits(zt2, 0, 2) == 3U) { error = "invalid z texture format"; tris_.clear(); return false; }
+    if (bits(zt2, 2, 2) != 0U && bits(zt2, 0, 2) == 3U) { error = "invalid z texture format"; clear_batch(); return false; }
     const u32 p3 = bp.reg(bp::FOG_PARAM3);
     if (bits(p3, 21, 3) != 0U && bits(p3, 20, 1) == 0U && bp.reg(bp::FOG_B_EXPONENT) >= 32U) {
         std::snprintf(eb, sizeof eb, "fog b shift %u is not handled", bp.reg(bp::FOG_B_EXPONENT));
-        error = eb; tris_.clear(); return false;
+        error = eb; clear_batch(); return false;
     }
     // textures
     for (u32 m = 0; m < 8; ++m) {
@@ -1442,7 +1499,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         std::array<std::array<GLint, 2>, 16> lv{};
         u64 pkey = 0, key = 0;
         TexRange range;
-        if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, pkey, false, false, range, error)) { tris_.clear(); return false; }
+        if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, pkey, false, false, range, error)) { clear_batch(); return false; }
         for (u32 l = 0; l < 16; ++l) g.lvl[m * 16U + l] = lv[l];
         if (g.slot_tex[m] == 0U) g.slot_tex[m] = g.tex[m];
         glBindTexture(GL_TEXTURE_2D, g.slot_tex[m]);
@@ -1465,7 +1522,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         if (!same_memory && !from_copy) {
             ++tex_hashes_;
             const auto t0 = std::chrono::steady_clock::now();
-            if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, false, range, error)) { tris_.clear(); return false; }
+            if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, false, range, error)) { clear_batch(); return false; }
             tex_hash_ns_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         }
         g.tex_pkey[m] = pkey;
@@ -1481,7 +1538,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
                 ++tex_cache_hits_;
             } else {
                 const auto t0 = std::chrono::steady_clock::now();
-                if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, true, range, error)) { tris_.clear(); return false; }
+                if (!g.decode_map(bp, tex, m, atlas, aw, ah, lv, key, true, true, range, error)) { clear_batch(); return false; }
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8UI, static_cast<GLsizei>(aw), static_cast<GLsizei>(ah), 0, GL_RGBA_INTEGER,
                              GL_UNSIGNED_BYTE, atlas.data());
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1525,7 +1582,36 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         const s32 ox = static_cast<s32>(bits(so, 0, 9)) << 1, oy = static_cast<s32>(bits(so, 10, 9)) << 1;
         verts_.clear();
         slopes_.clear();
-        if (g.fast) {
+        if (hw_batch) {
+            // XF memory for the vertex shader (the ranges kVertexShaderHw reads)
+            std::array<u32, 824> xw{};
+            std::size_t k = 0;
+            for (u32 a = 0x000; a < 0x100; ++a) xw[k++] = xf.word(a);
+            for (u32 a = 0x400; a < 0x460; ++a) xw[k++] = xf.word(a);
+            for (u32 a = 0x500; a < 0x600; ++a) xw[k++] = xf.word(a);
+            for (u32 a = 0x600; a < 0x680; ++a) xw[k++] = xf.word(a);
+            for (u32 a = 0x1000; a < 0x1058; ++a) xw[k++] = xf.word(a);
+            glBindBuffer(GL_UNIFORM_BUFFER, g.xf_ubo);
+            const GLintptr xo_at = g.ring_push(g.xf_ring, GL_UNIFORM_BUFFER, xw.data(), sizeof xw, g.ubo_align);
+            glBindBufferRange(GL_UNIFORM_BUFFER, 1, g.xf_ubo, xo_at, sizeof xw);
+            GLfloat sc[16];
+            for (unsigned i = 0; i < 8; ++i) {
+                sc[2 * i] = static_cast<float>((bp.reg(static_cast<u8>(bp::SU_SSIZE + 2U * i)) & 0xFFFFU) + 1U);
+                sc[2 * i + 1] = static_cast<float>((bp.reg(static_cast<u8>(bp::SU_TSIZE + 2U * i)) & 0xFFFFU) + 1U);
+            }
+            glUniform2fv(P.u_texscale, 8, sc);
+            // culling (GENMODE bits 14-15) as the software geometry stage decides "back":
+            // with this mapping a back face is counter-clockwise when the viewport width is
+            // positive
+            const u32 cull = bits(gen, 14, 2);
+            if (cull == 0U) {
+                glDisable(GL_CULL_FACE);
+            } else {
+                glEnable(GL_CULL_FACE);
+                glFrontFace(xf.as_float(xf::VIEWPORT) >= 0.0f ? GL_CW : GL_CCW);
+                glCullFace(cull == 1U ? GL_FRONT : cull == 2U ? GL_BACK : GL_FRONT_AND_BACK);
+            }
+        } else if (g.fast) {
             // per vertex: x, y, then z, 1/w, colours, tex * 1/w (+ 2 unused) on the software planes
             verts_.reserve(tris_.size() * 3U * kFastFloats);
             for (const auto& t : tris_) fast_vertices(t.data(), ox, oy, verts_);
@@ -1548,14 +1634,25 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
             glUniform1i(P.u_tri, 8);
         }
         glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
-        const GLsizeiptr vstride = static_cast<GLsizeiptr>((g.fast ? kFastFloats : 2U) * sizeof(float));
-        const GLintptr v_at = g.ring_push(g.vbo_ring, GL_ARRAY_BUFFER, verts_.data(), static_cast<GLsizeiptr>(verts_.size() * sizeof(float)), vstride);
+        const GLsizeiptr vstride = static_cast<GLsizeiptr>(hw_batch ? kHwWords * 4U : (g.fast ? kFastFloats : 2U) * sizeof(float));
+        const GLintptr v_at = hw_batch
+            ? g.ring_push(g.vbo_ring, GL_ARRAY_BUFFER, hw_verts_.data(), static_cast<GLsizeiptr>(hw_verts_.size() * 4U), vstride)
+            : g.ring_push(g.vbo_ring, GL_ARRAY_BUFFER, verts_.data(), static_cast<GLsizeiptr>(verts_.size() * sizeof(float)), vstride);
         // the vertices start at v_at: point the attributes there and draw from vertex 0.
         // (Drawing with first = v_at / stride gave a black image on the Mali-G52: its
         // gl_PrimitiveID there does not restart at 0 for the draw, so the slope lookups
         // in the texture buffer fell outside the range.)
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(vstride), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(v_at)));
-        if (g.fast)
+        auto at = [&](std::size_t word) { return reinterpret_cast<const void*>(static_cast<std::uintptr_t>(v_at) + word * 4U); };
+        const auto vs32 = static_cast<GLsizei>(vstride);
+        if (hw_batch) {
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, vs32, at(0));
+            for (GLuint k = 0; k < 3; ++k) glVertexAttribPointer(1 + k, 3, GL_FLOAT, GL_FALSE, vs32, at(3 + 3 * k));
+            glVertexAttribIPointer(4, 2, GL_UNSIGNED_INT, vs32, at(12));
+            for (GLuint k = 0; k < 4; ++k) glVertexAttribPointer(5 + k, 4, GL_FLOAT, GL_FALSE, vs32, at(14 + 4 * k));
+            glVertexAttribIPointer(9, 3, GL_UNSIGNED_INT, vs32, at(30));
+        } else
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, vs32, at(0));
+        if (!hw_batch && g.fast)
             for (GLuint k = 0; k < 9; ++k)
                 glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(vstride),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(v_at) + (2 + 4 * k) * sizeof(float)));
@@ -1581,14 +1678,16 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
             for (const Range& ry : yr) {
                 glUniform2f(P.u_off, static_cast<float>(rx.off), static_cast<float>(ry.off));
                 glScissor(rx.start, ry.start, rx.end - rx.start, ry.end - ry.start);
-                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g.fast ? tris_.size() * 3U : verts_.size() / 2U));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(hw_batch ? hw_count_ : g.fast ? tris_.size() * 3U : verts_.size() / 2U));
                 ++draws_;
+                if (hw_batch) ++hw_draws_;
                 if (P.id != g.main_prog.id) ++g.spec_draws;
             }
     }
     glDisable(GL_SCISSOR_TEST);
-    g.tri_base += static_cast<u32>(tris_.size()); // triangle ids for the quad counters (wrap after 2^32)
-    tris_.clear();
+    glDisable(GL_CULL_FACE);
+    g.tri_base += static_cast<u32>(hw_batch ? hw_count_ / 3U : tris_.size()); // triangle ids for the quad counters (wrap after 2^32)
+    clear_batch();
     const GLenum e = glGetError();
     if (e != GL_NO_ERROR) { std::snprintf(eb, sizeof eb, "GL error 0x%X while drawing", e); error = eb; return false; }
     return true;
@@ -1901,6 +2000,8 @@ bool Backend::encode_texture_copy(const sw::TexCopyPlan& plan, u32& handle, std:
 
 int Backend::default_spec_threshold_ = 8;
 bool Backend::default_fast_attributes_ = false;
+bool Backend::default_hw_geometry_ = false;
+void Backend::set_default_hw_geometry(bool on) noexcept { default_hw_geometry_ = on; }
 void Backend::set_default_fast_attributes(bool on) noexcept { default_fast_attributes_ = on; }
 bool Backend::fast_attributes() const noexcept { return impl_->fast; }
 bool Backend::default_spec_background_ = true;

@@ -212,6 +212,9 @@ private:
     sw::VertexDecoder decoder_;
     sw::Renderer renderer_;
     std::vector<sw::OutputVertex> prim_vertices_; // on_primitive's vertices, reused
+    std::vector<sw::InputVertex> prim_inputs_;    // ... decoded, for hardware geometry
+    bool hw_pending_{false};                      // the pending batch is hardware geometry
+    bool zfreeze_seen_{false};   // a frozen-z draw was seen: no hardware geometry from then on
     std::vector<u8> tmem_ = std::vector<u8>(1U << 20, 0); // 1 MiB texture memory
     std::vector<u8> pending_;
     sw::CopyResult last_copy_;

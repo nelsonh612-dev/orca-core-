@@ -213,6 +213,192 @@ TEST_CASE(gles_flat_coverage_and_depth) {
     CHECK_EQ(d.depth, 0U);
 }
 
+// Hardware geometry (Backend::set_default_hw_geometry, the low-end path): the GPU
+// transforms, clips and interpolates. Not bit-exact: the colours of gradients and TEV
+// results stay within 1-2 of the software renderer, edges on sample positions may
+// differ (fill rule), depth within a small fraction of its range.
+TEST_CASE(gles_hw_geometry_is_close_to_the_software_renderer) {
+    gles::Backend::set_default_hw_geometry(true);
+    Twin t;
+    gles::Backend::set_default_hw_geometry(false);
+    CHECK(t.gl.be->hw_geometry());
+    t.scene();
+    t.prim(0x90, {{0, 0, -0.5f, 0xFF0000FFU}, {200, 0, -0.5f, 0x00FF00FFU}, {0, 150, -0.5f, 0x0000FF80U}});
+    t.bpw(0xE2, 200U | (60U << 12));
+    t.bpw(0xE3, 50U | (10U << 12));
+    t.bpw(0xE0, 0U | (1U << 23));
+    t.bpw(0xE1, 255U | (255U << 12) | (1U << 23));
+    t.bpw(bp::TEV_KSEL, (1U << 2) | (12U << 4));
+    t.bpw(bp::TEV_COLOR_ENV, 15U | (13U << 4) | (14U << 8) | (2U << 12) | (1U << 19));
+    t.quad(300, 0, 20, 20, -0.5f, 0xFFFFFFFFU);
+    t.bpw(bp::TEV_COLOR_ENV, 10U | (15U << 4) | (15U << 8) | (15U << 12) | (1U << 19));
+    t.prim(0x90, {{400, 0, -0.5f, 0xC86432FFU}, {600, 50, -0.5f, 0x3264C8FFU}, {420, 200, -0.5f, 0x808080FFU}});
+    t.bpw(bp::ZMODE, 1U | (7U << 1) | (1U << 4));
+    t.prim(0x90, {{10, 300, -0.9f, 0xFF00FFFFU}, {200, 310, -0.1f, 0xFF00FFFFU}, {30, 450, -0.5f, 0xFF00FFFFU}});
+    t.bpw(bp::ZMODE, 1U | (3U << 1) | (1U << 4));
+    t.prim(0x90, {{0, 320, -0.5f, 0x00FFFFFFU}, {220, 330, -0.5f, 0x00FFFFFFU}, {20, 460, -0.5f, 0x00FFFFFFU}});
+    CHECK(t.run());
+    const Diff d = t.diff();
+    report("hardware geometry", d);
+    sw::Efb g;
+    t.gl.be->download(g);
+    const sw::Efb& r = t.sw.gpu.renderer().efb();
+    unsigned drawn = 0, big = 0;
+    for (u32 y = 0; y < sw::kEfbHeight; ++y)
+        for (u32 x = 0; x < sw::kEfbWidth; ++x) {
+            const u32 a = r.color24(x, y), b = g.color24(x, y);
+            drawn += a != 0U ? 1U : 0U;
+            unsigned m = 0;
+            for (int k = 0; k < 24; k += 8) {
+                const int da = static_cast<int>((a >> k) & 0xFFU) - static_cast<int>((b >> k) & 0xFFU);
+                m = std::max(m, static_cast<unsigned>(da < 0 ? -da : da));
+            }
+            big += m > 3U ? 1U : 0U;
+        }
+    std::printf("    drawn %u, pixels off by more than 3: %u\n", drawn, big);
+    CHECK(drawn > 40000U);
+    CHECK(big * 100U < drawn);              // edges only: under 1 % of the drawn pixels
+    CHECK(d.max_depth < 0x10000U);          // under 0.4 % of the depth range
+    CHECK(t.gl.be->draws() > 0U);
+}
+
+TEST_CASE(gles_hw_geometry_perspective_textures_and_culling) {
+    gles::Backend::set_default_hw_geometry(true);
+    Twin t;
+    gles::Backend::set_default_hw_geometry(false);
+    t.scene();
+    t.xff(xf::PROJECTION, {1.2f, 0.0f, 1.6f, 0.0f, -1.0f / 9.0f, -10.0f / 9.0f});
+    t.xfw(xf::PROJECTION + 6, 0);
+    t.xff(0, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+    t.ram(0x2000, tile565());
+    t.tex_scene(4, 4, 4, 0x2000);
+    t.bpw(0x80, 1U | (1U << 2) | (1U << 4));
+    t.bpw(bp::TEV_COLOR_ENV, 15U | (8U << 4) | (10U << 8) | (15U << 12) | (1U << 19));
+    t.tprim(0x80, {{-1.0f, -0.6f, -1.5f, 0xFF8000FFU, 0, 0}, {1.0f, -0.6f, -1.5f, 0x00FF80FFU, 4, 0},
+                   {1.0f, 0.6f, -6.0f, 0x8000FFFFU, 4, 4}, {-1.0f, 0.6f, -6.0f, 0xFFFFFFFFU, 0, 4}});
+    t.bpw(bp::ZMODE, 0x1F);
+    t.tprim(0x90, {{-0.5f, -0.5f, -2.0f, 0xFFFFFFFFU, 0, 0}, {0.8f, -0.2f, -3.0f, 0xFFFFFFFFU, 2, 0}, {0.0f, 0.7f, -2.5f, 0xFFFFFFFFU, 0, 3}});
+    // culling: both windings with cull back, then cull front
+    for (u32 c = 1; c <= 2; ++c) {
+        t.bpw(bp::GENMODE, (1U << 4) | 1U | (c << 14));
+        const float y = c == 1U ? -0.9f : 0.75f;
+        t.tprim(0x90, {{-0.9f, y, -2.0f, 0xFFFFFFFFU, 0, 0}, {-0.6f, y, -2.0f, 0xFFFFFFFFU, 2, 0}, {-0.75f, y + 0.12f, -2.0f, 0xFFFFFFFFU, 0, 2}});
+        t.tprim(0x90, {{0.6f, y, -2.0f, 0xFFFFFFFFU, 0, 0}, {0.75f, y + 0.12f, -2.0f, 0xFFFFFFFFU, 0, 2}, {0.9f, y, -2.0f, 0xFFFFFFFFU, 2, 0}});
+    }
+    CHECK(t.run());
+    const Diff d = t.diff();
+    report("hardware geometry, perspective", d);
+    sw::Efb g;
+    t.gl.be->download(g);
+    const sw::Efb& r = t.sw.gpu.renderer().efb();
+    unsigned drawn = 0, big = 0, coverage = 0, zfar = 0;
+    for (u32 y = 0; y < sw::kEfbHeight; ++y)
+        for (u32 x = 0; x < sw::kEfbWidth; ++x) {
+            const u32 a = r.color24(x, y), b = g.color24(x, y);
+            drawn += a != 0U ? 1U : 0U;
+            coverage += (a != 0U) != (b != 0U) ? 1U : 0U;
+            const u32 za = r.depth24(x, y), zb = g.depth24(x, y);
+            zfar += (za > zb ? za - zb : zb - za) > 0x10000U ? 1U : 0U;
+            unsigned m = 0;
+            for (int k = 0; k < 24; k += 8) {
+                const int da = static_cast<int>((a >> k) & 0xFFU) - static_cast<int>((b >> k) & 0xFFU);
+                m = std::max(m, static_cast<unsigned>(da < 0 ? -da : da));
+            }
+            big += m > 8U ? 1U : 0U;
+        }
+    std::printf("    drawn %u, coverage differs %u, colour off by more than 8: %u, depth off by more than 1/256: %u\n", drawn, coverage, big, zfar);
+    CHECK(drawn > 20000U);
+    CHECK(coverage * 100U < drawn);
+    CHECK(big * 50U < drawn);
+    CHECK(zfar * 100U < drawn);  // edges only
+}
+
+// Hardware geometry: lighting in the vertex shader (lights, attenuation, specular,
+// ambient/material sources, alpha channel), a normal matrix that scales, a skewed
+// position matrix, and per-vertex normals
+TEST_CASE(gles_hw_geometry_lighting) {
+    gles::Backend::set_default_hw_geometry(true);
+    Twin t;
+    gles::Backend::set_default_hw_geometry(false);
+    t.scene();
+    // position (float xyz), normal (float xyz), colour 0 (RGBA8)
+    t.cpl(0x50, (vcf::DIRECT << 9) | (vcf::DIRECT << 11) | (vcf::DIRECT << 13));
+    t.cpl(0x70, 1U | (4U << 1) | (4U << 10) | (5U << 14));
+    t.xfw(xf::VTX_SPECS, 1U | (1U << 2));
+    t.xff(0, {1.0f, 0.1f, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+    t.xff(xf::NORMAL_MATRICES, {2, 0, 0, 0, 2, 0, 0, 0, 2});
+    t.xfw(xf::MAT_COLOR0, 0xFFE0C0FFU);
+    t.xfw(xf::AMB_COLOR0, 0x2010080AU);
+    t.xfw(xf::LIGHTS + 3, 0x804020C8U);
+    t.xff(xf::LIGHTS + 10, {300, 200, 400});
+    t.xfw(xf::LIGHTS + 16 + 3, 0x30A0F080U);
+    t.xff(xf::LIGHTS + 16 + 4, {1, 0, 0, 1, 0, 0.000002f, 0, 0, 0, 0.3f, 0.2f, -0.9f});
+    t.xff(xf::LIGHTS + 16 + 10, {200, 150, 600});
+    t.xfw(xf::LIGHTS + 4 * 16 + 3, 0x40404040U);
+    t.xff(xf::LIGHTS + 4 * 16 + 4, {0, 0, 1, 2, 0, 0});
+    t.xff(xf::LIGHTS + 4 * 16 + 10, {0.2f, 0.3f, 0.93f, 0, 0, 1});
+    struct NV { float x, y, z, nx, ny, nz; u32 rgba; };
+    auto tri = [&](std::initializer_list<NV> vs) {
+        t.cmd.push_back(0x90); t.cmd.push_back(0); t.cmd.push_back(static_cast<u8>(vs.size()));
+        for (const NV& v : vs) {
+            for (float f : {v.x, v.y, v.z, v.nx, v.ny, v.nz}) t.be32(std::bit_cast<u32>(f));
+            t.be32(v.rgba);
+        }
+    };
+    const u32 configs[] = {
+        2U | (1U << 2) | (2U << 7) | (2U << 9),                          // light 0, clamp, dir attenuation
+        3U | (3U << 2) | (2U << 7) | (3U << 9),                          // vertex material, lights 0+1, spot
+        2U | (1U << 2) | (1U << 7) | (2U << 9) | (1U << 6),              // signed diffuse, vertex ambient
+        2U | (1U << 11) | (2U << 7) | (1U << 9),                         // light 4: specular
+        2U | (1U << 11) | (0U << 7) | (1U << 9),                         // specular, diffuse none
+        1U,                                                              // lighting off, vertex colour
+    };
+    float y = 10.0f;
+    for (u32 c : configs) {
+        t.xfw(xf::CHAN0_COLOR, c);
+        t.xfw(xf::CHAN0_ALPHA, c);
+        tri({{20, y, -0.5f, 0, 0, 1, 0xFF8040C0U}, {300, y + 10, -0.5f, 0.6f, 0, 0.8f, 0x40FF80FFU},
+             {60, y + 70, -0.5f, -0.3f, 0.5f, 0.81f, 0x8040FF60U}});
+        tri({{330, y, -0.2f, 0, -0.8f, 0.6f, 0xFFFFFFFFU}, {620, y + 5, -0.9f, 0.7f, 0.7f, 0.1f, 0x204080FFU},
+             {400, y + 75, -0.4f, 0, 0, -1, 0x80808080U}});
+        y += 85.0f;
+    }
+    // a matrix index per vertex (skinning): position matrix 6 moves right, normal matrix 6 turns
+    t.xff(6 * 4, {1, 0, 0, 40, 0, 1, 0, 0, 0, 0, 1, 0});
+    t.xff(xf::NORMAL_MATRICES + 6 * 3, {0, 0, 1, 0, 1, 0, -1, 0, 0});
+    t.cpl(0x50, 1U | (vcf::DIRECT << 9) | (vcf::DIRECT << 11) | (vcf::DIRECT << 13));
+    t.xfw(xf::CHAN0_COLOR, configs[0]);
+    t.xfw(xf::CHAN0_ALPHA, configs[0]);
+    t.cmd.push_back(0x90); t.cmd.push_back(0); t.cmd.push_back(3);
+    for (int i = 0; i < 3; ++i) {
+        t.cmd.push_back(i == 1 ? 0 : 6);
+        const float v[6] = {i == 0 ? 20.0f : i == 1 ? 250.0f : 80.0f, i == 2 ? 520.0f : 470.0f, -0.5f, 0.6f, 0, 0.8f};
+        for (float f : v) t.be32(std::bit_cast<u32>(f));
+        t.be32(0xFFFFFFFFU);
+    }
+    CHECK(t.run());
+    const Diff d = t.diff();
+    report("hardware geometry, lighting", d);
+    sw::Efb g;
+    t.gl.be->download(g);
+    const sw::Efb& r = t.sw.gpu.renderer().efb();
+    unsigned drawn = 0, big = 0;
+    for (u32 yy = 0; yy < sw::kEfbHeight; ++yy)
+        for (u32 x = 0; x < sw::kEfbWidth; ++x) {
+            const u32 a = r.color24(x, yy), b = g.color24(x, yy);
+            drawn += a != 0U ? 1U : 0U;
+            unsigned m = 0;
+            for (int k = 0; k < 24; k += 8) {
+                const int da = static_cast<int>((a >> k) & 0xFFU) - static_cast<int>((b >> k) & 0xFFU);
+                m = std::max(m, static_cast<unsigned>(da < 0 ? -da : da));
+            }
+            big += m > 3U ? 1U : 0U;
+        }
+    std::printf("    drawn %u, colour off by more than 3: %u\n", drawn, big);
+    CHECK(drawn > 60000U);
+    CHECK(big * 100U < drawn);
+}
+
 TEST_CASE(gles_interpolation_and_tev) {
     Twin t;
     t.scene();

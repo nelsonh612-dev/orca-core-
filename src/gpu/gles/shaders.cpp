@@ -59,6 +59,219 @@ void main() {
 }
 )GLSL";
 
+// Hardware geometry (Backend::set_default_hw_geometry): the vertices as the game sent
+// them (decoded, not transformed) and XF memory in a uniform block; this shader does
+// what sw::transform_vertex does on the CPU (position and normal matrices, projection,
+// the two lighting channels with 8 lights, texture coordinate generation with the
+// post-transform matrices), then the viewport. The GPU clips, culls and interpolates
+// (perspective-correct); the depth is gl_FragCoord.z (z / w, linear on screen, as the
+// console's). The attributes go out as the fast path's: tex = STQ, v_zw.y = 1.
+const char* kVertexShaderHw = R"GLSL(#version 320 es
+precision highp float;
+precision highp int;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_n0;
+layout(location = 2) in vec3 a_n1;
+layout(location = 3) in vec3 a_n2;
+layout(location = 4) in uvec2 a_col;   // colours 0, 1 as 0xRRGGBBAA
+layout(location = 5) in vec4 a_t01;
+layout(location = 6) in vec4 a_t23;
+layout(location = 7) in vec4 a_t45;
+layout(location = 8) in vec4 a_t67;
+layout(location = 9) in uvec3 a_idx;   // position matrix, texture matrices (bytes)
+// XF memory: 0x000-0x0FF, 0x400-0x45F, 0x500-0x5FF, 0x600-0x67F, 0x1000-0x1057
+layout(std140) uniform XfBlock { uvec4 xfw[206]; };
+uniform vec2 u_off;
+uniform vec2 u_texscale[8];
+out highp vec2 v_zw;
+out highp vec4 v_col0, v_col1;
+out highp vec3 v_tex0, v_tex1, v_tex2, v_tex3, v_tex4, v_tex5, v_tex6, v_tex7;
+
+uint XW(uint a) {
+    uint i;
+    if (a < 0x100u) i = a;
+    else if (a < 0x500u) i = 256u + (a - 0x400u);
+    else if (a < 0x600u) i = 352u + (a - 0x500u);
+    else if (a < 0x1000u) i = 608u + (a - 0x600u);
+    else i = 736u + (a - 0x1000u);
+    return xfw[i >> 2u][i & 3u];
+}
+float XF(uint a) { return uintBitsToFloat(XW(a)); }
+vec3 mul34(uint b, vec3 v) {
+    return vec3(XF(b) * v.x + XF(b + 1u) * v.y + XF(b + 2u) * v.z + XF(b + 3u),
+                XF(b + 4u) * v.x + XF(b + 5u) * v.y + XF(b + 6u) * v.z + XF(b + 7u),
+                XF(b + 8u) * v.x + XF(b + 9u) * v.y + XF(b + 10u) * v.z + XF(b + 11u));
+}
+vec3 nrm(vec3 v) { float l = sqrt(v.x * v.x + v.y * v.y + v.z * v.z); return v / l; }
+vec3 light_vec(uint l, uint w) { uint a = 0x600u + l * 16u + w; return vec3(XF(a), XF(a + 1u), XF(a + 2u)); }
+uint byte_of(uint v, uint sh) { return (v >> sh) & 0xFFu; }
+
+vec3 g_mv, g_n0;
+float attenuation(uint l, inout vec3 ldir, uint chan) {
+    uint attn_fn = (chan >> 9) & 3u, diff_fn = (chan >> 7) & 3u;
+    vec3 n = g_n0;
+    float attn = 1.0;
+    if (attn_fn == 0u || attn_fn == 2u) {
+        ldir = nrm(ldir);
+        if (ldir.x == 0.0 && ldir.y == 0.0 && ldir.z == 0.0) ldir = n;
+    } else if (attn_fn == 1u) { // specular
+        ldir = nrm(ldir);
+        attn = dot(ldir, n) >= 0.0 ? max(0.0, dot(light_vec(l, 13u), n)) : 0.0;
+        vec3 len = vec3(1.0, attn, attn * attn);
+        vec3 dist = light_vec(l, 7u);
+        if (diff_fn != 0u) dist = nrm(dist);
+        float num = max(0.0, dot(len, light_vec(l, 4u))), den = dot(len, dist);
+        attn = den == 0.0 ? (num > 0.0 ? 1.0 : 0.0) : num / den;
+    } else { // spot
+        float d2 = dot(ldir, ldir), d = sqrt(d2);
+        ldir = ldir / d;
+        attn = max(0.0, dot(ldir, light_vec(l, 13u)));
+        vec3 ca = light_vec(l, 4u), da = light_vec(l, 7u);
+        float cos_att = ca.x + ca.y * attn + ca.z * attn * attn;
+        float dist_att = da.x + da.y * d + da.z * d2;
+        float num = max(0.0, cos_att);
+        attn = dist_att == 0.0 ? (num > 0.0 ? 1.0 : 0.0) : num / dist_att;
+    }
+    return attn;
+}
+float diffuse(vec3 ldir, uint chan, float attn) {
+    float dif = dot(ldir, g_n0);
+    uint f = (chan >> 7) & 3u;
+    return f == 0u ? attn : f == 1u ? attn * dif : attn * max(0.0, dif);
+}
+uint lit(uint c, uint vtx) {
+    uint cc = XW(0x100Eu + c), ac = XW(0x1010u + c);
+    uint matreg = XW(0x100Cu + c), ambreg = XW(0x100Au + c);
+    uint mat = (cc & 1u) != 0u ? vtx : matreg;
+    uint res_rgb = mat & 0xFFFFFF00u;
+    if ((cc & 2u) != 0u) {
+        uint amb = ((cc >> 6) & 1u) != 0u ? vtx : ambreg;
+        vec3 lc = vec3(float(byte_of(amb, 24u)), float(byte_of(amb, 16u)), float(byte_of(amb, 8u)));
+        uint lmask = ((cc >> 2) & 15u) | (((cc >> 11) & 15u) << 4);
+        for (uint l = 0u; l < 8u; ++l) {
+            if ((lmask & (1u << l)) == 0u) continue;
+            vec3 ldir = light_vec(l, 10u) - g_mv;
+            float a = attenuation(l, ldir, cc);
+            float s = diffuse(ldir, cc, a);
+            uint lcol = XW(0x600u + l * 16u + 3u);
+            lc += vec3(float(byte_of(lcol, 24u)), float(byte_of(lcol, 16u)), float(byte_of(lcol, 8u))) * s;
+        }
+        res_rgb = 0u;
+        for (uint k = 0u; k < 3u; ++k) {
+            int li = clamp(int(lc[k]), 0, 255);
+            uint mc = byte_of(mat, 24u - 8u * k);
+            res_rgb |= ((mc * uint(li + (li >> 7))) >> 8) << (24u - 8u * k);
+        }
+    }
+    uint mat_a = (ac & 1u) != 0u ? (vtx & 0xFFu) : (matreg & 0xFFu);
+    uint res_a = mat_a;
+    if ((ac & 2u) != 0u) {
+        float la = float(((ac >> 6) & 1u) != 0u ? (vtx & 0xFFu) : (ambreg & 0xFFu));
+        uint lmask = ((ac >> 2) & 15u) | (((ac >> 11) & 15u) << 4);
+        for (uint l = 0u; l < 8u; ++l) {
+            if ((lmask & (1u << l)) == 0u) continue;
+            vec3 ldir = light_vec(l, 10u) - g_mv;
+            float a = attenuation(l, ldir, ac);
+            la += float(XW(0x600u + l * 16u + 3u) & 0xFFu) * diffuse(ldir, ac, a);
+        }
+        int li = clamp(int(la), 0, 255);
+        res_a = (mat_a * uint(li + (li >> 7))) >> 8;
+    }
+    return res_rgb | res_a;
+}
+vec4 rgba(uint c) { return vec4(float(c >> 24), float((c >> 16) & 0xFFu), float((c >> 8) & 0xFFu), float(c & 0xFFu)); }
+
+void main() {
+    uint pos_mtx = a_idx.x & 0xFFu;
+    uint tmtx[8] = uint[8](byte_of(a_idx.x, 8u), byte_of(a_idx.x, 16u), byte_of(a_idx.x, 24u), byte_of(a_idx.y, 0u),
+                           byte_of(a_idx.y, 8u), byte_of(a_idx.y, 16u), byte_of(a_idx.y, 24u), byte_of(a_idx.z, 0u));
+    vec2 tin[8] = vec2[8](a_t01.xy, a_t01.zw, a_t23.xy, a_t23.zw, a_t45.xy, a_t45.zw, a_t67.xy, a_t67.zw);
+    g_mv = mul34(pos_mtx * 4u, a_pos);
+    vec3 m = g_mv;
+    vec4 clip;
+    if (XW(0x1026u) == 0u)
+        clip = vec4(XF(0x1020u) * m.x + XF(0x1021u) * m.z, XF(0x1022u) * m.y + XF(0x1023u) * m.z,
+                    (XF(0x1024u) * m.z + XF(0x1025u)) * (1.0 - 1e-7), -m.z);
+    else
+        clip = vec4(XF(0x1020u) * m.x + XF(0x1021u), XF(0x1022u) * m.y + XF(0x1023u), XF(0x1024u) * m.z + XF(0x1025u), 1.0);
+    uint nb = 0x400u + (pos_mtx & 31u) * 3u;
+    vec3 nin[3] = vec3[3](a_n0, a_n1, a_n2);
+    vec3 nout[3];
+    for (int k = 0; k < 3; ++k) {
+        vec3 v = nin[k];
+        nout[k] = vec3(XF(nb) * v.x + XF(nb + 1u) * v.y + XF(nb + 2u) * v.z, XF(nb + 3u) * v.x + XF(nb + 4u) * v.y + XF(nb + 5u) * v.z,
+                       XF(nb + 6u) * v.x + XF(nb + 7u) * v.y + XF(nb + 8u) * v.z);
+    }
+    nout[0] = nrm(nout[0]);
+    g_n0 = nout[0];
+    uint col[2] = uint[2](lit(0u, a_col.x), lit(1u, a_col.y));
+    v_col0 = rgba(col[0]);
+    v_col1 = rgba(col[1]);
+    // texture coordinate generation
+    vec3 T[8];
+    for (int g = 0; g < 8; ++g) T[g] = vec3(0.0);
+    uint ngen = XW(0x103Fu) & 15u;
+    bool dual = (XW(0x1012u) & 1u) != 0u;
+    for (uint g = 0u; g < ngen && g < 8u; ++g) {
+        uint info = XW(0x1040u + g);
+        uint type = (info >> 4) & 7u;
+        vec3 d = vec3(0.0);
+        if (type == 0u) {
+            uint row = (info >> 7) & 31u;
+            vec3 s = vec3(0.0);
+            if (row == 0u) s = a_pos;
+            else if (row == 1u) s = a_n0;
+            else if (row == 3u) s = a_n1;
+            else if (row == 4u) s = a_n2;
+            else if (row >= 5u && row <= 12u) s = vec3(tin[row - 5u], 1.0);
+            if (isnan(s.x)) s.x = 1.0;
+            if (isnan(s.y)) s.y = 1.0;
+            if (isnan(s.z)) s.z = 1.0;
+            uint mb = tmtx[g] * 4u;
+            bool stq = ((info >> 1) & 1u) != 0u, abc1 = ((info >> 2) & 1u) != 0u;
+            float w = abc1 ? s.z : 1.0;
+            d.x = XF(mb) * s.x + XF(mb + 1u) * s.y + XF(mb + 2u) * w + XF(mb + 3u);
+            d.y = XF(mb + 4u) * s.x + XF(mb + 5u) * s.y + XF(mb + 6u) * w + XF(mb + 7u);
+            d.z = stq ? XF(mb + 8u) * s.x + XF(mb + 9u) * s.y + XF(mb + 10u) * w + XF(mb + 11u) : 1.0;
+            if (dual) {
+                uint pinfo = XW(0x1050u + g);
+                vec3 t = ((pinfo >> 8) & 1u) != 0u ? nrm(d) : d;
+                d = mul34(0x500u + (pinfo & 63u) * 4u, t);
+            }
+            if (d.z == 0.0) {
+                d.x = clamp(d.x / 2.0, -1.0, 1.0);
+                d.y = clamp(d.y / 2.0, -1.0, 1.0);
+            }
+        } else if (type == 1u) { // emboss
+            uint src = (info >> 12) & 7u, light = (info >> 15) & 7u;
+            vec3 ldir = nrm(light_vec(light, 10u) - g_mv);
+            d.x = T[src].x + dot(ldir, nout[1]);
+            d.y = T[src].y + dot(ldir, nout[2]);
+            d.z = T[src].z;
+        } else if (type == 2u || type == 3u) {
+            uint c = col[type - 2u];
+            d = vec3(float(c >> 24) / 255.0, float((c >> 16) & 0xFFu) / 255.0, 1.0);
+        }
+        T[g] = d;
+    }
+    for (uint g = 0u; g < ngen && g < 8u; ++g) T[g].xy *= u_texscale[g];
+    v_tex0 = T[0]; v_tex1 = T[1]; v_tex2 = T[2]; v_tex3 = T[3];
+    v_tex4 = T[4]; v_tex5 = T[5]; v_tex6 = T[6]; v_tex7 = T[7];
+    // the console interpolates colours linearly on screen; GLES has no noperspective,
+    // so the colours go out times w and the fragment shader divides by the interpolated w
+    // (perspective-correct c*w over perspective-correct w = screen-linear c)
+    v_zw = vec2(0.0, clip.w);
+    v_col0 *= clip.w; v_col1 *= clip.w;
+    // viewport, then the EFB as in the other vertex shaders (x - 1/16: the console's sample
+    // point), written linearly in the clip coordinates so that the GPU clips and divides
+    float wd = XF(0x101Au), ht = XF(0x101Bu), zr = XF(0x101Cu), xo = XF(0x101Du), yo = XF(0x101Eu), fz = XF(0x101Fu);
+    float w = clip.w;
+    gl_Position = vec4(clip.x * wd / 320.0 + w * ((xo - u_off.x - 0.0625) / 320.0 - 1.0),
+                       clip.y * ht / 264.0 + w * ((yo - u_off.y - 0.0625) / 264.0 - 1.0),
+                       (clip.z * zr + fz * w) / 16777215.0 * 2.0 - w, w);
+}
+)GLSL";
+
 // The backend prepends "#version 320 es", "#define ORCA_STATS 0|1" and "#define ORCA_FAST 0|1".
 const char* kFragmentShader = R"GLSL(
 #extension GL_EXT_shader_framebuffer_fetch : require
@@ -121,7 +334,11 @@ vec3 tex_in(int i) {
 // tex_uv of the exact path, from this pixel's interpolated values
 vec2 uv_here(int i) {
     vec3 t = tex_in(i);
+#if ORCA_HW
+    float iw = 1.0;     // already perspective-correct (v_zw.y is w, for the colours)
+#else
     float iw = 1.0 / v_zw.y;
+#endif
     float proj = iw;
     float q = t.z * iw;
     if (q != 0.0) proj = iw / q;
@@ -267,7 +484,9 @@ void main() {
         precise float zv = u_zs0.z + u_zs0.x * zx;
         zf = zv + u_zs0.y * zy;
     } else {
-#if ORCA_FAST
+#if ORCA_HW
+        zf = gl_FragCoord.z * 16777215.0; // the GPU's depth: z / w linear in screen space
+#elif ORCA_FAST
         zf = v_zw.x;
 #else
         zf = attr(A_Z, x, y);
@@ -315,8 +534,13 @@ void main() {
     ivec4 color[2] = ivec4[2](ivec4(0), ivec4(0));
     uint ncol = B(gen, 4, 3), ngen = B(gen, 0, 4), nstages = B(gen, 10, 4) + 1u, nind = B(gen, 16, 3);
 #if ORCA_FAST
+#if ORCA_HW
+    if (ncol > 0u) color[0] = ivec4(clamp(v_col0 / v_zw.y, 0.0, 255.0));
+    if (ncol > 1u) color[1] = ivec4(clamp(v_col1 / v_zw.y, 0.0, 255.0));
+#else
     if (ncol > 0u) color[0] = ivec4(clamp(v_col0, 0.0, 255.0));
     if (ncol > 1u) color[1] = ivec4(clamp(v_col1, 0.0, 255.0));
+#endif
 #else
     for (uint i = 0u; i < ncol && i < 2u; ++i)
         for (int c = 0; c < 4; ++c) color[i][c] = int(clamp(attr(A_COL + 4 * int(i) + c, x, y), 0.0, 255.0));

@@ -147,7 +147,9 @@ struct Gen {
         line("    precise float zv = u_zs0.z + u_zs0.x * zx;");
         line("    zf = zv + u_zs0.y * zy;");
         line("} else {");
-        o += "#if ORCA_FAST\n";
+        o += "#if ORCA_HW\n";
+        line("    zf = gl_FragCoord.z * 16777215.0;");
+        o += "#elif ORCA_FAST\n";
         line("    zf = v_zw.x;");
         o += "#else\n";
         line("    zf = attr(A_Z, x, y);");
@@ -189,8 +191,13 @@ struct Gen {
         line("ivec4 reg0 = u_reg[0], reg1 = u_reg[1], reg2 = u_reg[2], reg3 = u_reg[3];");
         line("ivec4 color0 = ivec4(0), color1 = ivec4(0);");
         o += "#if ORCA_FAST\n";
+        o += "#if ORCA_HW\n";
+        if (ncol > 0U) line("color0 = ivec4(clamp(v_col0 / v_zw.y, 0.0, 255.0));");
+        if (ncol > 1U) line("color1 = ivec4(clamp(v_col1 / v_zw.y, 0.0, 255.0));");
+        o += "#else\n";
         if (ncol > 0U) line("color0 = ivec4(clamp(v_col0, 0.0, 255.0));");
         if (ncol > 1U) line("color1 = ivec4(clamp(v_col1, 0.0, 255.0));");
+        o += "#endif\n";
         o += "#else\n";
         for (u32 i = 0; i < std::min(ncol, 2U); ++i) {
             std::string e = "color" + S(i) + " = ivec4(";
