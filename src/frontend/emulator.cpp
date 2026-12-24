@@ -794,9 +794,12 @@ std::string Emulator::diagnostics() {
                               per(now.protects - host_mark_.protects));
                 out += b;
                 const auto& jst = sys_->jit()->stats();
-                std::snprintf(b, sizeof b, "; fastmem %s (%llu loads moved to the bus path, %llu deferred-RAM detours)",
+                std::snprintf(b, sizeof b,
+                              "; fastmem %s (%llu loads moved to the translation cache, %llu deferred-RAM detours, %llu unmapped-RAM detours; "
+                              "BAT aliases of RAM mapped %u of %u)",
                               sys_->jit()->fastmem() ? "on" : "off", static_cast<unsigned long long>(jst.fastmem_patches),
-                              static_cast<unsigned long long>(jst.fastmem_deferred));
+                              static_cast<unsigned long long>(jst.fastmem_deferred), static_cast<unsigned long long>(jst.fastmem_transient),
+                              jst.fastmem_aliases_mapped, jst.fastmem_aliases);
             } else {
                 std::snprintf(b, sizeof b, "\nCPU interpreter only (JIT off or unavailable): %.0f slices", per(now.slices - host_mark_.slices));
             }

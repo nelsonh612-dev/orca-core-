@@ -1078,6 +1078,35 @@ TEST_CASE(jit_fastmem_loads_through_the_standard_bat_view) {
     g_fastmem = false;
 }
 
+TEST_CASE(jit_fastmem_detours_while_the_bats_do_not_map_all_of_ram) {
+    if (!jit::host_can_execute()) return;
+    // DBAT0 maps only 128 KiB of RAM at 0x80000000 (as while an OS sets its BATs up):
+    // the alias is not shown, the load faults and takes the translation cache that
+    // time, without being moved there for good; with the whole of RAM mapped (32 MiB
+    // BAT) the same load reads the view
+    Machine m(kCode);
+    m.code(kCode, {D(15, 4, 0, 0x8001), D(32, 3, 4, 0x80), B(-4)});
+    m.bus.write32(kData + 0x80, 0x5A5A1234U);
+    m.s().pc = kCode;
+    m.s().msr = MSR_DR;
+    m.s().dbat[0] = BatPair{0x80000003U, 0x00000002U}; // 128 KiB
+    Jit j(*m.cpu, m.bus);
+    CHECK(j.set_fastmem(true));
+    (void)run_jit(j, 30);
+    CHECK_EQ(m.s().gpr[3], 0x5A5A1234U);
+    CHECK(j.stats().fastmem_transient >= 1U);
+    CHECK_EQ(j.stats().fastmem_patches, 0U);
+    CHECK_EQ(j.stats().fastmem_aliases_mapped, 0U);
+    m.s().dbat[0] = BatPair{0x800003FFU, 0x00000002U}; // 32 MiB
+    const u64 transient = j.stats().fastmem_transient, fills = j.stats().tlb_fill_calls;
+    m.bus.write32(kData + 0x80, 0x0BADF00DU);
+    (void)run_jit(j, 30);
+    CHECK_EQ(m.s().gpr[3], 0x0BADF00DU);
+    CHECK_EQ(j.stats().fastmem_transient, transient);
+    CHECK_EQ(j.stats().tlb_fill_calls, fills);
+    CHECK(j.stats().fastmem_aliases_mapped >= 1U);
+}
+
 TEST_CASE(jit_fastmem_waits_for_deferred_ram) {
     if (!jit::host_can_execute()) return;
     // a load from RAM whose contents are deferred (an EFB copy still on the GPU): the

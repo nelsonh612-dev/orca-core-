@@ -606,13 +606,15 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
     std::vector<Emitter::Label> miss;
     if (load) {
         std::size_t fm_site = 0;
+        Emitter::Label after_load = 0;
         if (fastmem) {
-            // fastmem: one load from the view of the address space; a fault there (not
-            // RAM seen the standard way) turns it into a jump to the slow path below
+            // fastmem: one load from the view of the address space; a fault there goes
+            // to the translation-cache path below (once, or for good: jit_fastmem.cpp)
             e.ldr(8, 14, kSelf, fastmem_off);
             fm_site = fm_sites.size();
             fm_sites.push_back({static_cast<u32>(e.here()), 0U});
             e.ldr_reg(size, T0, 14, 1);
+            after_load = e.here();
         } else {
             // fast path: RAM through the translation cache (guest memory is big-endian)
             tlb_probe(size, false, miss);
@@ -624,7 +626,14 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
             if (sign) e.sxth(false, T0, T0);
         }
         const auto join = e.b();
-        if (fastmem) fm_sites[fm_site].second = static_cast<u32>(e.here());
+        if (fastmem) {
+            // where a faulting fastmem load goes: the translation-cache probe, as
+            // without fastmem (MMIO and the rest miss there and reach the bus below)
+            fm_sites[fm_site].second = static_cast<u32>(e.here());
+            tlb_probe(size, false, miss);
+            e.ldr_reg(size, T0, 14, 1);
+            e.b_to(after_load);
+        }
         for (auto l : miss) e.bind_here(l);
         e.movz(false, 2, static_cast<u16>(size));
         e.mov(true, 3, kExit);
@@ -2531,7 +2540,7 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     b->busy_wait = busy_wait_loop(bus_.ram_pointer(pa, count * 4U), count, pc);
     Block* raw = b.get();
     for (const u32 w : site_words) sites_[code + w] = raw;
-    for (const auto& [load, slow] : fm_words) fastmem_sites_[code + load] = code + slow;
+    for (const auto& [load, slow] : fm_words) fastmem_sites_[code + load] = FastmemSite{code + slow, 0U};
     blocks_[pc] = std::move(b);
     const u32 first = pa >> 12, last = (pa + count * 4U - 1U) >> 12;
     for (u32 p = first; p <= last; ++p) { page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); tlb_drop_writes_to(p << 12); }

@@ -125,6 +125,8 @@ public:
         u64 overshoots{0};        // blocks run although longer than the steps left (set_overshoot)
         u64 fastmem_patches{0};   // fastmem loads turned into jumps to their slow path (MMIO, unmapped, ...)
         u64 fastmem_deferred{0};  // fastmem loads sent once to the slow path (deferred RAM contents)
+        u64 fastmem_transient{0}; // ... sent once: RAM not mapped in the view in this BAT context
+        u32 fastmem_aliases{0}, fastmem_aliases_mapped{0}; // BAT aliases of RAM in the translated view
     };
     const Stats& stats() const noexcept { return stats_; }
     // Which instructions the in-block interpreter ran, and at which ones blocks
@@ -198,7 +200,11 @@ private:
     struct Fastmem;
     Fastmem* fm_{nullptr}; // owned (fastmem_release)
     bool fastmem_on_{false};
-    std::unordered_map<const u32*, const u32*> fastmem_sites_; // fastmem load -> its slow path
+    struct FastmemSite {
+        const u32* slow;     // its translation-cache path
+        u32 transient{0};    // faults while its RAM was not mapped the standard way
+    };
+    std::unordered_map<const u32*, FastmemSite> fastmem_sites_; // fastmem load -> where faults go
     void fastmem_check_context();
     void fastmem_lazy(u32 address, u32 size, bool added);
     void fastmem_release() noexcept;

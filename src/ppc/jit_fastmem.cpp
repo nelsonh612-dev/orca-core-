@@ -9,10 +9,11 @@
 //     translate all of it to that RAM (checked every 128 KiB, the smallest BAT block).
 // Everything else in a view faults (MMIO, the locked cache, unmapped or non-standard
 // addresses). The fault handler finds the load in fastmem_sites_ and rewrites it into a
-// jump to the load's slow path (the bus through Jit::helper_load), which the compiler
-// put after the block's fast paths; a page whose contents are deferred (Bus::set_lazy)
-// is protected in the views until it is filled, and a fault there only sends that one
-// execution to the slow path (the bus fills it), without the rewrite.
+// jump to the load's translation-cache path (the probe used without fastmem, whose
+// misses reach the bus), which the compiler put after the block's fast paths. Without
+// the rewrite, only that one execution goes there: for a page whose contents are
+// deferred (Bus::set_lazy, protected in the views until filled), and for RAM that the
+// current BATs do not show the standard way (up to 64 times per load, then the rewrite).
 // When a locked-cache page lies on RAM the views cannot be used: a third, empty view
 // (every load faults) is used then.
 #include "orca/ppc/jit.hpp"
@@ -228,6 +229,8 @@ void Jit::fastmem_check_context() {
         }
     }
     fastmem_base_ = reinterpret_cast<u64>(fm.xlat);
+    stats_.fastmem_aliases = static_cast<u32>(fm.aliases.size());
+    stats_.fastmem_aliases_mapped = static_cast<u32>(std::count_if(fm.aliases.begin(), fm.aliases.end(), [](const Fastmem::Alias& al) { return al.mapped; }));
 #endif
 }
 
@@ -280,12 +283,36 @@ bool Jit::fastmem_fault(void* address, void* ucontext) noexcept {
         if (view == nullptr) continue;
         const auto it = j->fastmem_sites_.find(reinterpret_cast<const u32*>(pc));
         if (it == j->fastmem_sites_.end()) return false;
-        const u32* slow = it->second;
+        const u32* slow = it->second.slow;
         const u64 off = static_cast<u64>(a - view);
+        // RAM, and is it mapped in this view now?
+        bool ram = false, mapped = false;
         u64 phys = off;
-        if (view == fm.xlat) phys = off & 0x1FFFFFFFU;
-        if (view != fm.empty && (phys >> 12) < fm.lazy.size() && fm.lazy[phys >> 12] != 0U) {
+        if (view == fm.real) {
+            for (const auto& b : fm.blocks)
+                if (off >= b.base && off < static_cast<u64>(b.base) + b.size) { ram = mapped = true; break; }
+        } else if (view == fm.xlat) {
+            for (const auto& al : fm.aliases) {
+                const auto& b = fm.blocks[al.block];
+                if (off >= al.address && off < static_cast<u64>(al.address) + b.size) {
+                    ram = true;
+                    mapped = al.mapped;
+                    phys = b.base + (off - al.address);
+                    break;
+                }
+            }
+        } else {
+            ram = true; // the empty view (a locked-cache page on RAM): any address may be RAM
+        }
+        constexpr u32 kTransientLimit = 64;
+        if (ram && mapped && (phys >> 12) < fm.lazy.size() && fm.lazy[phys >> 12] != 0U) {
             ++j->stats_.fastmem_deferred; // this time through the bus, which fills the range
+        } else if (ram && !mapped && it->second.transient < kTransientLimit) {
+            // RAM not shown in this context (BATs being set up, translation of a
+            // locked-cache page): this time through the translation cache; a load that
+            // keeps faulting so is moved there for good below
+            ++it->second.transient;
+            ++j->stats_.fastmem_transient;
         } else {
             const s64 d = (reinterpret_cast<const char*>(slow) - reinterpret_cast<const char*>(pc)) / 4;
             (void)j->code_->patch(reinterpret_cast<const u32*>(pc), 0x14000000U | (static_cast<u32>(d) & 0x03FFFFFFU));
