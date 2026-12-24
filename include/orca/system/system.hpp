@@ -25,6 +25,7 @@
 #include <array>
 #include "orca/hw/dsp_interface.hpp"
 #include "orca/gpu/gpu.hpp"
+#include "orca/gpu/gpu_thread.hpp"
 #include "orca/hw/command_processor.hpp"
 #include "orca/hw/pixel_engine.hpp"
 #include "orca/hw/memory_interface.hpp"
@@ -124,6 +125,13 @@ public:
     hw::ProcessorInterface& pi() noexcept { return *pi_; }
     hw::GatherPipe& gather_pipe() noexcept { return *gather_pipe_; }
     gpu::Gpu& gpu() noexcept { return *gpu_; }
+    // The GPU on its own host thread (gpu/gpu_thread.hpp, Dolphin's dual core). Call
+    // from the thread that runs the system, with the GPU backend set up; `on_start` /
+    // `on_stop` run on the new thread first and last (make the backend's context
+    // current there, release it). stop_gpu_thread waits for it to finish.
+    void start_gpu_thread(std::function<void()> on_start, std::function<void()> on_stop);
+    void stop_gpu_thread();
+    gpu::GpuThread* gpu_thread() noexcept { return gpu_thread_.get(); }
     hw::CommandProcessor& command_processor() noexcept { return *cp_; }
     hw::PixelEngine& pixel_engine() noexcept { return *pe_; }
     hw::DiscInterface& di() noexcept { return *di_; }
@@ -280,6 +288,7 @@ private:
     std::unique_ptr<gpu::Gpu> gpu_;
     std::unique_ptr<gpu::EfbAccess> efb_access_;
     std::unique_ptr<hw::CommandProcessor> cp_;
+    std::unique_ptr<gpu::GpuThread> gpu_thread_;
     u64 run_slices_{0};
     std::unique_ptr<hw::MmioSplitter> page_0c006_;
     std::unique_ptr<hw::DiscInterface> di_;

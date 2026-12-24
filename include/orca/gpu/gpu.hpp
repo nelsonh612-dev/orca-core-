@@ -40,12 +40,15 @@
 #include "orca/memory/bus.hpp"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace orca::gpu {
+
+class GpuThread;
 
 class Gpu final : public CommandSink {
 public:
@@ -58,7 +61,15 @@ public:
     // Feeds FIFO bytes; incomplete trailing commands are kept for the next call.
     // Returns false once the GPU has stopped (see error()).
     bool feed(std::span<const u8> bytes);
-    bool failed() const noexcept { return failed_; }
+    bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+    // Runs on a GPU thread (gpu_thread.hpp; nullptr = on the caller's thread). Then:
+    // PE tokens and draw done reach the CPU through its mailbox; EFB copies are read
+    // back and written to RAM by the GPU thread (no deferred ranges); the PE statistics
+    // sync and run_on_gpu() wait for the GPU thread.
+    void set_thread(GpuThread* t) noexcept { thread_ = t; }
+    GpuThread* thread() const noexcept { return thread_; }
+    // `fn` on the GPU thread once it has caught up (on this thread without one).
+    void run_on_gpu(const std::function<void()>& fn);
     const std::string& error() const noexcept { return error_; }
     std::size_t pending_bytes() const noexcept { return pending_.size(); }
     u64 cycles() const noexcept { return cycles_; }
@@ -82,7 +93,11 @@ public:
         PixelStats& s = pe_.stats();
         s.tracked = sink == nullptr || sink->attach_stats(&s);
         if (sink != nullptr && s.tracked)
-            pe_.set_stats_sync([this, sink](bool bbox, std::string& e) { return flush_draws(e) && sink->sync_stats(bbox, e); });
+            pe_.set_stats_sync([this, sink](bool bbox, std::string& e) {
+                bool ok = false;
+                run_on_gpu([&] { ok = flush_draws(e) && sink->sync_stats(bbox, e); });
+                return ok;
+            });
         else
             pe_.set_stats_sync(nullptr);
         if (sink == nullptr) set_gpu_copies({});
@@ -219,8 +234,12 @@ private:
     u8 last_unknown_opcode_{0};
     u64 cycles_{0};       // total GPU time
     u64 batch_start_{0};  // cycles_ at the start of the current feed()
-    bool failed_{false};
+    std::atomic<bool> failed_{false};
     std::string error_;
+    GpuThread* thread_{nullptr};
+    // the write stamps of RAM written by an EFB copy on the GPU thread, once the CPU
+    // thread has applied them (Gpu::defer_rows)
+    void restamp(u32 handle, u64 epoch);
 };
 
 } // namespace orca::gpu

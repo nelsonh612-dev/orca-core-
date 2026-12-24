@@ -141,7 +141,35 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     ai_->set_stream_sink([this](std::span<const s16> pcm, u32 divisor, u32 vol) { mixer_->push_stream(pcm, divisor, vol); });
 }
 
-System::~System() = default;
+System::~System() { stop_gpu_thread(); }
+
+void System::start_gpu_thread(std::function<void()> on_start, std::function<void()> on_stop) {
+    if (gpu_thread_) return;
+    gpu_thread_ = std::make_unique<gpu::GpuThread>([this](std::span<const u8> block) { (void)gpu_->feed(block); }, std::move(on_start),
+                                                   std::move(on_stop));
+    gpu::GpuThread* t = gpu_thread_.get();
+    bus_.set_foreign_thread(std::thread::id{}, nullptr);
+    // the GPU thread's id is known once it runs: ask it
+    std::thread::id id;
+    t->call([&] { id = std::this_thread::get_id(); });
+    bus_.set_foreign_thread(id, [t](std::function<void()> f) { t->to_cpu(std::move(f)); });
+    gpu_->set_thread(t);
+    cp_->set_gpu_thread(t);
+}
+
+void System::stop_gpu_thread() {
+    if (!gpu_thread_) return;
+    // what the GPU still owes the CPU (its answers may post more work there)
+    for (int k = 0; k < 4; ++k) {
+        gpu_thread_->wait_idle();
+        gpu_thread_->drain_to_cpu();
+    }
+    gpu_thread_->wait_idle();
+    cp_->set_gpu_thread(nullptr);
+    gpu_->set_thread(nullptr);
+    bus_.set_foreign_thread(std::thread::id{}, nullptr);
+    gpu_thread_.reset(); // joins (on_stop runs there)
+}
 
 void System::hle_boot(u32 entry) {
     ppc::CpuState& s = cpu_->state();
@@ -458,6 +486,7 @@ RunResult System::run(u64 max_cycles) {
     const u64 retired0 = cpu_->instructions_retired();
     const u64 cpi = config_.cycles_per_instruction;
     while (scheduler_.now() < end) {
+        if (gpu_thread_ && gpu_thread_->cpu_pending()) gpu_thread_->drain_to_cpu(); // tokens, copy stamps
         if (dsp_->dsp_failed()) { r.device_stop = true; r.device_error = dsp_->dsp_error(); break; }
         if (cp_->stopped()) { r.device_stop = true; r.device_error = cp_->stop_reason(); break; }
         if (ios_ && ios_->stopped()) { r.device_stop = true; r.device_error = ios_->stop_reason(); break; }

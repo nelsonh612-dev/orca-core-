@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <thread>
 #include <memory>
 #include <span>
 #include <string>
@@ -210,8 +211,21 @@ public:
     // true when a deferred range still covers some byte of [address, address + size)
     bool lazy_covers(u32 address, u32 size) const noexcept;
 
+    // A second host thread (the GPU thread, gpu_thread.hpp) that reads and writes RAM
+    // through dma_read / dma_write / ram_pointer. Its writes copy the bytes and post the
+    // rest of the write (stamps, code invalidation, observers) to the owner thread
+    // through `post`; its accesses do not fill deferred ranges (none are made while a
+    // GPU thread runs). Unset: every access is the owner's.
+    void set_foreign_thread(std::thread::id foreign, std::function<void(std::function<void()>)> post) {
+        foreign_ = foreign;
+        foreign_post_ = std::move(post);
+    }
+    bool foreign() const noexcept { return foreign_post_ && std::this_thread::get_id() == foreign_; }
+
 private:
     std::vector<std::pair<std::size_t, LazyRangeListener>> lazy_range_listeners_;
+    std::thread::id foreign_{};
+    std::function<void(std::function<void()>)> foreign_post_;
     void lazy_range_event(u32 address, u32 size, bool added) {
         for (const auto& [id, f] : lazy_range_listeners_) f(address, size, added);
     }

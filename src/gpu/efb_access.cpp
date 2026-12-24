@@ -32,7 +32,21 @@ Decoded decode(u32 offset) { return {(offset & 0xFFFU) >> 2, (offset >> 12) & 0x
 bool inside(u32 x, u32 y) { return x < sw::kEfbWidth && y < sw::kEfbHeight; }
 } // namespace
 
+// With a GPU thread the access runs there once it has caught up (Dolphin's dual core
+// waits for the GPU on EFB accesses too).
 bool EfbAccess::mmio_read(u32 offset, unsigned size, u64& value) {
+    bool ok = false;
+    gpu_.run_on_gpu([&] { ok = read_on_gpu(offset, size, value); });
+    return ok;
+}
+
+bool EfbAccess::mmio_write(u32 offset, unsigned size, u64 value) {
+    bool ok = false;
+    gpu_.run_on_gpu([&] { ok = write_on_gpu(offset, size, value); });
+    return ok;
+}
+
+bool EfbAccess::read_on_gpu(u32 offset, unsigned size, u64& value) {
     if (size != 4U) return fail("EFB: only 32-bit CPU reads are implemented");
     const Decoded d = decode(offset);
     if (d.zc) return fail("EFB: Z+colour read (address bit 23) is not documented");
@@ -66,7 +80,7 @@ bool EfbAccess::mmio_read(u32 offset, unsigned size, u64& value) {
     return true;
 }
 
-bool EfbAccess::mmio_write(u32 offset, unsigned size, u64 value) {
+bool EfbAccess::write_on_gpu(u32 offset, unsigned size, u64 value) {
     if (size != 4U) return fail("EFB: only 32-bit CPU writes are implemented");
     const Decoded d = decode(offset);
     if (d.zc) return fail("EFB: Z+colour write (address bit 23) is not documented");

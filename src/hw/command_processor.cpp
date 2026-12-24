@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdio>
+#include <vector>
 
 namespace orca::hw {
 
@@ -132,6 +133,7 @@ void CommandProcessor::on_gather_burst() {
 }
 
 void CommandProcessor::run_gpu() {
+    if (thread_ != nullptr) { send_to_gpu_thread(); return; }
     // Dolphin FifoManager::RunGpu (single core): wake the sync event if it sleeps
     if (!syncing_suspended_ || stopped()) return;
     syncing_suspended_ = false;
@@ -149,7 +151,37 @@ void CommandProcessor::sync_gpu_callback(u64 ticks) {
                                [this, next](u64, u64 late) { sync_gpu_callback(static_cast<u64>(next) + late); });
 }
 
+// Dual core: every readable block goes to the GPU thread now (Dolphin's GPU thread
+// reads the FIFO as soon as the distance is not zero).
+void CommandProcessor::send_to_gpu_thread() {
+    std::vector<u8> blocks;
+    while ((ctrl_ & cp::CTRL_READ) != 0U && dist_ != 0U && !at_breakpoint() && !stopped()) {
+        char b[96];
+        if (dist_ < 32U) {
+            std::snprintf(b, sizeof b, "CP: FIFO read-write distance %08X is not a multiple of 32", dist_);
+            fifo_failed_ = true;
+            fifo_error_ = b;
+            break;
+        }
+        const std::size_t at = blocks.size();
+        blocks.resize(at + 32U);
+        if (bus_.dma_read(rp_, std::span<u8>(blocks).subspan(at, 32U)) != mem::BusStatus::Ok) {
+            blocks.resize(at);
+            std::snprintf(b, sizeof b, "CP: FIFO read pointer %08X is outside RAM", rp_);
+            fifo_failed_ = true;
+            fifo_error_ = b;
+            break;
+        }
+        if (rp_ == end_) rp_ = base_; else rp_ += 32U;
+        dist_ -= 32U;
+        ++blocks_run_;
+    }
+    thread_->push_fifo(blocks);
+    update_status_and_interrupt();
+}
+
 long long CommandProcessor::run_gpu_on_cpu(long long ticks) {
+    if (thread_ != nullptr) { send_to_gpu_thread(); return -1; }
     if (running_) return -1; // a GPU command can touch CP registers only through the CPU; guard anyway
     running_ = true;
     const core::HostTimer timer(host_ns_);

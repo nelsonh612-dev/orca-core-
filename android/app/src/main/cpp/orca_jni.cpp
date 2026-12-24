@@ -11,6 +11,7 @@
 
 #ifdef ORCA_HAVE_GLES
 #include "orca/gpu/gles/backend.hpp"
+#include "orca/video/xfb.hpp"
 #include <EGL/egl.h>
 #include <GLES3/gl32.h>
 #endif
@@ -39,6 +40,7 @@
 #include <map>
 #include <vector>
 #include <mutex>
+#include <condition_variable>
 #include <string>
 #include <thread>
 
@@ -89,6 +91,7 @@ struct Session {
     struct AppTime {
         orca::u64 cycles{0}, wall{0}, frame{0}, present{0}, swap{0}, sleep{0}, status{0};
         orca::u64 gpu{0}, gpu_frames{0}; // Mali time between swaps (EXT_disjoint_timer_query)
+        orca::u64 gthread{0}, gwait{0}, gswap{0}; // GPU thread: busy, waited for by the CPU thread, its swaps
     } app_time, app_mark;
     std::mutex window_mutex;
     ANativeWindow* window{nullptr};
@@ -121,6 +124,13 @@ struct Session {
     ANativeWindow* egl_window{nullptr};
     std::unique_ptr<orca::gpu::gles::Backend> backend;
     std::string present_error;
+    // the GPU on its own thread (System::start_gpu_thread): fields are presented there
+    bool gpu_threaded{false};
+    orca::u64 presents_posted{0};
+    std::atomic<orca::u64> presents_done{0};
+    std::mutex present_mutex;
+    std::condition_variable present_cv;
+    std::atomic<orca::u64> gpu_swap_ns{0}, present_wait_ns{0};
 #endif
     explicit Session(orca::frontend::Settings s) : emu(std::move(s)) {}
 };
@@ -268,9 +278,46 @@ void gpu_timer_frame(Session& s) {
     s.gpu_query_next = (k + 1U) % 4U;
 }
 
+// Window surface handling and the swap around `draw` (the picture), for a field of
+// width x height.
+bool present_surface(Session& s, orca::u32 width, orca::u32 height, const std::function<bool(std::string&)>& draw);
+
 bool present_gles(Session& s) {
     const auto& f = s.emu.frame();
     if (f.width == 0) return true;
+    return present_surface(s, f.width, f.height, [&](std::string& error) {
+        bool ok = false;
+        if (f.gpu.valid)
+            ok = s.backend->present_xfb(f.gpu.handle, f.gpu.first_line, f.gpu.line_step, f.width, f.height, 0, true, error);
+        if (!ok && s.emu.frame_rgba())
+            ok = s.backend->present_rgba(s.emu.frame().rgba, f.width, f.height, 0, true, error);
+        return ok;
+    });
+}
+
+// On the GPU thread, after the commands sent before this field: the XFB copy on the
+// GPU when the field shows one (as Dolphin), otherwise the field decoded from RAM.
+void present_on_gpu_thread(Session& s, const orca::hw::XfbField f) {
+    orca::system::System* sys = s.emu.system();
+    if (sys == nullptr || !s.backend || f.width == 0U || f.height == 0U) return;
+    (void)present_surface(s, f.width, f.height, [&](std::string& error) {
+        orca::gpu::Gpu& g = sys->gpu();
+        std::string e;
+        (void)g.flush_draws(e);
+        const orca::gpu::Gpu::GpuField gf = g.gpu_field(f.address, f.width, f.height, f.stride);
+        if (gf.valid && s.backend->xfb_on_gpu(gf.handle) &&
+            s.backend->present_xfb(gf.handle, gf.first_line, gf.line_step, f.width, f.height, 0, true, error))
+            return true;
+        static thread_local std::vector<orca::u8> raw, rgba;
+        raw.resize(static_cast<std::size_t>(f.stride) * f.height);
+        if (sys->bus().dma_read(f.address, raw) != orca::mem::BusStatus::Ok) { error = "XFB outside RAM"; return false; }
+        if (!orca::video::decode_xfb(raw, f.width, f.height, f.stride, rgba)) { error = "XFB rows do not fit the stride"; return false; }
+        return s.backend->present_rgba(rgba, f.width, f.height, 0, true, error);
+    });
+}
+
+bool present_surface(Session& s, orca::u32 width, orca::u32 height, const std::function<bool(std::string&)>& draw) {
+    struct { orca::u32 width, height; } f{width, height};
     std::lock_guard<std::mutex> lock(s.window_mutex);
     if (s.window != s.egl_window) {
         drop_window_surface(s);
@@ -302,11 +349,7 @@ bool present_gles(Session& s) {
     if (static_cast<orca::u32>(sw) != f.width || static_cast<orca::u32>(sh) != f.height)
         ANativeWindow_setBuffersGeometry(s.egl_window, static_cast<int32_t>(f.width), static_cast<int32_t>(f.height), 0);
     std::string error;
-    bool ok = false;
-    if (f.gpu.valid)
-        ok = s.backend->present_xfb(f.gpu.handle, f.gpu.first_line, f.gpu.line_step, f.width, f.height, 0, true, error);
-    if (!ok && s.emu.frame_rgba())
-        ok = s.backend->present_rgba(s.emu.frame().rgba, f.width, f.height, 0, true, error);
+    const bool ok = draw(error);
     if (!ok && error != s.present_error) {
         LOGI("presenting a frame failed: %s", error.c_str());
         s.present_error = error;
@@ -314,13 +357,31 @@ bool present_gles(Session& s) {
     if (s.gpu_query_open) { glEndQuery(kTimeElapsedExt); s.gpu_query_open = false; }
     const auto t_swap = std::chrono::steady_clock::now();
     if (!eglSwapBuffers(s.egl_display, s.egl_window_surface)) drop_window_surface(s);
-    s.app_time.swap += static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_swap).count());
+    const auto swap_ns = static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_swap).count());
+    if (s.gpu_threaded) s.gpu_swap_ns.fetch_add(swap_ns, std::memory_order_relaxed);
+    else s.app_time.swap += swap_ns;
     if (s.egl_window_surface != EGL_NO_SURFACE) gpu_timer_frame(s);
     return true;
 }
 
 void stop_gles(Session& s) {
     s.emu.set_gpu_presenter(nullptr);
+    if (s.gpu_threaded && s.emu.system() != nullptr && s.emu.system()->gpu_thread() != nullptr) {
+        // the context, the backend and the window surface belong to the GPU thread
+        orca::system::System* sys = s.emu.system();
+        sys->gpu_thread()->call([&] {
+            {
+                std::lock_guard<std::mutex> lock(s.window_mutex);
+                drop_window_surface(s);
+            }
+            sys->gpu().set_backend(nullptr, nullptr, nullptr);
+            s.backend.reset();
+        });
+        sys->stop_gpu_thread(); // releases the context there
+        s.gpu_threaded = false;
+        s.emu.set_deferred_present(false);
+        if (s.egl_display != EGL_NO_DISPLAY) eglMakeCurrent(s.egl_display, s.egl_surface, s.egl_surface, s.egl_context);
+    }
     if (s.egl_display != EGL_NO_DISPLAY) {
         std::lock_guard<std::mutex> lock(s.window_mutex);
         drop_window_surface(s);
@@ -451,6 +512,19 @@ void run(Session* s) {
         std::string error;
         if (start_gles(*s, error)) {
             s->renderer = "GLES";
+            if (s->emu.settings().gpu_thread && s->emu.system() != nullptr) {
+                // dual core: the GPU (and the context) on a second thread, on the same fast cores
+                eglMakeCurrent(s->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                s->gpu_threaded = true;
+                s->emu.set_deferred_present(true);
+                s->emu.system()->start_gpu_thread(
+                    [s] {
+                        (void)pin_to_fastest_cores();
+                        eglMakeCurrent(s->egl_display, s->egl_surface, s->egl_surface, s->egl_context);
+                    },
+                    [s] { eglMakeCurrent(s->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); });
+                s->renderer = "GLES, GPU thread";
+            }
         } else {
             LOGI("GLES backend unavailable, using the software renderer: %s", error.c_str());
             stop_gles(*s);
@@ -499,7 +573,25 @@ void run_loop(Session* s) {
             break;
         }
 #ifdef ORCA_HAVE_GLES
-        if (!s->backend || !present_gles(*s)) {
+        if (s->gpu_threaded && s->emu.system() != nullptr && s->emu.system()->gpu_thread() != nullptr) {
+            // the field goes to the GPU thread after this frame's commands; the CPU runs
+            // at most one frame ahead of what the GPU thread has shown
+            const orca::hw::XfbField field = s->emu.frame_field();
+            const orca::u64 n = ++s->presents_posted;
+            s->emu.system()->gpu_thread()->post([s, field, n] {
+                present_on_gpu_thread(*s, field);
+                {
+                    std::lock_guard<std::mutex> lock(s->present_mutex);
+                    s->presents_done.store(n);
+                }
+                s->present_cv.notify_all();
+            });
+            const auto t_wait = clock::now();
+            std::unique_lock<std::mutex> lock(s->present_mutex);
+            s->present_cv.wait(lock, [&] { return s->presents_done.load() + 1U >= n || !s->running; });
+            s->present_wait_ns.fetch_add(static_cast<orca::u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t_wait).count()),
+                                         std::memory_order_relaxed);
+        } else if (!s->backend || !present_gles(*s)) {
             (void)s->emu.frame_rgba();
             blit(*s);
         }
@@ -520,6 +612,13 @@ void run_loop(Session* s) {
             s->app_time.sleep += ns(t_end - t_sleep);
             s->app_time.wall += ns(t_end - t_frame);
             s->app_time.cycles = s->emu.emulated_cycles();
+#ifdef ORCA_HAVE_GLES
+            if (s->gpu_threaded && s->emu.system() != nullptr && s->emu.system()->gpu_thread() != nullptr) {
+                s->app_time.gthread = s->emu.system()->gpu_thread()->busy_ns();
+                s->app_time.gwait = s->present_wait_ns.load(std::memory_order_relaxed);
+                s->app_time.gswap = s->gpu_swap_ns.load(std::memory_order_relaxed);
+            }
+#endif
         }
         const double since = std::chrono::duration<double>(clock::now() - speed_t).count();
         const auto t_status = clock::now();
@@ -589,6 +688,14 @@ void run_loop(Session* s) {
                                   ms(n.sleep, m.sleep), ms(n.status, m.status));
                     s->status += w;
                     s->status += w;
+#ifdef ORCA_HAVE_GLES
+                    if (s->gpu_threaded) {
+                        std::snprintf(w, sizeof w,
+                                      "\nGPU thread ms per emulated s: busy %.0f (of it eglSwapBuffers %.0f); the CPU thread waited for it %.0f",
+                                      ms(n.gthread, m.gthread), ms(n.gswap, m.gswap), ms(n.gwait, m.gwait));
+                        s->status += w;
+                    }
+#endif
                     if (!s->gpu_timer) std::snprintf(w, sizeof w, "\nGPU (Mali) time: no GL_EXT_disjoint_timer_query");
                     else std::snprintf(w, sizeof w, "\nGPU (Mali) time per emulated s: %.0f ms (%.1f ms per presented frame, %llu frames timed)",
                                        ms(n.gpu, m.gpu),

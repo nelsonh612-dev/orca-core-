@@ -893,11 +893,13 @@ TEST_CASE(gpu_texture_tile_walk_matches_texel_addressing) {
 }
 
 #ifdef ORCA_PROGRAMS_DIR
-TEST_CASE(gpu_suite_program_fifo_tokens) {
+// `threaded`: the GPU on its own host thread (System::start_gpu_thread, dual core)
+void gpu_suite_program(bool threaded) {
     std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_suite.dol", std::ios::binary);
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(!file.empty());
     system::System sys({});
+    if (threaded) sys.start_gpu_thread(nullptr, nullptr);
     test::TestPort port;
     port.cpu = &sys.cpu();
     sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
@@ -922,15 +924,23 @@ TEST_CASE(gpu_suite_program_fifo_tokens) {
     CHECK_EQ(L[6], 0x600U);   // PE token + PE finish causes
     CHECK_EQ(L[7], 0U);       // acknowledged
     CHECK_EQ(L[8], 0x0CU);    // read idle + command idle
+    if (threaded) {
+        CHECK(sys.gpu_thread() != nullptr && sys.gpu_thread()->blocks() > 0U);
+        sys.stop_gpu_thread();
+    }
 }
 
-TEST_CASE(gpu_draw_program_to_xfb) {
+TEST_CASE(gpu_suite_program_fifo_tokens) { gpu_suite_program(false); }
+TEST_CASE(gpu_suite_program_fifo_tokens_on_a_gpu_thread) { gpu_suite_program(true); }
+
+void gpu_draw_program(bool threaded) {
     // a PowerPC program draws through the FIFO, copies the EFB to an XFB and sets up the VI;
     // the frame read back through the VI registers is decoded to RGB
     std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_draw.dol", std::ios::binary);
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(!file.empty());
     system::System sys({});
+    if (threaded) sys.start_gpu_thread(nullptr, nullptr);
     test::TestPort port;
     port.cpu = &sys.cpu();
     sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
@@ -946,6 +956,10 @@ TEST_CASE(gpu_draw_program_to_xfb) {
     if (port.log.size() != 2U) return;
     CHECK_EQ(port.log[0], 0x400U); // draw done reached the CPU
     CHECK_EQ(port.log[1], 0x600DU);
+    if (threaded) {
+        CHECK(sys.gpu_thread()->blocks() > 0U);
+        sys.stop_gpu_thread(); // the GPU's state is read below
+    }
     CHECK_EQ(sys.gpu().copies(), 1U);
     const hw::XfbField f = sys.vi().xfb_field(false);
     CHECK_EQ(f.address, 0x00400000U); CHECK_EQ(f.width, 640U); CHECK_EQ(f.stride, 1280U); CHECK_EQ(f.height, 480U);
@@ -963,6 +977,9 @@ TEST_CASE(gpu_draw_program_to_xfb) {
     // the EFB was cleared to dark blue after the copy
     CHECK_EQ(sys.gpu().renderer().efb().color24(200, 100), 0x000040U);
 }
+
+TEST_CASE(gpu_draw_program_to_xfb) { gpu_draw_program(false); }
+TEST_CASE(gpu_draw_program_to_xfb_on_a_gpu_thread) { gpu_draw_program(true); }
 #endif
 
 TEST_MAIN("gpu")

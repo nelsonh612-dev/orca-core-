@@ -45,6 +45,8 @@ struct Settings {
     bool jit_fast_fp{true};
     // JIT fastmem as Dolphin's (system::Config::jit_fastmem)
     bool jit_fastmem{true};
+    // the GPU on its own host thread (dual core; the Android frontend with GLES)
+    bool gpu_thread{true};
     // Dolphin's "Speed Up Disc Transfer Rate" (off by default): disc reads at the
     // drive's buffer rate instead of the seek/rotation model.
     bool fast_disc_speed{false};
@@ -98,12 +100,17 @@ public:
     // PC samples.
     std::string diagnostics();
     const Frame& frame() const noexcept { return frame_; }
+    const Settings& settings() const noexcept { return settings_; }
     // Decodes the field the VI shows now into frame() (run_frame does this at every field).
     bool capture_frame();
     // With a GPU presenter (it tells whether copy `handle` is still on the GPU),
     // capture_frame() leaves a field that is a display copy on the GPU there
     // (frame().gpu) instead of decoding RAM. frame_rgba() decodes it from RAM
     // when the frontend needs the pixels after all.
+    // With the GPU on its own thread the frontend presents each field there: capture
+    // only records which field the VI shows (frame_field()); nothing is decoded here.
+    void set_deferred_present(bool on) noexcept { deferred_present_ = on; }
+    const hw::XfbField& frame_field() const noexcept { return frame_field_; }
     void set_gpu_presenter(std::function<bool(u32 handle)> on_gpu) { gpu_presenter_ = std::move(on_gpu); }
     bool frame_rgba();
     u64 gpu_frames() const noexcept { return gpu_frames_; }
@@ -137,6 +144,7 @@ private:
     std::string game_id_;
     disc::ImageFormat format_{disc::ImageFormat::Raw};
     Frame frame_;
+    bool deferred_present_{false};
     hw::XfbField frame_field_;
     std::function<bool(u32)> gpu_presenter_;
     u64 gpu_frames_{0};

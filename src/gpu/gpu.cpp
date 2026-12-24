@@ -1,6 +1,7 @@
 // Orca Core — GPU command execution. See gpu.hpp.
 #include "orca/gpu/gpu.hpp"
 #include "orca/core/host_timer.hpp"
+#include "orca/gpu/gpu_thread.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -9,15 +10,26 @@
 
 namespace orca::gpu {
 
+void Gpu::run_on_gpu(const std::function<void()>& fn) {
+    if (thread_ != nullptr) thread_->call(fn);
+    else fn();
+}
+
+void Gpu::restamp(u32 handle, u64 epoch) {
+    for (auto& r : gpu_xfbs_)
+        if (r.handle == handle) r.epoch = epoch;
+    if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch);
+}
+
 bool Gpu::feed(std::span<const u8> bytes) {
-    if (failed_) return false;
+    if (failed()) return false;
     pending_.insert(pending_.end(), bytes.begin(), bytes.end());
     batch_start_ = cycles_;
     const ParseResult r = parse_commands(pending_, *this, false);
     pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(r.consumed));
     if (r.error) {
-        failed_ = true;
         error_ = "GPU: " + r.message;
+        failed_.store(true, std::memory_order_release);
         return false;
     }
     return true;
@@ -65,7 +77,9 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
         p->read(p->handle, dst);
     };
     const u64 span = static_cast<u64>(lines - 1U) * stride + row;
-    if (bus_.set_lazy(dest, static_cast<u32>(span), fill, stride == row)) return true;
+    // on a GPU thread the rows are read back now and written by it (below): the
+    // deferred ranges belong to the CPU thread's bus
+    if (thread_ == nullptr && bus_.set_lazy(dest, static_cast<u32>(span), fill, stride == row)) return true;
     // not inside one RAM region: the rows go through the bus now
     std::vector<u8> bytes(static_cast<std::size_t>(span));
     fill(bytes.data());
@@ -78,6 +92,14 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
             error = b;
             return false;
         }
+    }
+    if (thread_ != nullptr) {
+        // the CPU thread stamps these writes (posted by the bus); then the copy's
+        // records take that epoch, so that the copy is still recognised on the GPU
+        thread_->to_cpu([this, handle] {
+            const u64 e = bus_.write_epoch();
+            thread_->post([this, handle, e] { restamp(handle, e); });
+        });
     }
     return true;
 }
@@ -236,7 +258,8 @@ bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
     case bp::SET_DRAW_DONE:
         // Dolphin: only 0x02 in the low byte signals finish; other values are ignored (warning)
         if ((v & 0xFFU) != 0x02U) { ++ignored_draw_done_; return true; }
-        pe_.set_finish(into);
+        if (thread_ != nullptr) thread_->to_cpu([this] { pe_.set_finish(0); });
+        else pe_.set_finish(into);
         return true;
     case bp::CLEAR_BBOX1: case bp::CLEAR_BBOX2: {
         if (!sync_stats_before_cpu_write(true, error)) return false;
@@ -254,8 +277,13 @@ bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
         ++s.epoch;
         return true;
     }
-    case bp::PE_TOKEN: pe_.set_token(static_cast<u16>(v & 0xFFFFU), false, into); return true;
-    case bp::PE_TOKEN_INT: pe_.set_token(static_cast<u16>(v & 0xFFFFU), true, into); return true;
+    case bp::PE_TOKEN: case bp::PE_TOKEN_INT: {
+        const u16 token = static_cast<u16>(v & 0xFFFFU);
+        const bool irq = reg == bp::PE_TOKEN_INT;
+        if (thread_ != nullptr) thread_->to_cpu([this, token, irq] { pe_.set_token(token, irq, 0); });
+        else pe_.set_token(token, irq, into);
+        return true;
+    }
     case bp::TRIGGER_EFB_COPY: {
         if (renderer_.sink() == nullptr) ++paths_.software;
         else if (!gpu_copies_.encode_xfb) ++paths_.no_gpu_copies;

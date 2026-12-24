@@ -42,6 +42,8 @@ public:
     std::string mmio_error() const override { return error_; }
 
 private:
+    bool read_on_gpu(u32 offset, unsigned size, u64& value);
+    bool write_on_gpu(u32 offset, unsigned size, u64 value);
     bool fail(std::string m) { error_ = std::move(m); return false; }
     Gpu& gpu_;
     hw::PixelEngine& pe_;

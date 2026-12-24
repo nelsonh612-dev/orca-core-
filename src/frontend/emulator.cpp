@@ -200,6 +200,16 @@ bool Emulator::capture_frame() {
         capture_failure_ = b;
         return false;
     }
+    if (deferred_present_) {
+        frame_.gpu = {};
+        frame_.rgba.clear();
+        frame_.width = f.width;
+        frame_.height = f.height;
+        frame_field_ = f;
+        ++frame_.number;
+        ++captured_;
+        return true;
+    }
     if (gpu_presenter_) {
         const gpu::Gpu::GpuField g = sys_->gpu().gpu_field(f.address, f.width, f.height, f.stride);
         if (g.valid && gpu_presenter_(g.handle)) {

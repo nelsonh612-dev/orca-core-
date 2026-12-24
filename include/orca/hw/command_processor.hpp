@@ -37,6 +37,7 @@
 #pragma once
 #include "orca/core/scheduler.hpp"
 #include "orca/gpu/gpu.hpp"
+#include "orca/gpu/gpu_thread.hpp"
 #include "orca/hw/processor_interface.hpp"
 #include "orca/memory/bus.hpp"
 
@@ -82,6 +83,9 @@ public:
     u32 read_pointer() const noexcept { return rp_; }
     u32 distance() const noexcept { return dist_; }
     u16 ctrl() const noexcept { return ctrl_; }
+    // FIFO blocks go to a GPU thread (gpu_thread.hpp) as soon as they are readable,
+    // with no GPU time budget (Dolphin's dual-core FIFO); nullptr: single core.
+    void set_gpu_thread(gpu::GpuThread* t) noexcept { thread_ = t; }
     // The FIFO or the GPU hit something it cannot handle.
     bool stopped() const noexcept { return fifo_failed_ || gpu_.failed(); }
     std::string stop_reason() const { return fifo_failed_ ? fifo_error_ : gpu_.error(); }
@@ -94,7 +98,12 @@ private:
     void run_gpu();                       // Dolphin FifoManager::RunGpu
     long long run_gpu_on_cpu(long long ticks); // Dolphin RunGpuOnCpu: next delay, or -1 when idle
     void sync_gpu_callback(u64 ticks);    // Dolphin SyncGPUCallback
-    void sync_for_register_access() { ++register_syncs_; (void)run_gpu_on_cpu(kGpuTimeSlot); }
+    void sync_for_register_access() {
+        ++register_syncs_;
+        (void)run_gpu_on_cpu(kGpuTimeSlot);
+    }
+    void send_to_gpu_thread();
+    gpu::GpuThread* thread_{nullptr};
     void update_status_and_interrupt();
     static constexpr long long kGpuTimeSlot = 1000; // Dolphin GPU_TIME_SLOT_SIZE
     bool fail(std::string msg) { error_ = std::move(msg); return false; }

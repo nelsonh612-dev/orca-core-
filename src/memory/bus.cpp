@@ -193,7 +193,7 @@ BusStatus Bus::write64(u32 a, u64 v) { return write(a, 8, v); }
 
 BusStatus Bus::dma_read(u32 address, std::span<u8> out) {
     const auto size = static_cast<u32>(out.size());
-    if (!lazy_.empty()) lazy_touch(address, size);
+    if (!lazy_.empty() && !foreign()) lazy_touch(address, size);
     if (out.size() > 0xFFFFFFFFULL || !is_ram(address, size)) return BusStatus::Unmapped;
     for (u32 done = 0; done < size;) {
         const u32 a = address + done;
@@ -207,7 +207,8 @@ BusStatus Bus::dma_read(u32 address, std::span<u8> out) {
 
 BusStatus Bus::dma_write(u32 address, std::span<const u8> in) {
     const auto size = static_cast<u32>(in.size());
-    if (!lazy_.empty()) lazy_touch(address, size);
+    const bool foreign_write = foreign();
+    if (!lazy_.empty() && !foreign_write) lazy_touch(address, size);
     if (in.size() > 0xFFFFFFFFULL || !is_ram(address, size)) return BusStatus::Unmapped;
     for (u32 done = 0; done < size;) {
         const u32 a = address + done;
@@ -216,12 +217,14 @@ BusStatus Bus::dma_write(u32 address, std::span<const u8> in) {
         std::memcpy(r->ram.get() + (a - r->base), in.data() + done, chunk);
         done += chunk;
     }
-    if (size != 0U) after_write(address, size, AccessSource::Dma);
+    if (size == 0U) return BusStatus::Ok;
+    if (foreign_write) foreign_post_([this, address, size] { after_write(address, size, AccessSource::Dma); });
+    else after_write(address, size, AccessSource::Dma);
     return BusStatus::Ok;
 }
 
 u8* Bus::ram_pointer(u32 address, u32 size) noexcept {
-    if (!lazy_.empty()) lazy_touch(address, size);
+    if (!lazy_.empty() && !foreign()) lazy_touch(address, size);
     Region* r = region_for(address);
     if (r == nullptr || !r->ram) return nullptr;
     if (static_cast<u64>(address) + size > static_cast<u64>(r->base) + r->size) return nullptr;
