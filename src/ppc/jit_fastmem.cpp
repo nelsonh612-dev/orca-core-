@@ -43,7 +43,7 @@ struct Jit::Fastmem {
     struct Alias {
         u32 address{0}; // guest address of the block's first byte
         u32 block{0};   // index into blocks
-        bool mapped{false};
+        u32 mapped{0};  // bytes mapped from the block's start (the standard prefix; 0 = none)
     };
     std::vector<Alias> aliases;
     // deferred pages (guest physical, 4 KiB), protected in the views
@@ -98,8 +98,8 @@ u8* reserve_view() {
     void* p = ::mmap(nullptr, kViewSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return p == MAP_FAILED ? nullptr : static_cast<u8*>(p);
 }
-bool map_ram_at(u8* at, const mem::Bus::RamBlock& b) {
-    return ::mmap(at, b.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, b.fd, 0) != MAP_FAILED;
+bool map_ram_at(u8* at, const mem::Bus::RamBlock& b, u32 size = 0) {
+    return ::mmap(at, size != 0U ? size : b.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, b.fd, 0) != MAP_FAILED;
 }
 bool unmap_at(u8* at, u32 size) {
     return ::mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
@@ -213,14 +213,19 @@ void Jit::fastmem_check_context() {
         stats_.fastmem_unmapped_ea = 0;
         for (auto& al : fm.aliases) {
             const auto& b = fm.blocks[al.block];
-            bool standard = true;
-            for (u64 off = 0; standard && off < b.size; off += 0x20000U) {
+            // the standard prefix: 128 KiB chunks from the block's start whose translation
+            // is the block's own physical address (a BAT may cover only part of a block, or
+            // send its tail elsewhere: Wii games map EA 0x93800000 to MEM1). The rest of the
+            // alias stays unmapped (faults go to the translation cache).
+            u32 prefix = 0;
+            for (u64 off = 0; off < b.size; off += 0x20000U) {
                 const u32 at = static_cast<u32>(off);
+                bool ok = true;
                 for (const u32 o : {at, std::min<u32>(at + 0x1F000U, b.size - 0x1000U)}) {
                     Translation t;
                     if (!translate_without_page_table(s, al.address + o, AccessType::Read, cpu_.config_.extended_bats, t) ||
                         t.status != TranslateStatus::Ok || t.physical != b.base + o) {
-                        standard = false;
+                        ok = false;
                         if (stats_.fastmem_unmapped_ea == 0U) {
                             stats_.fastmem_unmapped_ea = al.address + o;
                             stats_.fastmem_unmapped_pa = t.status == TranslateStatus::Ok ? t.physical : 0xFFFFFFFFU;
@@ -229,29 +234,32 @@ void Jit::fastmem_check_context() {
                         break;
                     }
                 }
+                if (!ok) break;
+                prefix = static_cast<u32>(std::min<u64>(off + 0x20000U, b.size));
             }
-            if (standard == al.mapped) continue;
+            prefix = static_cast<u32>(prefix / fm.host_page * fm.host_page);
+            if (prefix == al.mapped) continue;
             u8* at = fm.xlat + al.address;
-            if (standard) {
-                if (!map_ram_at(at, b)) continue;
-                al.mapped = true;
-                // deferred pages of the block stay hidden here too
-                for (u32 off = 0; off < b.size; off += 0x1000U) {
-                    const u32 p = (b.base + off) >> 12;
-                    if (p < fm.lazy.size() && fm.lazy[p] != 0U) {
-                        const std::size_t h = (off / fm.host_page) * fm.host_page;
-                        ::mprotect(at + h, fm.host_page, PROT_NONE);
-                    }
-                }
-            } else {
+            if (al.mapped != 0U) {
                 if (!unmap_at(at, b.size)) continue;
-                al.mapped = false;
+                al.mapped = 0;
+            }
+            if (prefix == 0U || !map_ram_at(at, b, prefix)) continue;
+            al.mapped = prefix;
+            // deferred pages of the block stay hidden here too
+            for (u32 off = 0; off < prefix; off += 0x1000U) {
+                const u32 p = (b.base + off) >> 12;
+                if (p < fm.lazy.size() && fm.lazy[p] != 0U) {
+                    const std::size_t h = (off / fm.host_page) * fm.host_page;
+                    ::mprotect(at + h, fm.host_page, PROT_NONE);
+                }
             }
         }
     }
     fastmem_base_ = reinterpret_cast<u64>(fm.xlat);
     stats_.fastmem_aliases = static_cast<u32>(fm.aliases.size());
-    stats_.fastmem_aliases_mapped = static_cast<u32>(std::count_if(fm.aliases.begin(), fm.aliases.end(), [](const Fastmem::Alias& al) { return al.mapped; }));
+    stats_.fastmem_aliases_mapped = static_cast<u32>(std::count_if(fm.aliases.begin(), fm.aliases.end(), [&fm](const Fastmem::Alias& al) { return al.mapped == fm.blocks[al.block].size; }));
+    stats_.fastmem_aliases_partial = static_cast<u32>(std::count_if(fm.aliases.begin(), fm.aliases.end(), [&fm](const Fastmem::Alias& al) { return al.mapped != 0U && al.mapped != fm.blocks[al.block].size; }));
 #endif
 }
 
@@ -277,7 +285,8 @@ void Jit::fastmem_lazy(u32 address, u32 size, bool added) {
         auto apply = [&](u64 from, u64 to, int prot) {
             ::mprotect(fm.real + b.base + from, to - from, prot);
             for (const auto& al : fm.aliases)
-                if (al.mapped && fm.blocks[al.block].base == b.base) ::mprotect(fm.xlat + al.address + from, to - from, prot);
+                if (al.mapped != 0U && fm.blocks[al.block].base == b.base && from < al.mapped)
+                    ::mprotect(fm.xlat + al.address + from, std::min<u64>(to, al.mapped) - from, prot);
         };
         u64 run_start = 0;
         int run_prot = -1;
@@ -331,7 +340,7 @@ bool Jit::fastmem_fault(void* address, void* ucontext) noexcept {
                 const auto& b = fm.blocks[al.block];
                 if (off >= al.address && off < static_cast<u64>(al.address) + b.size) {
                     ram = true;
-                    mapped = al.mapped;
+                    mapped = off - al.address < al.mapped;
                     phys = b.base + (off - al.address);
                     break;
                 }

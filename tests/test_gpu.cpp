@@ -984,12 +984,11 @@ void gpu_draw_program(bool threaded) {
 TEST_CASE(gpu_draw_program_to_xfb) { gpu_draw_program(false); }
 TEST_CASE(gpu_draw_program_to_xfb_on_a_gpu_thread) { gpu_draw_program(true); }
 
-TEST_CASE(gpu_display_copy_on_a_gpu_thread_stays_on_the_gpu_until_read) {
+TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     // With a GPU thread and a backend that encodes display copies on the GPU, the
-    // copy's rows are not read back when the copy happens: the CPU thread's bus gets
-    // a deferred range, and touching it reads the rows on the GPU thread (where the
-    // backend's context lives). Here a fake backend: encode records the plan, read
-    // writes 0x5A into each row and notes its thread.
+    // copy's rows are read back on the GPU thread (where the backend's context lives)
+    // when the copy happens, and reach RAM through the bus. Here a fake backend:
+    // encode records the plan, read writes 0x5A into each row and notes its thread.
     std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_draw.dol", std::ios::binary);
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(!file.empty());
@@ -1023,19 +1022,14 @@ TEST_CASE(gpu_display_copy_on_a_gpu_thread_stays_on_the_gpu_until_read) {
     CHECK(sys.load_executable(file, err));
     const auto r = sys.run(200000000ULL);
     CHECK(r.stop == ppc::StepResult::Halted);
-    sys.gpu_thread()->wait_idle();
-    sys.gpu_thread()->drain_to_cpu();
+    sys.stop_gpu_thread();
     CHECK_EQ(sys.gpu().gpu_xfb_copies(), 1U);
-    CHECK_EQ(reads.load(), 0);              // still on the GPU
-    CHECK(sys.bus().lazy_ranges() > 0U);
-    std::vector<u8> row(plan.width * 2U);
-    CHECK(sys.bus().dma_read(plan.dest, row) == mem::BusStatus::Ok);
     CHECK_EQ(reads.load(), 1);
     CHECK(read_on == gpu_id);
+    std::vector<u8> row(plan.width * 2U);
+    CHECK(sys.bus().dma_read(plan.dest, row) == mem::BusStatus::Ok);
     CHECK(row.front() == 0x5AU && row.back() == 0x5AU);
-    sys.stop_gpu_thread();
-    CHECK_EQ(reads.load(), 1);
-    CHECK_EQ(drops.load(), 0);              // read back: nothing left to drop
+    CHECK_EQ(drops.load(), 0);
 }
 #endif
 

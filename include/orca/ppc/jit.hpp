@@ -128,6 +128,7 @@ public:
         u64 fastmem_deferred{0};  // fastmem loads sent once to the slow path (deferred RAM contents)
         u64 fastmem_transient{0}; // ... sent once: RAM not mapped in the view in this BAT context
         u32 fastmem_aliases{0}, fastmem_aliases_mapped{0}; // BAT aliases of RAM in the translated view
+        u32 fastmem_aliases_partial{0};                    // mapped only up to a non-standard tail
         // the first alias left unmapped at the last context change: an effective address
         // whose translation is not the standard one (physical, ~0 = no translation)
         u32 fastmem_unmapped_ea{0}, fastmem_unmapped_pa{0}, fastmem_unmapped_want{0};

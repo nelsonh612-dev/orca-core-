@@ -806,12 +806,12 @@ std::string Emulator::diagnostics() {
                 const auto& jst = sys_->jit()->stats();
                 std::snprintf(b, sizeof b,
                               "; fastmem %s (%llu loads moved to the translation cache, %llu deferred-RAM detours, %llu unmapped-RAM detours; "
-                              "BAT aliases of RAM mapped %u of %u)",
+                              "BAT aliases of RAM mapped %u of %u, %u in part)",
                               sys_->jit()->fastmem() ? "on" : "off", static_cast<unsigned long long>(jst.fastmem_patches),
                               static_cast<unsigned long long>(jst.fastmem_deferred), static_cast<unsigned long long>(jst.fastmem_transient),
-                              jst.fastmem_aliases_mapped, jst.fastmem_aliases);
+                              jst.fastmem_aliases_mapped, jst.fastmem_aliases, jst.fastmem_aliases_partial);
                 out += b;
-                if (jst.fastmem_aliases_mapped < jst.fastmem_aliases && jst.fastmem_unmapped_ea != 0U) {
+                if (jst.fastmem_aliases_mapped < jst.fastmem_aliases && jst.fastmem_unmapped_ea != 0U) { // first address not mapped
                     if (jst.fastmem_unmapped_pa == 0xFFFFFFFFU)
                         std::snprintf(b, sizeof b, "; unmapped alias: EA %08X has no BAT translation (RAM at %08X)", jst.fastmem_unmapped_ea,
                                       jst.fastmem_unmapped_want);

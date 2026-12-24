@@ -2042,3 +2042,31 @@ TEST_CASE(jit_fastmem_store_across_a_page_boundary_stamps_both_pages) {
     const u8* pb = b.bus.ram_pointer(kData, 0x3000U);
     CHECK(std::memcmp(pa, pb, 0x3000U) == 0);
 }
+
+TEST_CASE(jit_fastmem_maps_the_standard_part_of_an_alias) {
+    if (!jit::host_can_execute()) return;
+    // DBAT0 maps EA 0x80000000 (16 MiB) to physical 0, as usual; DBAT1 maps
+    // 0x81000000 (8 MiB) to physical 0 too instead of 0x01000000 (Wii games send the
+    // top of the MEM2 alias to MEM1 the same way). The view maps the first 16 MiB of
+    // the MEM1 alias: loads there never fault; loads in the tail go through the
+    // translation cache, to the right physical address.
+    auto init = [](Machine& m) {
+        m.code(kCode, {D(15, 4, 0, 0x8001), D(15, 5, 0, 0x8100),
+                       D(32, 6, 4, 0x10), D(32, 7, 5, 0x10), D(36, 6, 4, 0x20), D(36, 7, 5, 0x24),
+                       D(14, 6, 6, 1), B(-0x1C + 4)});
+        m.s().pc = kCode;
+        m.s().msr = MSR_DR;
+        m.s().dbat[0] = BatPair{0x800001FFU, 0x00000002U};
+        m.s().dbat[1] = BatPair{0x810000FFU, 0x00000002U};
+        m.bus.write32(0x00010010U, 0x12345678U);
+        m.bus.write32(0x00000010U, 0x9ABCDEF0U);
+    };
+    g_fastmem = true;
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 600, 60, nothing, &st));
+    g_fastmem = false;
+    CHECK(st.fastmem_aliases_partial >= 1U);
+    // the tail's accesses faulted (or were patched to the probe path); the prefix's did not
+    CHECK(st.fastmem_transient + st.fastmem_patches > 0U);
+    CHECK(st.fastmem_transient + st.fastmem_patches <= 2U * 64U + 2U);
+}

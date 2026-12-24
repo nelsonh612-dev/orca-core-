@@ -72,34 +72,32 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
     const u64 span = static_cast<u64>(lines - 1U) * stride + row;
     const bool dense = stride == row;
     if (thread_ != nullptr) {
-        // With a GPU thread the rows stay on the GPU too (reading every display copy back
-        // at once made the GPU thread wait for the GPU, 30 times a second): the CPU
-        // thread's bus gets the deferred range, and its fill asks the GPU thread for the
-        // rows. The backend's buffer is dropped on the GPU thread as well.
-        GpuThread* gt = thread_;
-        p->drop = [gt, alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) {
-            gt->post([alive, drop, h] { if (*alive) drop(h); });
-        };
-        auto fill = [p, gt, this](u8* dst) {
-            gt->call([&] {
-                if (p->done || !*p->alive) return;
-                p->done = true;
-                const core::HostTimer t(copy_ns_.readback);
-                p->read(p->handle, dst);
-            });
-        };
-        gt->to_cpu([this, gt, handle, dest, stride, row, lines, span, dense, fill] {
-            if (!bus_.set_lazy(dest, static_cast<u32>(span), fill, dense)) {
-                // not inside one RAM region: the rows go through the bus now
-                std::vector<u8> bytes(static_cast<std::size_t>(span));
-                fill(bytes.data());
-                for (u32 y = 0; y < lines; ++y) {
-                    const u32 addr = (dest + y * stride) & phys_mask_;
-                    (void)bus_.dma_write(addr, std::span<const u8>(bytes).subspan(static_cast<std::size_t>(y) * stride, row));
-                }
+        // With a GPU thread the rows are read back now, on the GPU thread, and written
+        // through the bus (it posts the stamps to the CPU thread). Keeping them on the
+        // GPU until the CPU touches them made the CPU thread wait for the GPU thread's
+        // whole queue at each touch: RE0 touches its XFBs and fell from 12-16 % to 5-6 %
+        // (Orca Core 8d0e8e1).
+        p->drop = [alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) { if (*alive) drop(h); };
+        std::vector<u8> bytes(static_cast<std::size_t>(span));
+        if (!p->done && *p->alive) {
+            p->done = true;
+            const core::HostTimer t(copy_ns_.readback);
+            p->read(p->handle, bytes.data());
+        }
+        for (u32 y = 0; y < lines; ++y) {
+            const u32 addr = (dest + y * stride) & phys_mask_;
+            const auto rowspan = std::span<const u8>(bytes).subspan(static_cast<std::size_t>(y) * stride, row);
+            if (bus_.dma_write(addr, rowspan) != mem::BusStatus::Ok) {
+                char b[96];
+                std::snprintf(b, sizeof b, "EFB copy writes %u bytes at %08X outside RAM", row, addr);
+                error = b;
+                return false;
             }
-            // the copy's records take the epoch from after these writes, so that the
-            // copy is still recognised on the GPU
+        }
+        // the CPU thread stamps these writes (posted by the bus); then the copy's
+        // records take that epoch, so that the copy is still recognised on the GPU
+        GpuThread* gt = thread_;
+        gt->to_cpu([this, gt, handle] {
             const u64 e = bus_.write_epoch();
             gt->post([this, handle, e] { restamp(handle, e); });
         });
