@@ -405,6 +405,45 @@ void stop_gles(Session& s) {
 }
 #endif
 
+// A readable name for Jit::op_key (the common instructions; others as op/xo).
+std::string op_name(orca::u32 key) {
+    using orca::ppc::Jit;
+    if (key == Jit::kSampleEntry) return "block-entry";
+    if (key == Jit::kSampleCold) return "slow-paths";
+    if (key == Jit::kSampleUnknown) return "other";
+    static const std::map<orca::u32, const char*> names = {
+        {7U << 16, "mulli"}, {8U << 16, "subfic"}, {10U << 16, "cmpli"}, {11U << 16, "cmpi"}, {12U << 16, "addic"},
+        {13U << 16, "addic."}, {14U << 16, "addi"}, {15U << 16, "addis"}, {16U << 16, "bc"}, {18U << 16, "b"},
+        {(19U << 16) | 16U, "bclr"}, {(19U << 16) | 528U, "bcctr"}, {(19U << 16) | 150U, "isync"}, {(19U << 16) | 50U, "rfi"},
+        {20U << 16, "rlwimi"}, {21U << 16, "rlwinm"}, {23U << 16, "rlwnm"}, {24U << 16, "ori"}, {25U << 16, "oris"},
+        {26U << 16, "xori"}, {28U << 16, "andi."}, {32U << 16, "lwz"}, {33U << 16, "lwzu"}, {34U << 16, "lbz"},
+        {35U << 16, "lbzu"}, {36U << 16, "stw"}, {37U << 16, "stwu"}, {38U << 16, "stb"}, {40U << 16, "lhz"},
+        {42U << 16, "lha"}, {44U << 16, "sth"}, {46U << 16, "lmw"}, {47U << 16, "stmw"}, {48U << 16, "lfs"},
+        {49U << 16, "lfsu"}, {50U << 16, "lfd"}, {52U << 16, "stfs"}, {53U << 16, "stfsu"}, {54U << 16, "stfd"},
+        {56U << 16, "psq_l"}, {57U << 16, "psq_lu"}, {60U << 16, "psq_st"}, {61U << 16, "psq_stu"},
+        {(31U << 16) | 0U, "cmp"}, {(31U << 16) | 32U, "cmpl"}, {(31U << 16) | 266U, "add"}, {(31U << 16) | 40U, "subf"},
+        {(31U << 16) | 444U, "or"}, {(31U << 16) | 28U, "and"}, {(31U << 16) | 316U, "xor"}, {(31U << 16) | 235U, "mullw"},
+        {(31U << 16) | 23U, "lwzx"}, {(31U << 16) | 151U, "stwx"}, {(31U << 16) | 87U, "lbzx"}, {(31U << 16) | 279U, "lhzx"},
+        {(31U << 16) | 339U, "mfspr"}, {(31U << 16) | 467U, "mtspr"}, {(31U << 16) | 24U, "slw"}, {(31U << 16) | 536U, "srw"},
+        {(31U << 16) | 824U, "srawi"}, {(31U << 16) | 954U, "extsb"}, {(31U << 16) | 922U, "extsh"}, {(31U << 16) | 26U, "cntlzw"},
+        {(31U << 16) | 19U, "mfcr"}, {(31U << 16) | 144U, "mtcrf"}, {(31U << 16) | 83U, "mfmsr"}, {(31U << 16) | 146U, "mtmsr"},
+        {(31U << 16) | 86U, "dcbf"}, {(31U << 16) | 1014U, "dcbz"}, {(31U << 16) | 371U, "mftb"}, {(31U << 16) | 104U, "neg"},
+        {(31U << 16) | 491U, "divw"}, {(31U << 16) | 459U, "divwu"}, {(31U << 16) | 75U, "mulhw"}, {(31U << 16) | 11U, "mulhwu"},
+        {(59U << 16) | 18U, "fdivs"}, {(59U << 16) | 20U, "fsubs"}, {(59U << 16) | 21U, "fadds"}, {(59U << 16) | 25U, "fmuls"},
+        {(59U << 16) | 28U, "fmsubs"}, {(59U << 16) | 29U, "fmadds"}, {(59U << 16) | 30U, "fnmsubs"}, {(59U << 16) | 24U, "fres"},
+        {(63U << 16) | 18U, "fdiv"}, {(63U << 16) | 20U, "fsub"}, {(63U << 16) | 21U, "fadd"}, {(63U << 16) | 25U, "fmul"},
+        {(63U << 16) | 29U, "fmadd"}, {(63U << 16) | 72U, "fmr"}, {(63U << 16) | 0U, "fcmpu"}, {(63U << 16) | 12U, "frsp"},
+        {(63U << 16) | 15U, "fctiwz"}, {(63U << 16) | 40U, "fneg"}, {(63U << 16) | 26U, "frsqrte"}, {(63U << 16) | 23U, "fsel"},
+        {(4U << 16) | 21U, "ps_add"}, {(4U << 16) | 20U, "ps_sub"}, {(4U << 16) | 25U, "ps_mul"}, {(4U << 16) | 29U, "ps_madd"},
+        {(4U << 16) | 10U, "ps_sum0"}, {(4U << 16) | 11U, "ps_sum1"}, {(4U << 16) | 12U, "ps_muls0"}, {(4U << 16) | 13U, "ps_muls1"},
+        {(4U << 16) | 14U, "ps_madds0"}, {(4U << 16) | 15U, "ps_madds1"}, {(4U << 16) | 16U, "ps_merge"}, {(4U << 16) | 8U, "ps_mr/neg"},
+    };
+    if (const auto it = names.find(key); it != names.end()) return it->second;
+    char b[24];
+    std::snprintf(b, sizeof b, "%u/%u", key >> 16, key & 0xFFFFU);
+    return b;
+}
+
 std::string profile_report(Session& s) {
     static unsigned tail = 0;
     const unsigned head = g_prof_head.load(std::memory_order_relaxed);
@@ -412,6 +451,7 @@ std::string profile_report(Session& s) {
     if (n > kProfRing) { tail = head - kProfRing; n = kProfRing; }
     std::map<std::string, unsigned> where;
     std::map<orca::u32, unsigned> blocks;
+    std::vector<const void*> jit_pcs;
     unsigned jit = 0;
     const orca::ppc::Jit* j = s.emu.system() != nullptr ? s.emu.system()->jit() : nullptr;
     // one sorted copy of the block starts for all samples (a search per sample)
@@ -425,6 +465,7 @@ std::string profile_report(Session& s) {
             auto it = std::upper_bound(starts.begin(), starts.end(), p,
                                        [](const void* a, const std::pair<const void*, orca::u32>& e) { return std::less<const void*>()(a, e.first); });
             ++blocks[it == starts.begin() ? 0U : std::prev(it)->second];
+            jit_pcs.push_back(p);
             continue;
         }
         Dl_info info{};
@@ -463,6 +504,25 @@ std::string profile_report(Session& s) {
     for (std::size_t k = 0; k < tb.size() && k < 5U; ++k) {
         std::snprintf(b, sizeof b, " %08X:%.0f%%", tb[k].second, 100.0 * tb[k].first / n);
         out += b;
+    }
+    // translated code by the guest instruction it runs (Jit::classify_samples)
+    if (j != nullptr && !jit_pcs.empty()) {
+        std::vector<orca::u32> keys;
+        j->classify_samples(jit_pcs, keys);
+        // cumulative over the session (a report has only ~100 samples)
+        static std::map<std::string, unsigned> by_op;
+        static unsigned total = 0;
+        for (orca::u32 k : keys) ++by_op[op_name(k)];
+        total += static_cast<unsigned>(keys.size());
+        std::vector<std::pair<unsigned, std::string>> ops;
+        for (const auto& [name, c] : by_op) ops.emplace_back(c, name);
+        std::sort(ops.rbegin(), ops.rend());
+        std::snprintf(b, sizeof b, "\ntranslated code by guest instruction (%u samples so far):", total);
+        out += b;
+        for (std::size_t k = 0; k < ops.size() && k < 16U; ++k) {
+            std::snprintf(b, sizeof b, " %s %.1f%%", ops[k].second.c_str(), 100.0 * ops[k].first / total);
+            out += b;
+        }
     }
     std::vector<std::pair<unsigned, std::string>> tw;
     for (const auto& [name, c] : where) tw.emplace_back(c, name);

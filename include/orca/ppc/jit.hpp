@@ -170,6 +170,11 @@ public:
     // (host code start, guest address) of every block, sorted by host address:
     // the profiler looks up many samples against one copy
     std::vector<std::pair<const void*, u32>> block_starts() const;
+    // Host PCs inside translated code by what they run: op_key() of the guest
+    // instruction, or kSampleEntry (block entry before the first instruction),
+    // kSampleCold (slow paths after the epilogue), kSampleUnknown.
+    static constexpr u32 kSampleEntry = 0xFFFFFFF0U, kSampleCold = 0xFFFFFFF1U, kSampleUnknown = 0xFFFFFFF2U;
+    void classify_samples(const std::vector<const void*>& pcs, std::vector<u32>& keys) const;
     const jit::CodeBuffer* code_buffer() const noexcept { return code_.get(); }
 
 private:
@@ -182,6 +187,10 @@ private:
         // caller before entering it again, so the System can skip the wait
         bool busy_wait{false};
         std::vector<const u32*> incoming;     // link sites that jump here
+        // profile: the word where each guest instruction's code starts, and where the
+        // cold code (moved after the epilogue) starts (words().size() without any)
+        std::vector<u32> insn_words;
+        u32 hot_words{0}, words{0};
     };
     struct Compiler;
     friend struct Compiler;
@@ -200,7 +209,8 @@ private:
     void unlink_incoming(Block* b);
     Block* lookup_or_compile(u32 pc, u32 pa, std::string& error);
     bool compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::string& error, u32* linked_offset = nullptr,
-                 std::vector<u32>* sites = nullptr, std::vector<std::pair<u32, u32>>* fastmem_sites = nullptr);
+                 std::vector<u32>* sites = nullptr, std::vector<std::pair<u32, u32>>* fastmem_sites = nullptr,
+                 std::vector<u32>* insn_words = nullptr, u32* hot_words = nullptr);
     // fastmem (jit_fastmem.cpp)
     struct Fastmem;
     Fastmem* fm_{nullptr}; // owned (fastmem_release)

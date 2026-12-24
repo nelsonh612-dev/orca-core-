@@ -2080,3 +2080,41 @@ TEST_CASE(jit_fastmem_maps_the_standard_part_of_an_alias) {
     CHECK_EQ(sp.fastmem_patches, 0U);
     CHECK_EQ(sp.tlb_fill_calls, 0U);
 }
+
+TEST_CASE(jit_profile_samples_name_the_guest_instruction) {
+    if (!jit::host_can_execute()) return;
+    // every word of a translated block classifies as its entry, one of the block's
+    // guest instructions (op_key), or its slow paths after the epilogue
+    Machine m(kCode);
+    m.code(kCode, {D(32, 3, 28, 0), D(14, 3, 3, 1), D(36, 3, 28, 0), B(-0xC)});
+    m.s().pc = kCode;
+    m.s().gpr[28] = kData;
+    Jit j(*m.cpu, m.bus);
+    CHECK(j.set_fastmem(true));
+    (void)run_jit(j, 40);
+    const auto starts = j.block_starts();
+    CHECK(!starts.empty());
+    if (starts.empty()) return;
+    const u32* code = static_cast<const u32*>(starts.front().first);
+    std::vector<const void*> pcs;
+    for (u32 k = 0; k < 400U && j.in_code(code + k); ++k) pcs.push_back(code + k);
+    std::vector<u32> keys;
+    j.classify_samples(pcs, keys);
+    CHECK_EQ(keys.size(), pcs.size());
+    unsigned entry = 0, lwz = 0, addi = 0, stw = 0, b = 0, cold = 0, other = 0;
+    bool past_block = false;
+    for (u32 k : keys) {
+        if (k == Jit::kSampleEntry) ++entry;
+        else if (k == Jit::kSampleCold) ++cold;
+        else if (k == (32U << 16)) ++lwz;
+        else if (k == (14U << 16)) ++addi;
+        else if (k == (36U << 16)) ++stw;
+        else if (k == (18U << 16)) ++b;
+        else if (k == Jit::kSampleUnknown) past_block = true;
+        else ++other;
+    }
+    CHECK(entry > 0U && lwz > 0U && addi > 0U && stw > 0U && b > 0U);
+    CHECK(cold > 0U);          // the fastmem probe paths moved after the epilogue
+    CHECK_EQ(other, 0U);
+    (void)past_block;
+}
