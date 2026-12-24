@@ -351,7 +351,8 @@ bool Gpu::on_primitive(Primitive prim, u8 vat, u16 count, u32 vertex_size, std::
     for (unsigned i = 0; i < 8; ++i)
         scale[i] = {static_cast<float>((bp_.reg(static_cast<u8>(bp::SU_SSIZE + 2U * i)) & 0xFFFFU) + 1U),
                     static_cast<float>((bp_.reg(static_cast<u8>(bp::SU_TSIZE + 2U * i)) & 0xFFFFU) + 1U)};
-    std::vector<sw::OutputVertex> out;
+    std::vector<sw::OutputVertex>& out = prim_vertices_; // kept between primitives: no allocation per draw
+    out.clear();
     out.reserve(count);
     for (u32 i = 0; i < count; ++i) {
         sw::InputVertex in;

@@ -14,6 +14,7 @@
 #include "orca/core/bits.hpp"
 
 #include <array>
+#include <bit>
 #include <span>
 #include <string>
 
@@ -33,7 +34,7 @@ public:
     // Writes the big-endian words of an XF load at `address`.
     bool load(u32 address, std::span<const u8> words_be, std::string& error);
     u32 word(u32 address) const { return address < xf::REGISTERS_END ? mem_[address] : 0U; }
-    float as_float(u32 address) const;
+    float as_float(u32 address) const { return std::bit_cast<float>(word(address)); } // inline: per vertex, per matrix element
     void reset() { mem_.fill(0); }
     // Loads that started past, or ran past, the XF address space (Dolphin warnings).
     u64 out_of_range_loads() const noexcept { return out_of_range_loads_; }

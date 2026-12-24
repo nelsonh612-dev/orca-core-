@@ -42,8 +42,14 @@ int iround(float x) {
 // The software rasterizer's slope context and attribute slopes (sw/renderer.cpp SlopeCtx /
 // Slope) for the scissor offset (xo, yo), written as 35 vec4: context, then (dfdx, dfdy, f0, 0)
 // for z, 1/w, colour 0 RGBA, colour 1 RGBA and tex * (1/w) for 8 x STQ.
+// `ntex`: texture coordinates the shader reads (GENMODE); the others stay zero.
+// Written in place (35 * 4 floats appended): the initializer-list inserts used before
+// cost ~6 % of the emulation thread in GBIE08.
 void triangle_slopes(const sw::ScreenVertex& v0, const sw::ScreenVertex& v1, const sw::ScreenVertex& v2, s32 xo, s32 yo,
-                     std::vector<float>& out) {
+                     unsigned ntex, std::vector<float>& vec) {
+    const std::size_t at = vec.size();
+    vec.resize(at + kTexelsPerTriangle * 4U, 0.0f);
+    float* out = vec.data() + at;
     const s32 X1 = iround(16.0f * (v0.screen[0] - static_cast<float>(xo))) - 9;
     const s32 Y1 = iround(16.0f * (v0.screen[1] - static_cast<float>(yo))) - 9;
     const s32 x0 = (X1 + 0xF) >> 4, y0 = (Y1 + 0xF) >> 4;
@@ -51,20 +57,22 @@ void triangle_slopes(const sw::ScreenVertex& v0, const sw::ScreenVertex& v1, con
     const float yoff = (static_cast<float>(y0) - (v0.screen[1] - static_cast<float>(yo))) + 0.495f;
     const float dx10 = v1.screen[0] - v0.screen[0], dx20 = v2.screen[0] - v0.screen[0];
     const float dy10 = v1.screen[1] - v0.screen[1], dy20 = v2.screen[1] - v0.screen[1];
-    out.insert(out.end(), {xoff, yoff, static_cast<float>(x0), static_cast<float>(y0)});
+    out[0] = xoff; out[1] = yoff; out[2] = static_cast<float>(x0); out[3] = static_cast<float>(y0);
+    out += 4;
     auto slope = [&](float a, float b, float c) {
         const float d20 = c - a, d10 = b - a;
         const float A = d20 * dy10 - d10 * dy20;
         const float B = dx20 * d10 - dx10 * d20;
         const float C = dx20 * dy10 - dx10 * dy20;
-        out.insert(out.end(), {A / C, B / C, a, 0.0f});
+        out[0] = A / C; out[1] = B / C; out[2] = a; out[3] = 0.0f;
+        out += 4;
     };
     slope(v0.screen[2], v1.screen[2], v2.screen[2]);
     const float w[3] = {1.0f / v0.clip[3], 1.0f / v1.clip[3], 1.0f / v2.clip[3]};
     slope(w[0], w[1], w[2]);
     for (unsigned i = 0; i < 2; ++i)
         for (unsigned c = 0; c < 4; ++c) slope(v0.color[i][c], v1.color[i][c], v2.color[i][c]);
-    for (unsigned i = 0; i < 8; ++i)
+    for (unsigned i = 0; i < 8 && i < ntex; ++i)
         for (unsigned c = 0; c < 3; ++c) slope(v0.tex[i][c] * w[0], v1.tex[i][c] * w[1], v2.tex[i][c] * w[2]);
 }
 
@@ -1524,9 +1532,12 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         } else {
             verts_.reserve(tris_.size() * 6U);
             slopes_.reserve(tris_.size() * kTexelsPerTriangle * 4U);
+            const unsigned ntex = bits(bp.reg(bp::GENMODE), 0, 4);
+            verts_.resize(tris_.size() * 6U);
+            float* vp = verts_.data();
             for (const auto& t : tris_) {
-                for (const sw::ScreenVertex& v : t) verts_.insert(verts_.end(), {v.screen[0], v.screen[1]});
-                triangle_slopes(t[0], t[1], t[2], ox, oy, slopes_);
+                for (const sw::ScreenVertex& v : t) { vp[0] = v.screen[0]; vp[1] = v.screen[1]; vp += 2; }
+                triangle_slopes(t[0], t[1], t[2], ox, oy, ntex, slopes_);
             }
             glBindBuffer(GL_TEXTURE_BUFFER, g.tri_buf);
             const auto sb = static_cast<GLsizeiptr>(slopes_.size() * sizeof(float));

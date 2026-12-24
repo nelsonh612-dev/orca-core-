@@ -251,17 +251,31 @@ void Jit::fastmem_lazy(u32 address, u32 size, bool added) {
     for (const auto& b : fm.blocks) {
         const u64 lo = std::max<u64>(address, b.base), hi = std::min<u64>(static_cast<u64>(address) + size, static_cast<u64>(b.base) + b.size);
         if (lo >= hi) continue;
-        for (u64 h = (lo - b.base) / hp * hp; h < hi - b.base; h += hp) {
+        // runs of host pages with the same protection: one mprotect per run and view
+        // (an EFB copy covers ~150 pages; one call per page showed in the profile)
+        auto apply = [&](u64 from, u64 to, int prot) {
+            ::mprotect(fm.real + b.base + from, to - from, prot);
+            for (const auto& al : fm.aliases)
+                if (al.mapped && fm.blocks[al.block].base == b.base) ::mprotect(fm.xlat + al.address + from, to - from, prot);
+        };
+        u64 run_start = 0;
+        int run_prot = -1;
+        const u64 end = hi - b.base;
+        u64 h = (lo - b.base) / hp * hp;
+        for (; h < end; h += hp) {
             bool hidden = false;
             for (u64 g = h; g < h + hp; g += 0x1000U) {
                 const u64 p = (b.base + g) >> 12;
                 if (p < fm.lazy.size() && fm.lazy[p] != 0U) { hidden = true; break; }
             }
             const int prot = hidden ? PROT_NONE : PROT_READ;
-            ::mprotect(fm.real + b.base + h, hp, prot);
-            for (const auto& al : fm.aliases)
-                if (al.mapped && fm.blocks[al.block].base == b.base) ::mprotect(fm.xlat + al.address + h, hp, prot);
+            if (prot != run_prot) {
+                if (run_prot >= 0) apply(run_start, h, run_prot);
+                run_start = h;
+                run_prot = prot;
+            }
         }
+        if (run_prot >= 0) apply(run_start, h, run_prot);
     }
 #else
     (void)address; (void)size; (void)added;

@@ -20,6 +20,4 @@ bool XfMemory::load(u32 address, std::span<const u8> words_be, std::string& erro
     return true;
 }
 
-float XfMemory::as_float(u32 address) const { return std::bit_cast<float>(word(address)); }
-
 } // namespace orca::gpu
