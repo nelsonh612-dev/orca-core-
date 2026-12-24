@@ -1081,9 +1081,9 @@ TEST_CASE(jit_fastmem_loads_through_the_standard_bat_view) {
 TEST_CASE(jit_fastmem_detours_while_the_bats_do_not_map_all_of_ram) {
     if (!jit::host_can_execute()) return;
     // DBAT0 maps only 128 KiB of RAM at 0x80000000 (as while an OS sets its BATs up):
-    // the alias is not shown, the load faults and takes the translation cache that
-    // time, without being moved there for good; with the whole of RAM mapped (32 MiB
-    // BAT) the same load reads the view
+    // the view shows those 128 KiB of the alias (its standard prefix) and the load
+    // there reads it without a fault. With the whole of RAM mapped (32 MiB BAT) the
+    // alias is shown whole. (Faults in an unmapped tail: the next test.)
     Machine m(kCode);
     m.code(kCode, {D(15, 4, 0, 0x8001), D(32, 3, 4, 0x80), B(-4)});
     m.bus.write32(kData + 0x80, 0x5A5A1234U);
@@ -1094,9 +1094,10 @@ TEST_CASE(jit_fastmem_detours_while_the_bats_do_not_map_all_of_ram) {
     CHECK(j.set_fastmem(true));
     (void)run_jit(j, 30);
     CHECK_EQ(m.s().gpr[3], 0x5A5A1234U);
-    CHECK(j.stats().fastmem_transient >= 1U);
+    CHECK_EQ(j.stats().fastmem_transient, 0U);
     CHECK_EQ(j.stats().fastmem_patches, 0U);
     CHECK_EQ(j.stats().fastmem_aliases_mapped, 0U);
+    CHECK(j.stats().fastmem_aliases_partial >= 1U);
     m.s().dbat[0] = BatPair{0x800003FFU, 0x00000002U}; // 32 MiB
     const u64 transient = j.stats().fastmem_transient, fills = j.stats().tlb_fill_calls;
     m.bus.write32(kData + 0x80, 0x0BADF00DU);
@@ -2064,9 +2065,18 @@ TEST_CASE(jit_fastmem_maps_the_standard_part_of_an_alias) {
     g_fastmem = true;
     Jit::Stats st{};
     CHECK(lockstep_same(init, 600, 60, nothing, &st));
-    g_fastmem = false;
     CHECK(st.fastmem_aliases_partial >= 1U);
-    // the tail's accesses faulted (or were patched to the probe path); the prefix's did not
-    CHECK(st.fastmem_transient + st.fastmem_patches > 0U);
-    CHECK(st.fastmem_transient + st.fastmem_patches <= 2U * 64U + 2U);
+    CHECK(st.fastmem_transient + st.fastmem_patches > 0U); // the tail's accesses
+    // only the prefix: no fault at all
+    auto prefix_only = [&](Machine& m) {
+        init(m);
+        m.code(kCode, {D(15, 4, 0, 0x8001), D(32, 6, 4, 0x10), D(36, 6, 4, 0x20), D(14, 6, 6, 1), B(-0xC)});
+    };
+    Jit::Stats sp{};
+    CHECK(lockstep_same(prefix_only, 600, 60, nothing, &sp));
+    g_fastmem = false;
+    CHECK(sp.fastmem_aliases_partial >= 1U);
+    CHECK_EQ(sp.fastmem_transient, 0U);
+    CHECK_EQ(sp.fastmem_patches, 0U);
+    CHECK_EQ(sp.tlb_fill_calls, 0U);
 }
