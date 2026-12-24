@@ -810,6 +810,17 @@ std::string Emulator::diagnostics() {
                               sys_->jit()->fastmem() ? "on" : "off", static_cast<unsigned long long>(jst.fastmem_patches),
                               static_cast<unsigned long long>(jst.fastmem_deferred), static_cast<unsigned long long>(jst.fastmem_transient),
                               jst.fastmem_aliases_mapped, jst.fastmem_aliases);
+                out += b;
+                if (jst.fastmem_aliases_mapped < jst.fastmem_aliases && jst.fastmem_unmapped_ea != 0U) {
+                    if (jst.fastmem_unmapped_pa == 0xFFFFFFFFU)
+                        std::snprintf(b, sizeof b, "; unmapped alias: EA %08X has no BAT translation (RAM at %08X)", jst.fastmem_unmapped_ea,
+                                      jst.fastmem_unmapped_want);
+                    else
+                        std::snprintf(b, sizeof b, "; unmapped alias: EA %08X -> %08X, not %08X", jst.fastmem_unmapped_ea,
+                                      jst.fastmem_unmapped_pa, jst.fastmem_unmapped_want);
+                } else {
+                    b[0] = '\0';
+                }
             } else {
                 std::snprintf(b, sizeof b, "\nCPU interpreter only (JIT off or unavailable): %.0f slices", per(now.slices - host_mark_.slices));
             }

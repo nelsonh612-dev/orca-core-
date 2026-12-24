@@ -210,6 +210,7 @@ void Jit::fastmem_check_context() {
         fm.dbat = s.dbat;
         fm.hid4 = hid4;
         fm.pr = pr;
+        stats_.fastmem_unmapped_ea = 0;
         for (auto& al : fm.aliases) {
             const auto& b = fm.blocks[al.block];
             bool standard = true;
@@ -220,6 +221,11 @@ void Jit::fastmem_check_context() {
                     if (!translate_without_page_table(s, al.address + o, AccessType::Read, cpu_.config_.extended_bats, t) ||
                         t.status != TranslateStatus::Ok || t.physical != b.base + o) {
                         standard = false;
+                        if (stats_.fastmem_unmapped_ea == 0U) {
+                            stats_.fastmem_unmapped_ea = al.address + o;
+                            stats_.fastmem_unmapped_pa = t.status == TranslateStatus::Ok ? t.physical : 0xFFFFFFFFU;
+                            stats_.fastmem_unmapped_want = b.base + o;
+                        }
                         break;
                     }
                 }
