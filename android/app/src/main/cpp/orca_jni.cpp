@@ -411,6 +411,7 @@ std::string op_name(orca::u32 key) {
     if (key == Jit::kSampleEntry) return "block-entry";
     if (key == Jit::kSampleCold) return "slow-paths";
     if (key == Jit::kSampleUnknown) return "other";
+    if ((key & Jit::kSampleColdFlag) != 0U && key < Jit::kSampleEntry) return "slow:" + op_name(key & ~Jit::kSampleColdFlag);
     static const std::map<orca::u32, const char*> names = {
         {7U << 16, "mulli"}, {8U << 16, "subfic"}, {10U << 16, "cmpli"}, {11U << 16, "cmpi"}, {12U << 16, "addic"},
         {13U << 16, "addic."}, {14U << 16, "addi"}, {15U << 16, "addis"}, {16U << 16, "bc"}, {18U << 16, "b"},
@@ -519,7 +520,7 @@ std::string profile_report(Session& s) {
         std::sort(ops.rbegin(), ops.rend());
         std::snprintf(b, sizeof b, "\ntranslated code by guest instruction (%u samples so far):", total);
         out += b;
-        for (std::size_t k = 0; k < ops.size() && k < 16U; ++k) {
+        for (std::size_t k = 0; k < ops.size() && k < 20U; ++k) {
             std::snprintf(b, sizeof b, " %s %.1f%%", ops[k].second.c_str(), 100.0 * ops[k].first / total);
             out += b;
         }

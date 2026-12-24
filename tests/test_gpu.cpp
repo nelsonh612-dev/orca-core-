@@ -987,7 +987,8 @@ TEST_CASE(gpu_draw_program_to_xfb_on_a_gpu_thread) { gpu_draw_program(true); }
 TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     // With a GPU thread and a backend that encodes display copies on the GPU, the
     // copy's rows are read back on the GPU thread (where the backend's context lives)
-    // when the copy happens, and reach RAM through the bus. Here a fake backend:
+    // once the backend says the read-back finished (never waiting for it), and reach
+    // RAM through the bus. Here a fake backend:
     // encode records the plan, read writes 0x5A into each row and notes its thread.
     std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_draw.dol", std::ios::binary);
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1012,6 +1013,9 @@ TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     };
     copies.drop_xfb = [&](u32) { ++drops; };
     copies.clear = [](const sw::CopyArea&, const sw::ClearPlan&, std::string&) { return true; };
+    // the read-back is "not finished" until the test says so: the rows wait
+    std::atomic<bool> ready{false};
+    copies.ready_xfb = [&](u32) { return ready.load(); };
     sys.gpu().set_gpu_copies(copies);
     sys.start_gpu_thread(nullptr, nullptr);
     sys.gpu_thread()->call([&] { gpu_id = std::this_thread::get_id(); });
@@ -1022,7 +1026,10 @@ TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     CHECK(sys.load_executable(file, err));
     const auto r = sys.run(200000000ULL);
     CHECK(r.stop == ppc::StepResult::Halted);
-    sys.stop_gpu_thread();
+    sys.gpu_thread()->wait_idle();
+    CHECK_EQ(reads.load(), 0);   // not ready: not read, the GPU thread did not wait
+    ready = true;
+    sys.stop_gpu_thread();       // reads what is still on its way
     CHECK_EQ(sys.gpu().gpu_xfb_copies(), 1U);
     CHECK_EQ(reads.load(), 1);
     CHECK(read_on == gpu_id);

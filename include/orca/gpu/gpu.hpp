@@ -39,6 +39,7 @@
 #include "orca/hw/pixel_engine.hpp"
 #include "orca/memory/bus.hpp"
 
+#include <deque>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -117,6 +118,9 @@ public:
         std::function<bool(const sw::TexCopyPlan&, u32&, std::string&)> encode_texture; // optional
         // optional: the copy's rows are in RAM (deferred) as of this bus write epoch
         std::function<void(u32, u64)> placed;
+        // optional: true once the copy's read-back finished on the GPU (read_xfb would not
+        // wait); with a GPU thread the rows are written to RAM only then
+        std::function<bool(u32)> ready_xfb;
     };
     void set_gpu_copies(GpuCopies copies);
     // Copies done by GpuCopies, and the ones with a GpuCopies that took the CPU path.
@@ -243,6 +247,13 @@ private:
     // the write stamps of RAM written by an EFB copy on the GPU thread, once the CPU
     // thread has applied them (Gpu::defer_rows)
     void restamp(u32 handle, u64 epoch);
+    // With a GPU thread: copies whose rows go to RAM once their read-back is done (in
+    // order), checked at each FIFO block; `all` waits for every one (stopping).
+    struct PendingRows { u32 handle; std::function<void()> complete; };
+    std::deque<PendingRows> pending_rows_;
+public:
+    void poll_readbacks(bool all);
+private:
 };
 
 } // namespace orca::gpu

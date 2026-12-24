@@ -99,6 +99,7 @@ public:
     // rows at dst + y * plan.stride; drop_xfb() discards them.
     bool encode_xfb(const sw::XfbPlan& plan, u32& handle, std::string& error);
     void read_xfb(u32 handle, u8* dst);
+    bool xfb_ready(u32 handle); // read-back finished (read_xfb would not wait); unknown handle: true
     void drop_xfb(u32 handle);
     // Whole-value clear of the EFB area on the GPU (sw::clear_plan).
     bool clear_efb(const sw::CopyArea& area, const sw::ClearPlan& clear, std::string& error);
@@ -220,7 +221,8 @@ inline Gpu::GpuCopies gpu_copies(Backend& backend) {
         [b](u32 h) { b->drop_xfb(h); },
         [b](const sw::CopyArea& a, const sw::ClearPlan& c, std::string& e) { return b->clear_efb(a, c, e); },
         [b](const sw::TexCopyPlan& p, u32& h, std::string& e) { return b->encode_texture_copy(p, h, e); },
-        [b](u32 h, u64 epoch) { b->copy_placed(h, epoch); }};
+        [b](u32 h, u64 epoch) { b->copy_placed(h, epoch); },
+        [b](u32 h) { return b->xfb_ready(h); }};
 }
 
 } // namespace orca::gpu::gles

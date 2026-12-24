@@ -159,6 +159,8 @@ void System::start_gpu_thread(std::function<void()> on_start, std::function<void
 
 void System::stop_gpu_thread() {
     if (!gpu_thread_) return;
+    gpu_thread_->wait_idle();
+    gpu_thread_->call([this] { gpu_->poll_readbacks(true); }); // copies still on their way to RAM
     // what the GPU still owes the CPU (its answers may post more work there)
     for (int k = 0; k < 4; ++k) {
         gpu_thread_->wait_idle();

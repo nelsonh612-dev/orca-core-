@@ -21,8 +21,20 @@ void Gpu::restamp(u32 handle, u64 epoch) {
     if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch);
 }
 
+void Gpu::poll_readbacks(bool all) {
+    // more than a few frames of copies behind: wait for the oldest (bounded memory)
+    while (!pending_rows_.empty()) {
+        PendingRows& r = pending_rows_.front();
+        if (!all && pending_rows_.size() <= 32U && gpu_copies_.ready_xfb && !gpu_copies_.ready_xfb(r.handle)) break;
+        auto f = std::move(r.complete);
+        pending_rows_.pop_front();
+        f();
+    }
+}
+
 bool Gpu::feed(std::span<const u8> bytes) {
     if (failed()) return false;
+    if (!pending_rows_.empty()) poll_readbacks(false);
     pending_.insert(pending_.end(), bytes.begin(), bytes.end());
     batch_start_ = cycles_;
     const ParseResult r = parse_commands(pending_, *this, false);
@@ -37,6 +49,7 @@ bool Gpu::feed(std::span<const u8> bytes) {
 
 void Gpu::set_gpu_copies(GpuCopies copies) {
     // ranges encoded by the previous ones are read back while those still exist
+    poll_readbacks(true);
     bus_.materialize_all();
     *gpu_copies_alive_ = false;
     gpu_copies_alive_ = std::make_shared<bool>(true);
@@ -72,35 +85,34 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
     const u64 span = static_cast<u64>(lines - 1U) * stride + row;
     const bool dense = stride == row;
     if (thread_ != nullptr) {
-        // With a GPU thread the rows are read back now, on the GPU thread, and written
-        // through the bus (it posts the stamps to the CPU thread). Keeping them on the
-        // GPU until the CPU touches them made the CPU thread wait for the GPU thread's
-        // whole queue at each touch: RE0 touches its XFBs and fell from 12-16 % to 5-6 %
-        // (Orca Core 8d0e8e1).
+        // With a GPU thread the rows go to RAM once their read-back (started by the
+        // backend into a pixel pack buffer) is done: poll_readbacks checks at each FIFO
+        // block, in order. Reading at once made the GPU thread wait for the GPU at every
+        // copy (RE0: 150 copies/s, 6-8 s of waiting per emulated second); keeping them on
+        // the GPU until the CPU touched them made the CPU thread wait instead.
         p->drop = [alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) { if (*alive) drop(h); };
-        std::vector<u8> bytes(static_cast<std::size_t>(span));
-        if (!p->done && *p->alive) {
-            p->done = true;
-            const core::HostTimer t(copy_ns_.readback);
-            p->read(p->handle, bytes.data());
-        }
-        for (u32 y = 0; y < lines; ++y) {
-            const u32 addr = (dest + y * stride) & phys_mask_;
-            const auto rowspan = std::span<const u8>(bytes).subspan(static_cast<std::size_t>(y) * stride, row);
-            if (bus_.dma_write(addr, rowspan) != mem::BusStatus::Ok) {
-                char b[96];
-                std::snprintf(b, sizeof b, "EFB copy writes %u bytes at %08X outside RAM", row, addr);
-                error = b;
-                return false;
-            }
-        }
-        // the CPU thread stamps these writes (posted by the bus); then the copy's
-        // records take that epoch, so that the copy is still recognised on the GPU
         GpuThread* gt = thread_;
-        gt->to_cpu([this, gt, handle] {
-            const u64 e = bus_.write_epoch();
-            gt->post([this, handle, e] { restamp(handle, e); });
-        });
+        auto complete = [this, gt, p, handle, dest, stride, row, lines, span] {
+            std::vector<u8> bytes(static_cast<std::size_t>(span));
+            if (p->done || !*p->alive) return;
+            p->done = true;
+            {
+                const core::HostTimer t(copy_ns_.readback);
+                p->read(p->handle, bytes.data());
+            }
+            for (u32 y = 0; y < lines; ++y) {
+                const u32 addr = (dest + y * stride) & phys_mask_;
+                (void)bus_.dma_write(addr, std::span<const u8>(bytes).subspan(static_cast<std::size_t>(y) * stride, row));
+            }
+            // the CPU thread stamps these writes (posted by the bus); then the copy's
+            // records take that epoch, so that the copy is still recognised on the GPU
+            gt->to_cpu([this, gt, handle] {
+                const u64 e = bus_.write_epoch();
+                gt->post([this, handle, e] { restamp(handle, e); });
+            });
+        };
+        pending_rows_.push_back(PendingRows{handle, std::move(complete)});
+        if (!gpu_copies_.ready_xfb) poll_readbacks(true); // no way to ask: as before
         return true;
     }
     p->drop = [alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) { if (*alive) drop(h); };

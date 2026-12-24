@@ -174,6 +174,7 @@ public:
     // instruction, or kSampleEntry (block entry before the first instruction),
     // kSampleCold (slow paths after the epilogue), kSampleUnknown.
     static constexpr u32 kSampleEntry = 0xFFFFFFF0U, kSampleCold = 0xFFFFFFF1U, kSampleUnknown = 0xFFFFFFF2U;
+    static constexpr u32 kSampleColdFlag = 0x80000000U; // | op_key: in that instruction's slow path
     void classify_samples(const std::vector<const void*>& pcs, std::vector<u32>& keys) const;
     const jit::CodeBuffer* code_buffer() const noexcept { return code_.get(); }
 
@@ -190,6 +191,7 @@ private:
         // profile: the word where each guest instruction's code starts, and where the
         // cold code (moved after the epilogue) starts (words().size() without any)
         std::vector<u32> insn_words;
+        std::vector<std::pair<u32, u32>> cold_owners; // (first word of each slow-path region, its instruction)
         u32 hot_words{0}, words{0};
     };
     struct Compiler;
@@ -302,6 +304,7 @@ private:
     bool fast_fp_{false};
     std::size_t lazy_listener_{0};
     bool cold_layout_{true}; // slow paths after the epilogue (Compiler::relayout)
+    std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
     static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
     std::unique_ptr<u8[]> store_map_, store_slow_all_;
     void store_map_page(u32 page); // recompute one entry (code marked or unmarked)

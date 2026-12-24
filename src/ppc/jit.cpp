@@ -415,17 +415,19 @@ struct Jit::Compiler {
     // target is bound). relayout() moves every such region after the epilogue, so the
     // code that runs is contiguous in the instruction cache (a load was 4 words to run
     // among ~40). Nested marks belong to the outer region.
-    struct ColdRegion { u32 begin, end; };
+    struct ColdRegion { u32 begin, end, owner; }; // owner: index of the guest instruction
     std::vector<ColdRegion> cold;
     unsigned cold_depth = 0;
     u32 cold_start = 0;
     void cold_begin() { if (cold_depth++ == 0U) cold_start = static_cast<u32>(e.here()); }
     void cold_end() {
         if (cold_depth == 0U) return;
-        if (--cold_depth == 0U && e.here() > cold_start) cold.push_back({cold_start, static_cast<u32>(e.here())});
+        if (--cold_depth == 0U && e.here() > cold_start)
+            cold.push_back({cold_start, static_cast<u32>(e.here()), insn_words.empty() ? 0U : static_cast<u32>(insn_words.size() - 1U)});
     }
     bool relayout();
     std::vector<u32> insn_words; // word where each guest instruction's code starts (profile)
+    std::vector<std::pair<u32, u32>> cold_owners; // (first word of a moved region, its instruction)
     u32 hot_words = 0;           // words before the cold regions (relayout), else all
     u64 ext_line_addr = 0;          // address of Cpu::external_line_ (bool), read after mtmsr
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
@@ -2690,6 +2692,7 @@ bool Jit::Compiler::relayout() {
     }
     auto map = [&](u32 i) { return where[i]; };
     for (u32& iw : insn_words) iw = map(iw);
+    for (const ColdRegion& r : rs) cold_owners.emplace_back(where[r.begin], r.owner);
     hot_words = added.empty() ? static_cast<u32>(out.size()) : static_cast<u32>(where[rs.front().begin]);
     linked_entry = map(linked_entry);
     count_word = map(count_word);
@@ -2781,10 +2784,12 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
             c.sites = plain_sites;
             c.fm_sites = plain_fm;
             c.insn_words = plain_insn;
+            c.cold_owners.clear();
             c.linked_entry = plain_linked;
             c.hot_words = static_cast<u32>(plain.size());
         }
     }
+    cold_owners_out_ = std::move(c.cold_owners);
     if (insn_words != nullptr) *insn_words = std::move(c.insn_words);
     if (hot_words != nullptr) *hot_words = c.hot_words;
     words = std::move(c.e.words());
@@ -2895,6 +2900,7 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     auto b = std::make_unique<Block>();
     b->ea = pc; b->pa = pa; b->count = count; b->code = code; b->linked_offset = linked_offset;
     b->insn_words = std::move(insn_words);
+    b->cold_owners = std::move(cold_owners_out_);
     b->hot_words = hot_words;
     b->words = static_cast<u32>(words.size());
     b->busy_wait = busy_wait_loop(bus_.ram_pointer(pa, count * 4U), count, pc);
@@ -3143,13 +3149,21 @@ void Jit::classify_samples(const std::vector<const void*>& pcs, std::vector<u32>
         const Block* b = *std::prev(it);
         const auto off = static_cast<u32>(w - b->code);
         if (off >= b->words) { keys.push_back(kSampleUnknown); continue; }
-        if (off >= b->hot_words) { keys.push_back(kSampleCold); continue; }
-        auto ii = std::upper_bound(b->insn_words.begin(), b->insn_words.end(), off);
-        if (ii == b->insn_words.begin()) { keys.push_back(kSampleEntry); continue; }
-        const auto idx = static_cast<u32>(std::prev(ii) - b->insn_words.begin());
+        u32 idx = 0, cold_flag = 0;
+        if (off >= b->hot_words) {
+            // the slow path of which instruction
+            auto ci = std::upper_bound(b->cold_owners.begin(), b->cold_owners.end(), std::make_pair(off, 0xFFFFFFFFU));
+            if (ci == b->cold_owners.begin()) { keys.push_back(kSampleCold); continue; }
+            idx = std::prev(ci)->second;
+            cold_flag = kSampleColdFlag;
+        } else {
+            auto ii = std::upper_bound(b->insn_words.begin(), b->insn_words.end(), off);
+            if (ii == b->insn_words.begin()) { keys.push_back(kSampleEntry); continue; }
+            idx = static_cast<u32>(std::prev(ii) - b->insn_words.begin());
+        }
         const u8* g = bus_.ram_pointer(b->pa + 4U * idx, 4);
         if (g == nullptr) { keys.push_back(kSampleUnknown); continue; }
-        keys.push_back(op_key(u32{g[0]} << 24 | u32{g[1]} << 16 | u32{g[2]} << 8 | g[3]));
+        keys.push_back(cold_flag | op_key(u32{g[0]} << 24 | u32{g[1]} << 16 | u32{g[2]} << 8 | g[3]));
     }
 }
 

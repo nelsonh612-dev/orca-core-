@@ -2105,7 +2105,14 @@ TEST_CASE(jit_profile_samples_name_the_guest_instruction) {
     bool past_block = false;
     for (u32 k : keys) {
         if (k == Jit::kSampleEntry) ++entry;
+        else if (k == Jit::kSampleUnknown) past_block = true;
         else if (k == Jit::kSampleCold) ++cold;
+        else if ((k & Jit::kSampleColdFlag) != 0U) {
+            // a slow path names its instruction: here only the load's and the store's
+            ++cold;
+            const u32 op = k & ~Jit::kSampleColdFlag;
+            if (op != (32U << 16) && op != (36U << 16)) ++other;
+        }
         else if (k == (32U << 16)) ++lwz;
         else if (k == (14U << 16)) ++addi;
         else if (k == (36U << 16)) ++stw;

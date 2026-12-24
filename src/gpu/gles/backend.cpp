@@ -1995,6 +1995,14 @@ bool Backend::encode_xfb(const sw::XfbPlan& plan, u32& handle, std::string& erro
     return true;
 }
 
+bool Backend::xfb_ready(u32 handle) {
+    Impl& g = *impl_;
+    const auto it = g.xfb_pending.find(handle);
+    if (it == g.xfb_pending.end()) return true;
+    const GLenum r = glClientWaitSync(it->second.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+    return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED || r == GL_WAIT_FAILED;
+}
+
 void Backend::read_xfb(u32 handle, u8* dst) {
     Impl& g = *impl_;
     const auto it = g.xfb_pending.find(handle);
