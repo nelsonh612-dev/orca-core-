@@ -4,6 +4,7 @@
 #endif
 #include "orca/gpu/gles/backend.hpp"
 
+#include <sched.h>
 #include <cmath>
 #include <cstdint>
 #include "orca/gpu/texture_decoder.hpp"
@@ -311,17 +312,90 @@ struct Backend::Impl {
     // until the program is ready, so a new configuration never stalls the frame (the
     // Mali driver compiles one specialized program in a few hundred ms).
     struct Job { Spec* sp; std::string src; };
-    std::thread compiler;
+    // several compiler threads (the driver's compiler is CPU work: on a phone the
+    // little cores take it, away from the two emulation threads), one context each
+    std::vector<std::thread> compilers;
     std::mutex cmu;
     std::condition_variable ccv;
     std::deque<Job> jobs;
     bool cquit{false};
     EGLDisplay cdpy{EGL_NO_DISPLAY};
-    EGLContext cctx{EGL_NO_CONTEXT};
-    EGLSurface csurf{EGL_NO_SURFACE};
+    std::vector<EGLContext> cctx;
+    std::vector<EGLSurface> csurf;
     bool compile_thread{false}, want_thread{false}, thread_tried{false};
     std::atomic<u64> bg_compile_ns{0};
     std::atomic<u64> bg_done{0};      // programs the thread finished (linked or failed)
+    // program binaries kept between sessions (Backend::set_default_shader_cache)
+    std::string cache_dir, cache_tag;
+    std::atomic<u64> cache_hits{0}, cache_writes{0};
+    static u64 hash64(const std::string& a, const std::string& b) {
+        u64 h = 0xCBF29CE484222325ULL;
+        for (const std::string* t : {&a, &b})
+            for (char c : *t) h = (h ^ static_cast<unsigned char>(c)) * 0x100000001B3ULL;
+        return h;
+    }
+    std::string cache_path(const std::string& src) const {
+        char name[40];
+        std::snprintf(name, sizeof name, "/orca-%016llx.bin", static_cast<unsigned long long>(hash64(cache_tag, src)));
+        return cache_dir + name;
+    }
+    // a linked program from the cache, or 0
+    GLuint cache_load(const std::string& src) {
+        if (cache_dir.empty()) return 0;
+        std::FILE* f = std::fopen(cache_path(src).c_str(), "rb");
+        if (f == nullptr) return 0;
+        u32 head[3] = {0, 0, 0};
+        std::vector<u8> bin;
+        bool ok = std::fread(head, sizeof head, 1, f) == 1 && head[0] == 0x4F524341U && head[2] > 0U && head[2] < (64U << 20);
+        if (ok) {
+            bin.resize(head[2]);
+            ok = std::fread(bin.data(), 1, bin.size(), f) == bin.size();
+        }
+        std::fclose(f);
+        if (!ok) return 0;
+        const GLuint p = glCreateProgram();
+        glProgramBinary(p, static_cast<GLenum>(head[1]), bin.data(), static_cast<GLsizei>(bin.size()));
+        GLint linked = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &linked);
+        if (linked == 0) { glDeleteProgram(p); while (glGetError() != GL_NO_ERROR) {} return 0; } // other driver: rebuilt and rewritten
+        ++cache_hits;
+        return p;
+    }
+    void cache_store(const std::string& src, GLuint p) {
+        if (cache_dir.empty() || p == 0) return;
+        GLint len = 0;
+        glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+        if (len <= 0) return;
+        std::vector<u8> bin(static_cast<std::size_t>(len));
+        GLenum fmt = 0;
+        GLsizei got = 0;
+        glGetProgramBinary(p, len, &got, &fmt, bin.data());
+        if (got <= 0) { while (glGetError() != GL_NO_ERROR) {} return; }
+        const std::string path = cache_path(src), tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) return;
+        const u32 head[3] = {0x4F524341U, static_cast<u32>(fmt), static_cast<u32>(got)};
+        const bool ok = std::fwrite(head, sizeof head, 1, f) == 1 && std::fwrite(bin.data(), 1, static_cast<std::size_t>(got), f) == static_cast<std::size_t>(got);
+        std::fclose(f);
+        if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) ++cache_writes;
+        else std::remove(tmp.c_str());
+    }
+    // compile + link (with the binary kept), or the cached binary
+    GLuint build_spec_program(const std::string& src, std::string& e) {
+        if (const GLuint c = cache_load(src); c != 0) return c;
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, src.c_str(), e);
+        if (fs == 0) return 0;
+        const GLuint p = glCreateProgram();
+        if (!cache_dir.empty()) glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+        glAttachShader(p, vs_shader);
+        glAttachShader(p, fs);
+        glLinkProgram(p);
+        glDeleteShader(fs);
+        GLint linked = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &linked);
+        if (linked != 0) cache_store(src, p);
+        return p; // a failed link is reported by finish_spec
+    }
     bool start_compiler() {
         cdpy = eglGetCurrentDisplay();
         const EGLContext main = eglGetCurrentContext();
@@ -335,20 +409,37 @@ struct Backend::Impl {
             if (eglChooseConfig(cdpy, want, &cfg, 1, &got) == EGL_FALSE || got != 1) return false;
         }
         const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
-        cctx = eglCreateContext(cdpy, cfg, main, attrs);
-        if (cctx == EGL_NO_CONTEXT) return false;
         const char* ext = eglQueryString(cdpy, EGL_EXTENSIONS);
         const bool surfaceless = ext != nullptr && std::strstr(ext, "EGL_KHR_surfaceless_context") != nullptr;
-        if (!surfaceless) {
-            const EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
-            csurf = cfg != nullptr ? eglCreatePbufferSurface(cdpy, cfg, pb) : EGL_NO_SURFACE;
-            if (csurf == EGL_NO_SURFACE) { eglDestroyContext(cdpy, cctx); cctx = EGL_NO_CONTEXT; return false; }
+        const unsigned want_threads = std::max(1U, Backend::default_compile_threads_);
+        for (unsigned k = 0; k < want_threads; ++k) {
+            const EGLContext c = eglCreateContext(cdpy, cfg, main, attrs);
+            if (c == EGL_NO_CONTEXT) break;
+            EGLSurface sf = EGL_NO_SURFACE;
+            if (!surfaceless) {
+                const EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+                sf = cfg != nullptr ? eglCreatePbufferSurface(cdpy, cfg, pb) : EGL_NO_SURFACE;
+                if (sf == EGL_NO_SURFACE) { eglDestroyContext(cdpy, c); break; }
+            }
+            cctx.push_back(c);
+            csurf.push_back(sf);
         }
-        compiler = std::thread([this] { compiler_loop(); });
+        if (cctx.empty()) return false;
+        for (std::size_t k = 0; k < cctx.size(); ++k) compilers.emplace_back([this, k] { compiler_loop(k); });
         return true;
     }
-    void compiler_loop() {
-        const bool current = eglMakeCurrent(cdpy, csurf, csurf, cctx) != EGL_FALSE;
+    void compiler_loop(std::size_t k) {
+#if defined(__linux__)
+        // the CPUs named by set_default_compile_cpus (the little cores on a phone)
+        if (!Backend::default_compile_cpus_.empty()) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (int c : Backend::default_compile_cpus_)
+                if (c >= 0 && c < CPU_SETSIZE) CPU_SET(static_cast<std::size_t>(c), &set);
+            (void)sched_setaffinity(0, sizeof set, &set);
+        }
+#endif
+        const bool current = eglMakeCurrent(cdpy, csurf[k], csurf[k], cctx[k]) != EGL_FALSE;
         for (;;) {
             Job job;
             {
@@ -362,17 +453,9 @@ struct Backend::Impl {
             if (current) {
                 const auto t0 = std::chrono::steady_clock::now();
                 std::string e;
-                const GLuint fs = compile(GL_FRAGMENT_SHADER, job.src.c_str(), e);
-                if (fs != 0) {
-                    p = glCreateProgram();
-                    glAttachShader(p, vs_shader);
-                    glAttachShader(p, fs);
-                    glLinkProgram(p);
-                    glDeleteShader(fs);
-                    glFinish(); // complete before the emulation's context uses it
-                } else {
-                    std::fprintf(stderr, "specialized shader: %s\n", e.c_str());
-                }
+                p = build_spec_program(job.src, e);
+                if (p != 0) glFinish(); // complete before the emulation's context uses it
+                else std::fprintf(stderr, "specialized shader: %s\n", e.c_str());
                 bg_compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
                 ++bg_done;
             }
@@ -382,14 +465,17 @@ struct Backend::Impl {
         if (current) eglMakeCurrent(cdpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
     void stop_compiler() {
-        if (!compiler.joinable()) return;
+        if (compilers.empty()) return;
         { std::lock_guard<std::mutex> lk(cmu); cquit = true; }
         ccv.notify_all();
-        compiler.join();
-        if (csurf != EGL_NO_SURFACE) eglDestroySurface(cdpy, csurf);
-        if (cctx != EGL_NO_CONTEXT) eglDestroyContext(cdpy, cctx);
-        csurf = EGL_NO_SURFACE;
-        cctx = EGL_NO_CONTEXT;
+        for (auto& t : compilers) t.join();
+        compilers.clear();
+        for (std::size_t k = 0; k < cctx.size(); ++k) {
+            if (csurf[k] != EGL_NO_SURFACE) eglDestroySurface(cdpy, csurf[k]);
+            eglDestroyContext(cdpy, cctx[k]);
+        }
+        cctx.clear();
+        csurf.clear();
     }
     GLuint vs_shader{0};
     bool fast{false};              // attributes as varyings (set_default_fast_attributes)
@@ -1059,13 +1145,8 @@ void main() {
             return;
         }
         std::string e;
-        const GLuint fs = compile(GL_FRAGMENT_SHADER, full.c_str(), e);
-        if (fs == 0) { sp.state = -1; std::fprintf(stderr, "specialized shader: %s\n", e.c_str()); return; }
-        sp.prog.id = glCreateProgram();
-        glAttachShader(sp.prog.id, vs_shader);
-        glAttachShader(sp.prog.id, fs);
-        glLinkProgram(sp.prog.id);
-        glDeleteShader(fs);
+        sp.prog.id = build_spec_program(full, e);
+        if (sp.prog.id == 0) { sp.state = -1; std::fprintf(stderr, "specialized shader: %s\n", e.c_str()); return; }
         sp.state = 1;
         ++spec_builds;
     }
@@ -1328,6 +1409,17 @@ bool Backend::init(std::string& error) {
     glAttachShader(g.prog, fs);
     glLinkProgram(g.prog);
     g.vs_shader = vs; // kept for the specialized programs
+    if (!default_shader_cache_.empty()) {
+        GLint formats = 0;
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        if (formats > 0) {
+            g.cache_dir = default_shader_cache_;
+            const char* r = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+            const char* v = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+            g.cache_tag = std::string(r != nullptr ? r : "") + "|" + (v != nullptr ? v : "") + "|" +
+                          (g.hw ? kVertexShaderHw : g.fast ? kVertexShaderFast : kVertexShader);
+        }
+    }
     glDeleteShader(fs);
     GLint ok = 0;
     glGetProgramiv(g.prog, GL_LINK_STATUS, &ok);
@@ -2006,6 +2098,16 @@ void Backend::set_default_fast_attributes(bool on) noexcept { default_fast_attri
 bool Backend::fast_attributes() const noexcept { return impl_->fast; }
 bool Backend::default_spec_background_ = true;
 bool Backend::default_spec_thread_ = true;
+std::string Backend::default_shader_cache_;
+unsigned Backend::default_compile_threads_ = 1;
+std::vector<int> Backend::default_compile_cpus_;
+void Backend::set_default_compile_threads(unsigned n, std::vector<int> cpus) noexcept {
+    default_compile_threads_ = n;
+    default_compile_cpus_ = std::move(cpus);
+}
+void Backend::set_default_shader_cache(std::string dir) noexcept { default_shader_cache_ = std::move(dir); }
+u64 Backend::shader_cache_hits() const noexcept { return impl_->cache_hits.load(); }
+u64 Backend::shader_cache_writes() const noexcept { return impl_->cache_writes.load(); }
 void Backend::set_default_specialization_thread(bool on) noexcept { default_spec_thread_ = on; }
 bool Backend::specialization_thread() const noexcept { return impl_->compile_thread; }
 u64 Backend::specialization_compile_ns() const noexcept { return impl_->bg_compile_ns.load(); }

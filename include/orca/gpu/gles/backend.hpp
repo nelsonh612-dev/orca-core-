@@ -129,6 +129,16 @@ public:
     // that shares objects with the current one (on by default; off = the driver's
     // KHR_parallel_shader_compile where it exists). True once such a thread runs.
     static void set_default_specialization_thread(bool on) noexcept;
+    // Directory where linked specialized programs are kept (glGetProgramBinary), so a
+    // configuration seen in an earlier session is ready in milliseconds instead of the
+    // driver's compile (~1.7 s each on a Mali-G52). Empty: no cache. Files are keyed by
+    // the program's source and the driver (GL_RENDERER, GL_VERSION).
+    static void set_default_shader_cache(std::string dir) noexcept;
+    // Compiler threads (one EGL context each, default 1) and the CPUs they may run on
+    // (empty: any). Applies to backends initialized from now on.
+    static void set_default_compile_threads(unsigned n, std::vector<int> cpus = {}) noexcept;
+    u64 shader_cache_hits() const noexcept;
+    u64 shader_cache_writes() const noexcept;
     bool specialization_thread() const noexcept;
     u64 specialization_compile_ns() const noexcept; // time the thread spent compiling
     u64 specialization_compiled() const noexcept;   // programs the thread finished
@@ -178,6 +188,9 @@ private:
     static int default_spec_threshold_;
     static bool default_spec_background_;
     static bool default_spec_thread_;
+    static std::string default_shader_cache_;
+    static unsigned default_compile_threads_;
+    static std::vector<int> default_compile_cpus_;
     static bool default_fast_attributes_;
     static bool default_hw_geometry_;
     static constexpr std::size_t kHwWords = 33; // words per hardware-geometry vertex

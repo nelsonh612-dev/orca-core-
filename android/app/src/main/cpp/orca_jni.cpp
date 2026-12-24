@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <sched.h>
 #include <jni.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <ucontext.h>
@@ -509,9 +510,37 @@ std::string pin_to_fastest_cores() {
     return "pinned to cores " + list + " of " + std::to_string(n) + " (" + std::to_string(best) + " MHz)";
 }
 
+// Cores below the highest maximum frequency (the little cores of a big.LITTLE phone).
+std::vector<int> slower_cores() {
+    const long n = sysconf(_SC_NPROCESSORS_CONF);
+    std::vector<long> mhz;
+    long best = 0;
+    for (long c = 0; c < n && c < CPU_SETSIZE; ++c) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+        long khz = 0;
+        if (FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%ld", &khz) != 1) khz = 0;
+            std::fclose(f);
+        }
+        mhz.push_back(khz / 1000);
+        best = std::max(best, khz / 1000);
+    }
+    std::vector<int> out;
+    for (std::size_t c = 0; c < mhz.size(); ++c)
+        if (mhz[c] != 0 && mhz[c] < best) out.push_back(static_cast<int>(c));
+    return out;
+}
+
 void run(Session* s) {
     g_prof_tid.store(gettid());
     s->affinity = pin_to_fastest_cores();
+#ifdef ORCA_HAVE_GLES
+    // shader compiles (the driver's compiler is CPU work) on up to 3 threads on the
+    // little cores, away from the two emulation threads on the big ones
+    if (const std::vector<int> little = slower_cores(); little.size() >= 2U)
+        orca::gpu::gles::Backend::set_default_compile_threads(static_cast<unsigned>(std::min<std::size_t>(3U, little.size())), little);
+#endif
     LOGI("emulation thread: %s", s->affinity.c_str());
 #ifdef ORCA_HAVE_GLES
     if (s->want_gles) {
@@ -644,11 +673,14 @@ void run_loop(Session* s) {
             s->status = b + s->renderer;
 #ifdef ORCA_HAVE_GLES
             if (s->backend) {
-                char g[320];
-                char how[64];
+                char g[480];
+                char how[160];
                 if (s->backend->specialization_thread())
-                    std::snprintf(how, sizeof how, ", %llu done on a thread in %.0f ms", static_cast<unsigned long long>(s->backend->specialization_compiled()),
-                                  static_cast<double>(s->backend->specialization_compile_ns()) / 1e6);
+                    std::snprintf(how, sizeof how, ", %llu done on a thread in %.0f ms (%llu from the shader cache, %llu written to it)",
+                                  static_cast<unsigned long long>(s->backend->specialization_compiled()),
+                                  static_cast<double>(s->backend->specialization_compile_ns()) / 1e6,
+                                  static_cast<unsigned long long>(s->backend->shader_cache_hits()),
+                                  static_cast<unsigned long long>(s->backend->shader_cache_writes()));
                 else
                     std::snprintf(how, sizeof how, " compiled on the emulation thread");
                 auto* sys = s->emu.system();
@@ -748,6 +780,13 @@ JNIEXPORT jlong JNICALL Java_org_orca_emu_NativeLib_create(JNIEnv* env, jclass, 
     if (const auto slash = s.nand_dir.find_last_of('/'); slash != std::string::npos) {
         s.key_dirs.push_back(s.nand_dir.substr(0, slash));
         s.memcard_dir = s.nand_dir.substr(0, slash) + "/GC"; // Dolphin's GC user folder
+#ifdef ORCA_HAVE_GLES
+        // linked specialized programs kept between sessions (the second time a game
+        // runs, its shaders are ready in milliseconds instead of ~1.7 s each)
+        const std::string cache = s.nand_dir.substr(0, slash) + "/ShaderCache";
+        ::mkdir(cache.c_str(), 0700);
+        orca::gpu::gles::Backend::set_default_shader_cache(cache);
+#endif
     }
     s.dsp_irom_file = str(env, dsp_rom);
     s.dsp_coef_file = str(env, dsp_coef);

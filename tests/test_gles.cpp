@@ -19,6 +19,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <unistd.h>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -1029,12 +1031,50 @@ TEST_CASE(gles_specialized_programs_draw) {
     CHECK_EQ(d.depth, 0U);
 }
 
-// Specialized programs built on the compiler thread (a second EGL context sharing the
+// Program binaries kept between sessions: a first backend builds the specialized
+// program and writes its binary; a second one (a new session) loads it instead of
+// compiling, and draws the same pixels. Drivers without binary formats skip the cache.
+TEST_CASE(gles_specialized_programs_come_back_from_the_shader_cache) {
+    char dir_template[] = "/tmp/orca-shader-cache-XXXXXX";
+    const char* dir = ::mkdtemp(dir_template);
+    CHECK(dir != nullptr);
+    if (dir == nullptr) return;
+    gles::Backend::set_default_shader_cache(dir);
+    gles::Backend::set_default_specialization(0, false);
+    u64 writes = 0;
+    for (int session = 0; session < 2; ++session) {
+        Twin t;
+        t.scene();
+        t.quad(0, 0, 32, 16, -0.5f, 0x3366CCFFU);
+        t.quad(40, 0, 32, 16, -0.5f, 0x80FF20FFU);
+        CHECK(t.run());
+        CHECK(t.gl.be->specialized_draws() >= 1U);
+        const Diff d = t.diff();
+        CHECK_EQ(d.color, 0U);
+        CHECK_EQ(d.depth, 0U);
+        if (session == 0) {
+            writes = t.gl.be->shader_cache_writes();
+            std::printf("    shader cache: %llu programs written\n", static_cast<unsigned long long>(writes));
+        } else if (writes > 0U) {
+            CHECK(t.gl.be->shader_cache_hits() >= 1U);
+            std::printf("    shader cache: %llu programs loaded\n", static_cast<unsigned long long>(t.gl.be->shader_cache_hits()));
+        } else {
+            std::printf("    shader cache: no program binary formats here\n");
+        }
+    }
+    gles::Backend::set_default_shader_cache("");
+    gles::Backend::set_default_specialization(g_specialized ? 0 : -1, false);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// Specialized programs built on compiler threads (three here, pinned to CPU 0; EGL contexts sharing the
 // objects): the draws use the ubershader until the program is linked, then the
 // specialized one; the pixels are the software renderer's throughout
 TEST_CASE(gles_specialized_programs_on_the_compiler_thread) {
     gles::Backend::set_default_specialization(0, true);
     gles::Backend::set_default_specialization_thread(true);
+    gles::Backend::set_default_compile_threads(3, {0});
     {
         Twin t;
         t.scene();
@@ -1057,6 +1097,7 @@ TEST_CASE(gles_specialized_programs_on_the_compiler_thread) {
         CHECK_EQ(d.color, 0U);
         CHECK_EQ(d.depth, 0U);
     }
+    gles::Backend::set_default_compile_threads(1);
     gles::Backend::set_default_specialization(g_specialized ? 0 : -1, false);
 }
 
