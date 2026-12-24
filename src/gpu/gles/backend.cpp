@@ -107,13 +107,40 @@ void fast_vertices(const sw::ScreenVertex* t, s32 xo, s32 yo, std::vector<float>
 
 u32 bits(u32 v, unsigned sh, unsigned n) { return (v >> sh) & ((1U << n) - 1U); }
 
+// Hash of a byte range chained onto h (texture and palette keys). XXH64's structure:
+// four independent 64-bit lanes over 32-byte blocks, then the tail and the final mix.
+// The byte-at-a-time FNV used before ran at ~2 ns per byte on the phone (one dependent
+// multiply per byte); in GBIE08 hashing texels took ~19 s since boot.
 u64 fnv(u64 h, const u8* p, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001B3ULL; }
-    return h;
+    constexpr u64 P1 = 0x9E3779B185EBCA87ULL, P2 = 0xC2B2AE3D27D4EB4FULL, P3 = 0x165667B19E3779F9ULL, P4 = 0x85EBCA77C2B2AE63ULL,
+                  P5 = 0x27D4EB2F165667C5ULL;
+    auto rotl = [](u64 x, int r) { return (x << r) | (x >> (64 - r)); };
+    auto rd = [](const u8* q) { u64 v; std::memcpy(&v, q, 8); return v; };
+    auto round = [&](u64 acc, u64 in) { acc += in * P2; acc = rotl(acc, 31); return acc * P1; };
+    auto merge = [&](u64 acc, u64 v) { acc ^= round(0, v); return acc * P1 + P4; };
+    std::size_t i = 0;
+    u64 r;
+    if (n >= 32U) {
+        u64 v1 = h + P1 + P2, v2 = h + P2, v3 = h, v4 = h - P1;
+        for (; i + 32U <= n; i += 32U) {
+            v1 = round(v1, rd(p + i)); v2 = round(v2, rd(p + i + 8)); v3 = round(v3, rd(p + i + 16)); v4 = round(v4, rd(p + i + 24));
+        }
+        r = rotl(v1, 1) + rotl(v2, 7) + rotl(v3, 12) + rotl(v4, 18);
+        r = merge(r, v1); r = merge(r, v2); r = merge(r, v3); r = merge(r, v4);
+    } else {
+        r = h + P5;
+    }
+    r += n;
+    for (; i + 8U <= n; i += 8U) { r ^= round(0, rd(p + i)); r = rotl(r, 27) * P1 + P4; }
+    for (; i < n; ++i) { r ^= p[i] * P5; r = rotl(r, 11) * P1; }
+    r ^= r >> 33; r *= P2; r ^= r >> 29; r *= P3; r ^= r >> 32;
+    return r;
 }
 u64 fnv32(u64 h, u32 v) {
-    const u8 b[4] = {static_cast<u8>(v), static_cast<u8>(v >> 8), static_cast<u8>(v >> 16), static_cast<u8>(v >> 24)};
-    return fnv(h, b, 4);
+    // a bijection of h ^ v: different v at one step always give different results there
+    h ^= v;
+    h *= 0x9E3779B97F4A7C15ULL;
+    return h ^ (h >> 32);
 }
 
 GLuint compile(GLenum type, const char* src, std::string& error) {
