@@ -93,6 +93,17 @@ public:
     // or FPRF updates and with the host's NaN propagation. Off (default): every result
     // and FPSCR bit as the interpreter, at many more host instructions per operation.
     void set_fast_fp(bool on) noexcept { fast_fp_ = on; }
+    // Fastmem, as Dolphin's JIT: integer loads of blocks compiled afterwards read the
+    // guest address straight from a view of the address space (RAM mapped again at
+    // its guest addresses: the physical ones for translation off, the BAT aliases
+    // 0x8/0xC (MEM1) and 0x9/0xD (Wii MEM2) when the BATs map them the standard way),
+    // one load instead of the translation-cache probe. Anything else in that view
+    // faults: the signal handler turns that load into a jump to its slow path (the
+    // bus) for good, or, for RAM whose contents are deferred (Bus::set_lazy), sends
+    // that one execution there. Off (default). Returns whether it is on (needs RAM
+    // backed by shared memory objects and a 64-bit Linux host).
+    bool set_fastmem(bool on);
+    bool fastmem() const noexcept { return fm_ != nullptr && fastmem_on_; }
 
     // Translation without execution (tests on any host): the AArch64 words of the
     // block at `pc` and how many guest instructions it covers (0 = none).
@@ -112,6 +123,8 @@ public:
         u64 busy_wait_returns{0}; // run() returned before re-entering a busy-wait loop
         u64 pipe_stores{0};       // stores to the write-gather pipe made from a block
         u64 overshoots{0};        // blocks run although longer than the steps left (set_overshoot)
+        u64 fastmem_patches{0};   // fastmem loads turned into jumps to their slow path (MMIO, unmapped, ...)
+        u64 fastmem_deferred{0};  // fastmem loads sent once to the slow path (deferred RAM contents)
     };
     const Stats& stats() const noexcept { return stats_; }
     // Which instructions the in-block interpreter ran, and at which ones blocks
@@ -180,12 +193,25 @@ private:
     void unlink_incoming(Block* b);
     Block* lookup_or_compile(u32 pc, u32 pa, std::string& error);
     bool compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::string& error, u32* linked_offset = nullptr,
-                 std::vector<u32>* sites = nullptr);
+                 std::vector<u32>* sites = nullptr, std::vector<std::pair<u32, u32>>* fastmem_sites = nullptr);
+    // fastmem (jit_fastmem.cpp)
+    struct Fastmem;
+    Fastmem* fm_{nullptr}; // owned (fastmem_release)
+    bool fastmem_on_{false};
+    std::unordered_map<const u32*, const u32*> fastmem_sites_; // fastmem load -> its slow path
+    void fastmem_check_context();
+    void fastmem_lazy(u32 address, u32 size, bool added);
+    void fastmem_release() noexcept;
+public:
+    // SIGSEGV/SIGBUS handler body: true when the fault was a fastmem load of a Jit
+    static bool fastmem_fault(void* address, void* ucontext) noexcept;
+private:
     void invalidate(u32 address, u32 size);
 
     // First members: translated code reaches them with small offsets from x21 (this);
     // the translation cache follows them (its entries are indexed from its start).
     u64* bus_write_epoch_{nullptr};
+    u64 fastmem_base_{0}; // view of the address space used by fastmem loads (see set_fastmem)
     // Block linking: a link site jumps to its target only while link_context_ (the
     // current instruction-translation context) equals the id patched into the site.
     u32 link_context_{kNoContext};
@@ -248,6 +274,7 @@ private:
     bool native_fp_{true};
     bool fast_fp_{false};
     std::size_t lazy_listener_{0};
+    std::size_t lazy_range_listener_{0};
     JitExit exit_{};
     Stats stats_;
     std::unordered_map<u32, u64> helper_ops_, fallback_ops_;

@@ -95,6 +95,7 @@ add_library(orca_core
     src/jit/a64_emitter.cpp
     src/jit/code_buffer.cpp
     src/ppc/jit.cpp
+    src/ppc/jit_fastmem.cpp
     src/hw/external_interface.cpp
     src/hw/serial_interface.cpp
     src/hw/video_interface.cpp

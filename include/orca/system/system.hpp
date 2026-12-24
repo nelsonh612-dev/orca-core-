@@ -94,6 +94,9 @@ struct SystemConfig {
     // JIT floating point as Dolphin's (Jit::set_fast_fp): host arithmetic, no FPSCR
     // exception/FPRF updates. Off: bit-exact with the interpreter, several times slower.
     bool jit_fast_fp{false};
+    // JIT fastmem as Dolphin's (Jit::set_fastmem): integer loads read a view of the
+    // address space directly, faults go to the bus
+    bool jit_fastmem{false};
     // Dolphin's "Speed Up Disc Transfer Rate" (FastDiscSpeed, default off): disc
     // reads are timed at the drive's buffer rate instead of seeking and reading.
     bool fast_disc_speed{false};

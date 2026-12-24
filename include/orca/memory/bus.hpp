@@ -47,6 +47,13 @@ struct WriteEvent {
     AccessSource source;
 };
 
+// Frees a RAM block: munmap for a shared memory mapping, delete[] otherwise.
+struct RamFree {
+    std::size_t size{0};
+    bool mapped{false};
+    void operator()(u8* p) const noexcept;
+};
+
 class Bus {
 public:
     static constexpr u32 kPageShift = 12U; // 4 KiB tracking granularity
@@ -183,7 +190,31 @@ public:
     // MMIO device mapped at `address`, or nullptr (RAM or unmapped).
     MmioDevice* mmio_device_at(u32 address) noexcept;
 
+    // RAM blocks backed by a shared memory object, for the JIT's fastmem views (the
+    // same pages mapped again at guest addresses). fd -1: plain heap memory.
+    struct RamBlock {
+        u32 base, size;
+        int fd;
+    };
+    std::vector<RamBlock> ram_blocks() const;
+    // Deferred ranges added (true) or gone (false: filled, or dropped under a newer
+    // dense one), for views of RAM that must not show their bytes until then.
+    using LazyRangeListener = std::function<void(u32 address, u32 size, bool added)>;
+    std::size_t add_lazy_range_listener(LazyRangeListener l) {
+        lazy_range_listeners_.emplace_back(++lazy_listener_id_, std::move(l));
+        return lazy_listener_id_;
+    }
+    void remove_lazy_range_listener(std::size_t id) {
+        std::erase_if(lazy_range_listeners_, [id](const auto& l) { return l.first == id; });
+    }
+    // true when a deferred range still covers some byte of [address, address + size)
+    bool lazy_covers(u32 address, u32 size) const noexcept;
+
 private:
+    std::vector<std::pair<std::size_t, LazyRangeListener>> lazy_range_listeners_;
+    void lazy_range_event(u32 address, u32 size, bool added) {
+        for (const auto& [id, f] : lazy_range_listeners_) f(address, size, added);
+    }
     struct Lazy {
         u32 address{0}, size{0};
         LazyFill fill;
@@ -198,8 +229,9 @@ private:
         std::string name;
         u32 base;
         u32 size;
-        std::unique_ptr<u8[]> ram; // non-null for RAM
-        MmioDevice* device;        // non-null for MMIO
+        std::unique_ptr<u8[], RamFree> ram; // non-null for RAM
+        MmioDevice* device;                 // non-null for MMIO
+        int fd{-1};                         // shared memory object of the RAM (memfd), or -1
     };
 
     bool add_region(Region region);

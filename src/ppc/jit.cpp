@@ -384,6 +384,9 @@ struct Jit::Compiler {
     bool fast_fp = false;   // Jit::set_fast_fp
     void fp_fast(fpu::Op op, bool single, u8 va, u8 vb, u8 vc, u8 out);
     u32 tlb_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
+    bool fastmem = false;           // Jit::set_fastmem: integer loads through Jit::fastmem_base_
+    u32 fastmem_off = 0;            // offset from x21 of fastmem_base_
+    std::vector<std::pair<u32, u32>> fm_sites; // (fastmem load, its slow path) word indices
     u64 ext_line_addr = 0;          // address of Cpu::external_line_ (bool), read after mtmsr
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
     // (and x15 = its write stamp pointer for stores); otherwise branch to `miss`.
@@ -602,15 +605,26 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
     ea_into(1);
     std::vector<Emitter::Label> miss;
     if (load) {
-        // fast path: RAM through the translation cache (guest memory is big-endian)
-        tlb_probe(size, false, miss);
-        e.ldr_reg(size, T0, 14, 1);
+        std::size_t fm_site = 0;
+        if (fastmem) {
+            // fastmem: one load from the view of the address space; a fault there (not
+            // RAM seen the standard way) turns it into a jump to the slow path below
+            e.ldr(8, 14, kSelf, fastmem_off);
+            fm_site = fm_sites.size();
+            fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+            e.ldr_reg(size, T0, 14, 1);
+        } else {
+            // fast path: RAM through the translation cache (guest memory is big-endian)
+            tlb_probe(size, false, miss);
+            e.ldr_reg(size, T0, 14, 1);
+        }
         if (!reverse) {
             if (size == 4U) e.rev(false, T0, T0);
             else if (size == 2U) e.rev16(false, T0, T0);
             if (sign) e.sxth(false, T0, T0);
         }
         const auto join = e.b();
+        if (fastmem) fm_sites[fm_site].second = static_cast<u32>(e.here());
         for (auto l : miss) e.bind_here(l);
         e.movz(false, 2, static_cast<u16>(size));
         e.mov(true, 3, kExit);
@@ -2124,6 +2138,7 @@ Jit::Jit(Cpu& cpu, mem::Bus& bus) : cpu_(cpu), bus_(bus) {
 }
 
 Jit::~Jit() {
+    fastmem_release();
     bus_.set_code_invalidation_handler(nullptr);
     bus_.remove_lazy_listener(lazy_listener_);
 }
@@ -2140,6 +2155,7 @@ void Jit::clear() {
     blocks_.clear();
     page_blocks_.clear();
     retired_blocks_.clear();
+    fastmem_sites_.clear();
     if (code_) code_->reset();
 }
 
@@ -2334,7 +2350,7 @@ void Jit::tlb_check_context() {
     now.dbat = s.dbat;
     now.locked = cpu_.locked_cache_generation_;
     now.cpu_observers = bus_.observes_cpu_writes();
-    if (!(now == tlb_context_)) { tlb_flush(); tlb_context_ = now; }
+    if (!(now == tlb_context_)) { tlb_flush(); tlb_context_ = now; fastmem_check_context(); }
 }
 
 namespace {
@@ -2352,8 +2368,10 @@ bool host_fp_control_is_default() noexcept {
 } // namespace
 
 bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::string& error, u32* linked_offset,
-                  std::vector<u32>* sites) {
+                  std::vector<u32>* sites, std::vector<std::pair<u32, u32>>* fastmem_sites) {
     Compiler c;
+    c.fastmem = fastmem();
+    c.fastmem_off = static_cast<u32>(reinterpret_cast<const char*>(&fastmem_base_) - reinterpret_cast<const char*>(this));
     c.link_ctx_off = static_cast<u32>(reinterpret_cast<const char*>(&link_context_) - reinterpret_cast<const char*>(this));
     c.native_fp = native_fp_;
     c.fast_fp = fast_fp_;
@@ -2364,7 +2382,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     if (time_.cycles_per_tick != 0U)
         c.time_off = static_cast<u32>(reinterpret_cast<const char*>(&time_) - reinterpret_cast<const char*>(this));
     // both must be reachable with scaled LDR offsets from x21 (they are the first members)
-    if (c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
+    if (c.fastmem_off >= 32768U || (c.fastmem_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
         c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off >= (1U << 24) ||
         (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U) {
         error = "Jit layout: translation cache out of reach";
@@ -2407,6 +2425,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     words = std::move(c.e.words());
     if (linked_offset != nullptr) *linked_offset = c.linked_entry;
     if (sites != nullptr) *sites = std::move(c.sites);
+    if (fastmem_sites != nullptr) *fastmem_sites = std::move(c.fm_sites);
     return true;
 }
 
@@ -2492,8 +2511,9 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
         blocks_.erase(it);
     }
     std::vector<u32> words, site_words;
+    std::vector<std::pair<u32, u32>> fm_words;
     u32 count = 0, linked_offset = 0;
-    if (!compile(pc, pa, words, count, error, &linked_offset, &site_words)) {
+    if (!compile(pc, pa, words, count, error, &linked_offset, &site_words, &fm_words)) {
         no_block_[pc] = pa;
         page_blocks_[pa >> 12];                 // keep the page tracked so a write clears the entry
         bus_.mark_code_page(pa & ~0xFFFU);
@@ -2511,6 +2531,7 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     b->busy_wait = busy_wait_loop(bus_.ram_pointer(pa, count * 4U), count, pc);
     Block* raw = b.get();
     for (const u32 w : site_words) sites_[code + w] = raw;
+    for (const auto& [load, slow] : fm_words) fastmem_sites_[code + load] = code + slow;
     blocks_[pc] = std::move(b);
     const u32 first = pa >> 12, last = (pa + count * 4U - 1U) >> 12;
     for (u32 p = first; p <= last; ++p) { page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); tlb_drop_writes_to(p << 12); }

@@ -4,6 +4,12 @@
 #include <cstring>
 #include <utility>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace orca::mem {
 
 Bus::Bus()
@@ -11,7 +17,33 @@ Bus::Bus()
       page_region_(std::make_unique<u16[]>(kPageCount)),
       code_pages_(std::make_unique<u64[]>(kPageCount / 64U)), page_epoch_(std::make_unique<u64[]>(kEpochPages)) {}
 
-Bus::~Bus() = default;
+Bus::~Bus() {
+#if defined(__linux__)
+    for (auto& r : regions_)
+        if (r.fd >= 0) ::close(r.fd);
+#endif
+}
+
+void RamFree::operator()(u8* p) const noexcept {
+#if defined(__linux__)
+    if (mapped) { ::munmap(p, size); return; }
+#endif
+    delete[] p;
+}
+
+std::vector<Bus::RamBlock> Bus::ram_blocks() const {
+    std::vector<RamBlock> out;
+    for (std::size_t i = 1; i < regions_.size(); ++i)
+        if (regions_[i].ram) out.push_back({regions_[i].base, regions_[i].size, regions_[i].fd});
+    return out;
+}
+
+bool Bus::lazy_covers(u32 address, u32 size) const noexcept {
+    const u64 end = static_cast<u64>(address) + (size == 0U ? 1U : size);
+    for (const Lazy& l : lazy_)
+        if (static_cast<u64>(l.address) + l.size > address && l.address < end) return true;
+    return false;
+}
 
 bool Bus::add_region(Region region) {
     if (region.size == 0U) return false;
@@ -31,7 +63,24 @@ bool Bus::add_region(Region region) {
 bool Bus::map_ram(std::string name, u32 base, u32 size) {
     Region r{std::move(name), base, size, nullptr, nullptr};
     if (size == 0U) return false;
-    r.ram = std::make_unique<u8[]>(size); // value-initialised -> zero
+#if defined(__linux__) && defined(SYS_memfd_create)
+    // a shared memory object (zero-filled), so that the JIT can map the same pages at
+    // the guest addresses (fastmem); plain heap memory if the kernel refuses
+    const int fd = static_cast<int>(::syscall(SYS_memfd_create, "orca-ram", 1U /* MFD_CLOEXEC */));
+    if (fd >= 0) {
+        void* p = MAP_FAILED;
+        if (::ftruncate(fd, static_cast<off_t>(size)) == 0) p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) {
+            r.ram = std::unique_ptr<u8[], RamFree>(static_cast<u8*>(p), RamFree{size, true});
+            r.fd = fd;
+            if (add_region(std::move(r))) return true;
+            ::close(fd); // the region (and its mapping) was dropped
+            return false;
+        }
+        ::close(fd);
+    }
+#endif
+    r.ram = std::unique_ptr<u8[], RamFree>(new u8[size](), RamFree{size, false}); // value-initialised -> zero
     return add_region(std::move(r));
 }
 
@@ -188,10 +237,16 @@ bool Bus::set_lazy(u32 address, u32 size, LazyFill fill, bool dense) {
         const Lazy& l = lazy_[i];
         const u64 lend = static_cast<u64>(l.address) + l.size;
         if (lend <= address || l.address >= end) { ++i; continue; }
-        if (dense && l.address >= address && lend <= end) { lazy_.erase(lazy_.begin() + static_cast<std::ptrdiff_t>(i)); continue; }
+        if (dense && l.address >= address && lend <= end) {
+            const u32 a = l.address, sz = l.size;
+            lazy_.erase(lazy_.begin() + static_cast<std::ptrdiff_t>(i));
+            lazy_range_event(a, sz, false);
+            continue;
+        }
         lazy_fill_at(i); // partial overlap: its bytes outside the new range must appear
     }
     lazy_.push_back(Lazy{address, size, std::move(fill)});
+    lazy_range_event(address, size, true);
     for (const auto& [id, f] : lazy_listeners_) f();
     after_write(address, size, AccessSource::Dma); // the write happened now (write stamps, observers)
     return true;
@@ -203,6 +258,7 @@ void Bus::lazy_fill_at(std::size_t index) {
     Region* r = region_for(l.address);
     ++lazy_fills_;
     l.fill(r->ram.get() + (l.address - r->base));
+    lazy_range_event(l.address, l.size, false);
 }
 
 void Bus::lazy_touch(u32 address, u32 size) {

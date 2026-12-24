@@ -412,13 +412,16 @@ TEST_CASE(jit_translates_blocks_on_any_host) {
     }
 }
 
-TEST_CASE(jit_matches_interpreter_on_random_programs) {
+// `fastmem`: the JIT side uses fastmem (Jit::set_fastmem): real-mode programs read
+// through the physical view, DBAT0 programs (non-standard mappings) fault and their
+// loads move to the bus path.
+void random_programs(bool fastmem) {
     if (!jit::host_can_execute()) {
         std::printf("[jit] host is not AArch64: execution equivalence runs on the ARM64 CI\n");
         return;
     }
     Rng rng{0x0DDB1A5E5EEDULL};
-    u64 total_steps = 0, block_steps = 0, programs = 0, interp_steps = 0, invalidations = 0;
+    u64 total_steps = 0, block_steps = 0, programs = 0, interp_steps = 0, invalidations = 0, fm_patches = 0;
     unsigned failures = 0;
     for (int p = 0; p < 3000 / kScale; ++p) {
         const u32 len = 8U + rng.u(56);
@@ -432,6 +435,7 @@ TEST_CASE(jit_matches_interpreter_on_random_programs) {
         setup(b, rb, prog);
         Jit j(*b.cpu, b.bus);
         CHECK(j.can_execute());
+        if (fastmem) CHECK(j.set_fastmem(true));
         const u64 n = 200U + rng.u(800);
         const RunEnd ea = run_interp(a, n);
         const RunEnd eb = run_jit(j, n);
@@ -456,6 +460,7 @@ TEST_CASE(jit_matches_interpreter_on_random_programs) {
             setup(c, rc, prog);
             setup(d, rd, prog);
             Jit jd(*d.cpu, d.bus);
+            if (fastmem) (void)jd.set_fastmem(true);
             u64 k = 0;
             while (k < n) {
                 const CpuState before = d.s();
@@ -496,6 +501,7 @@ TEST_CASE(jit_matches_interpreter_on_random_programs) {
         block_steps += j.stats().block_steps;
         interp_steps += j.stats().interpreter_steps;
         invalidations += j.stats().invalidations;
+        fm_patches += j.stats().fastmem_patches;
         ++programs;
     }
     CHECK_EQ(failures, 0U);
@@ -505,7 +511,14 @@ TEST_CASE(jit_matches_interpreter_on_random_programs) {
                 static_cast<unsigned long long>(invalidations));
     CHECK(block_steps > total_steps / 2U); // most of the work really ran as native code
     CHECK(invalidations > 0U);
+    if (fastmem) {
+        std::printf("[jit] fastmem: %llu loads moved to the bus path by a fault\n", static_cast<unsigned long long>(fm_patches));
+        CHECK(fm_patches > 0U); // the DBAT0 programs' loads fault (non-standard mapping)
+    }
 }
+
+TEST_CASE(jit_matches_interpreter_on_random_programs) { random_programs(false); }
+TEST_CASE(jit_fastmem_matches_interpreter_on_random_programs) { random_programs(true); }
 
 TEST_MAIN("jit")
 
@@ -801,12 +814,14 @@ namespace {
 // Runs `n` steps from `pc` with the interpreter and with the JIT on two machines
 // set up by `init`; true when state, retired count, RAM (first 1 MiB) and write
 // stamps are identical. `between` runs on both machines after each run of `slice` steps.
+bool g_fastmem = false; // lockstep_same: the JIT side uses fastmem
 template <class Init, class Between>
 bool lockstep_same(Init init, u64 n, u64 slice, Between between, Jit::Stats* stats = nullptr) {
     Machine a(kCode), b(kCode);
     init(a);
     init(b);
     Jit j(*b.cpu, b.bus);
+    if (g_fastmem) (void)j.set_fastmem(true);
     for (u64 done = 0; done < n; done += slice) {
         (void)run_interp(a, slice);
         (void)run_jit(j, slice);
@@ -1029,6 +1044,64 @@ TEST_CASE(jit_directed_msr_changes_beyond_ee_and_problem_state) {
         m.s().msr |= 0x4000U;                                         // MSR[PR]
     };
     CHECK(lockstep_same(user, 200, 50, nothing));
+}
+
+TEST_CASE(jit_fastmem_loads_through_the_standard_bat_view) {
+    if (!jit::host_can_execute()) return;
+    // the SDK's BATs: 0x80000000 and 0xC0000000 (uncached) -> MEM1. lwz/lhz/lha/lbz/lwzx
+    // and lwbrx through both aliases, and in real mode: same results as the interpreter,
+    // no translation-cache probe, no fault
+    auto prog = [&](Machine& m, bool translated) {
+        const u32 hi = translated ? 0x8001U : 0x0001U, hi2 = translated ? 0xC001U : 0x0001U;
+        m.code(kCode, {D(15, 4, 0, hi), D(15, 5, 0, hi2), D(14, 6, 0, 0x40),
+                       D(32, 3, 4, 0x10), D(40, 7, 4, 0x22), D(42, 8, 5, 0x36), D(34, 9, 5, 0x41),
+                       X31(23, 10, 4, 6, false), X31(534, 11, 5, 6, false),
+                       XO(266, 12, 3, 7, false, false), XO(266, 12, 12, 8, false, false), XO(266, 12, 12, 9, false, false),
+                       B(-0x30)});
+        for (u32 a = 0; a < 0x100U; a += 4) m.bus.write32(kData + a, (0x01020304U * (a + 1U)) ^ 0xA5C3F00FU);
+        m.s().pc = kCode;
+        if (translated) {
+            m.s().msr = MSR_DR;
+            m.s().dbat[0] = BatPair{0x800003FFU, 0x00000002U}; // 32 MiB, Vs Vp; read/write
+            m.s().dbat[1] = BatPair{0xC00003FFU, 0x0000002AU}; // uncached, guarded
+        }
+    };
+    g_fastmem = true;
+    for (bool translated : {false, true}) {
+        Jit::Stats st{};
+        CHECK(lockstep_same([&](Machine& m) { prog(m, translated); }, 1300, 130, nothing, &st));
+        CHECK_EQ(st.tlb_fill_calls, 0U);
+        CHECK_EQ(st.fastmem_patches, 0U);
+        CHECK_EQ(st.helper_steps, 0U);
+        CHECK(st.block_steps >= 1100U);
+    }
+    g_fastmem = false;
+}
+
+TEST_CASE(jit_fastmem_waits_for_deferred_ram) {
+    if (!jit::host_can_execute()) return;
+    // a load from RAM whose contents are deferred (an EFB copy still on the GPU): the
+    // fault sends that execution through the bus, which fills the range; the load is
+    // not moved to the bus path for good and reads the view again afterwards
+    Machine m(kCode);
+    m.code(kCode, {D(15, 4, 0, 0x0001), D(32, 3, 4, 0x80), B(-4)});
+    m.bus.write32(kData + 0x80, 0x11111111U);
+    m.s().pc = kCode;
+    Jit j(*m.cpu, m.bus);
+    CHECK(j.set_fastmem(true));
+    (void)run_jit(j, 40);
+    CHECK_EQ(m.s().gpr[3], 0x11111111U);
+    CHECK(m.bus.set_lazy(kData, 0x1000U, [](u8* dst) { for (u32 i = 0; i < 0x1000U; ++i) dst[i] = static_cast<u8>(0x40 + (i & 3U)); }));
+    (void)run_jit(j, 40);
+    CHECK_EQ(m.s().gpr[3], 0x40414243U);
+    CHECK_EQ(m.bus.lazy_ranges(), 0U);
+    CHECK(j.stats().fastmem_deferred >= 1U);
+    CHECK_EQ(j.stats().fastmem_patches, 0U);
+    m.bus.write32(kData + 0x80, 0x22222222U);
+    const u64 deferred = j.stats().fastmem_deferred;
+    (void)run_jit(j, 40);
+    CHECK_EQ(m.s().gpr[3], 0x22222222U);
+    CHECK_EQ(j.stats().fastmem_deferred, deferred);
 }
 
 TEST_CASE(jit_directed_plain_sprs_stay_in_the_block) {

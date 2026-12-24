@@ -108,6 +108,7 @@ bool Emulator::make_system(bool wii, std::string& error) {
     cfg.fast_disc_speed = settings_.fast_disc_speed;
     cfg.jit_overshoot = settings_.jit_overshoot;
     cfg.jit_fast_fp = settings_.jit_fast_fp;
+    cfg.jit_fastmem = settings_.jit_fastmem;
     // DSP ROM dumps (big-endian 16-bit words)
     std::vector<u16> irom, coef;
     const auto words = [](const std::string& path, std::size_t n, std::vector<u16>& out) {
@@ -791,6 +792,11 @@ std::string Emulator::diagnostics() {
                               per(now.links - host_mark_.links), per(now.busy - host_mark_.busy), per(now.overshoots - host_mark_.overshoots),
                               cb != nullptr && cb->dual_mapped() ? "dual-mapped (no mprotect)" : "single mapping (mprotect)",
                               per(now.protects - host_mark_.protects));
+                out += b;
+                const auto& jst = sys_->jit()->stats();
+                std::snprintf(b, sizeof b, "; fastmem %s (%llu loads moved to the bus path, %llu deferred-RAM detours)",
+                              sys_->jit()->fastmem() ? "on" : "off", static_cast<unsigned long long>(jst.fastmem_patches),
+                              static_cast<unsigned long long>(jst.fastmem_deferred));
             } else {
                 std::snprintf(b, sizeof b, "\nCPU interpreter only (JIT off or unavailable): %.0f slices", per(now.slices - host_mark_.slices));
             }
