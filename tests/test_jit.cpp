@@ -1781,3 +1781,153 @@ TEST_CASE(jit_directed_links_across_contexts_with_a_shared_page) {
     CHECK(lockstep_same(init, 30 * 37, 37, flip, &st));
     CHECK(st.links > 0U);
 }
+
+// Cost table: AArch64 instructions emitted per guest instruction, with the app's
+// settings (fast floating point, fastmem). Each row translates 16 and 8 copies of
+// the instruction in one block (registers varied so nothing folds) and divides the
+// difference by 8, which removes the block's entry and exit. It does not run
+// anything: it is the size of the code on the common path plus its slow paths,
+// a measure to reduce on any host.
+namespace {
+struct CostRow { const char* name; u32 (*make)(u32 k); };
+double cost_of(Machine& m, bool fast, u32 (*make)(u32), u32 n) {
+    std::vector<u32> prog;
+    for (u32 k = 0; k < n; ++k) prog.push_back(make(k));
+    prog.push_back(0x4E800020U); // blr
+    for (std::size_t k = 0; k < prog.size(); ++k) m.bus.write32(kCode + 0x1000U + 4U * static_cast<u32>(k), prog[k]);
+    Jit j(*m.cpu, m.bus);
+    j.set_fast_fp(fast);
+    if (fast) (void)j.set_fastmem(true);
+    std::vector<u32> w;
+    u32 count = 0;
+    std::string err;
+    if (!j.translate_for_test(kCode + 0x1000U, w, count, err) || count != n + 1U) return -1.0;
+    if (const char* d = std::getenv("ORCA_JIT_DUMP"); d != nullptr && n == 2U) {
+        std::ofstream f(std::string(d) + ".txt", std::ios::app);
+        for (u32 x : w) f << "0x" << std::hex << (x & 0xFF) << " 0x" << ((x >> 8) & 0xFF) << " 0x" << ((x >> 16) & 0xFF) << " 0x" << (x >> 24) << "\n";
+    }
+    return static_cast<double>(w.size());
+}
+} // namespace
+
+TEST_CASE(jit_cost_per_guest_instruction) {
+    Machine m(kCode);
+    m.s().gpr[28] = kData;
+    m.s().msr |= MSR_FP;
+    const CostRow rows[] = {
+        {"addi", [](u32 k) { return D(14, 3 + k % 8, 3 + (k + 1) % 8, 4); }},
+        {"add", [](u32 k) { return XO(266, 3 + k % 8, 3 + (k + 1) % 8, 3 + (k + 2) % 8, false, false); }},
+        {"add.", [](u32 k) { return XO(266, 3 + k % 8, 3 + (k + 1) % 8, 3 + (k + 2) % 8, false, true); }},
+        {"rlwinm", [](u32 k) { return M(21, 3 + k % 8, 3 + (k + 1) % 8, 3, 0, 28, false); }},
+        {"cmpwi", [](u32 k) { return D(11, (k % 8) << 2, 3 + k % 8, 7); }},
+        {"lwz", [](u32 k) { return D(32, 3 + k % 8, 28, 4 * k); }},
+        {"stw", [](u32 k) { return D(36, 3 + k % 8, 28, 4 * k); }},
+        {"lbz", [](u32 k) { return D(34, 3 + k % 8, 28, k); }},
+        {"sth", [](u32 k) { return D(44, 3 + k % 8, 28, 2 * k); }},
+        {"lfs", [](u32 k) { return D(48, 1 + k % 8, 28, 4 * k); }},
+        {"stfs", [](u32 k) { return D(52, 1 + k % 8, 28, 4 * k); }},
+        {"lfd", [](u32 k) { return D(50, 1 + k % 8, 28, 8 * k); }},
+        {"fmuls", [](u32 k) { return 59U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 16 | (1 + (k + 2) % 8) << 6 | 25U << 1; }},
+        {"fmadds", [](u32 k) { return 59U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 16 | (1 + (k + 3) % 8) << 11 | (1 + (k + 2) % 8) << 6 | 29U << 1; }},
+        {"fadd", [](u32 k) { return 63U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 16 | (1 + (k + 2) % 8) << 11 | 21U << 1; }},
+        {"fmr", [](u32 k) { return 63U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 11 | 72U << 1; }},
+        {"ps_add", [](u32 k) { return 4U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 16 | (1 + (k + 2) % 8) << 11 | 21U << 1; }},
+        {"ps_madd", [](u32 k) { return 4U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 16 | (1 + (k + 3) % 8) << 11 | (1 + (k + 2) % 8) << 6 | 29U << 1; }},
+        {"ps_merge00", [](u32 k) { return 4U << 26 | (1 + k % 8) << 21 | (1 + (k + 1) % 8) << 16 | (1 + (k + 2) % 8) << 11 | 528U << 1; }},
+        {"psq_l", [](u32 k) { return 56U << 26 | (1 + k % 8) << 21 | 28U << 16 | (8U * k & 0xFFFU); }},
+        {"psq_st", [](u32 k) { return 60U << 26 | (1 + k % 8) << 21 | 28U << 16 | (8U * k & 0xFFFU); }},
+    };
+    std::printf("[jit] AArch64 instructions per guest instruction (fast FP + fastmem | exact)\n");
+    for (const CostRow& r : rows) {
+        if (const char* only = std::getenv("ORCA_JIT_DUMP_OP"); only != nullptr && std::string(only) == r.name)
+            (void)cost_of(m, true, r.make, 2);
+        const double f16 = cost_of(m, true, r.make, 16), f8 = cost_of(m, true, r.make, 8);
+        const double x16 = cost_of(m, false, r.make, 16), x8 = cost_of(m, false, r.make, 8);
+        CHECK(f16 > 0.0 && f8 > 0.0 && x16 > 0.0 && x8 > 0.0);
+        std::printf("    %-11s %6.1f | %6.1f\n", r.name, (f16 - f8) / 8.0, (x16 - x8) / 8.0);
+    }
+}
+
+TEST_CASE(jit_fast_fp_loads_give_the_interpreters_values) {
+    if (!jit::host_can_execute()) return;
+    // Fast floating point loads (lfs, lfsx, lfsu, lfd, psq_l with a float GQR, both
+    // sizes) use the host's single -> double conversion and, with fastmem, one load
+    // from the view: the same values as the interpreter for normals, zeros of both
+    // signs, denormals, infinities and quiet NaNs (signalling NaNs are the one
+    // difference fast mode allows, so none is loaded here)
+    const u32 words[] = {0x3FC00000U, 0x00000000U, 0x80000000U, 0x00000001U, 0x807FFFFFU, 0x7F800000U,
+                         0xFF800000U, 0x7FC00001U, 0x7F7FFFFFU, 0xC2F6E979U, 0x00800000U, 0x3EAAAAABU};
+    for (const bool fastmem : {false, true}) {
+        auto init = [&](Machine& m) {
+            for (u32 k = 0; k < 12U; ++k) m.bus.write32(kData + 4U * k, words[k]);
+            std::vector<u32> prog;
+            for (u32 k = 0; k < 8U; ++k) prog.push_back(D(48, 1 + k, 28, 4 * k));                // lfs f1..f8
+            prog.push_back(X31(535, 9, 28, 30));                                                  // lfsx f9 (r30 = 32)
+            prog.push_back(D(49, 10, 29, 36));                                                    // lfsu f10, 36(r29)
+            prog.push_back(D(50, 11, 28, 8));                                                     // lfd f11
+            for (u32 k = 0; k < 6U; ++k) prog.push_back(56U << 26 | (12 + k) << 21 | 28U << 16 | (8U * k)); // psq_l f12..f17 (pairs)
+            prog.push_back(56U << 26 | 18U << 21 | 28U << 16 | 1U << 15 | 12U);                  // psq_l f18, w = 1
+            prog.push_back(B(0));
+            m.code(kCode, std::initializer_list<u32>{});
+            for (std::size_t k = 0; k < prog.size(); ++k) m.bus.write32(kCode + 4U * static_cast<u32>(k), prog[k]);
+            m.s().pc = kCode;
+            m.s().msr = MSR_FP;
+            m.s().hid2 = HID2_PSE | HID2_LSQE;
+            m.s().gpr[28] = kData;
+            m.s().gpr[29] = kData;
+            m.s().gpr[30] = 32;
+        };
+        Machine a(kCode), b(kCode);
+        init(a);
+        init(b);
+        Jit j(*b.cpu, b.bus);
+        j.set_fast_fp(true);
+        if (fastmem) CHECK(j.set_fastmem(true));
+        (void)run_interp(a, 19);
+        (void)run_jit(j, 19);
+        for (unsigned r = 0; r < 32; ++r) {
+            CHECK_EQ(a.s().fpr[r].ps0, b.s().fpr[r].ps0);
+            CHECK_EQ(a.s().fpr[r].ps1, b.s().fpr[r].ps1);
+        }
+        CHECK_EQ(a.s().gpr[29], b.s().gpr[29]);
+        CHECK_EQ(a.s().pc, b.s().pc);
+        CHECK_EQ(j.stats().helper_steps, 0U);
+        CHECK(j.stats().block_steps >= 18U);
+    }
+}
+
+TEST_CASE(jit_fp_checks_once_per_block_until_an_interpreter_call) {
+    if (!jit::host_can_execute()) return;
+    // fadds; mtfsfi 7,1 (round toward zero: an interpreter call); fadds again. The
+    // checks made at the first fadds no longer hold after the call: the second fadds
+    // must see FPSCR[RN] = 1 and leave for the interpreter, which rounds toward zero
+    // (1 + 1.5 * 2^-24 is 1 + 2^-23 to nearest, 1 toward zero). Then the same with
+    // MSR[FP] = 0: the first fadds leaves, the interpreter takes the FP unavailable
+    // exception.
+    for (const bool fp_on : {true, false}) {
+        auto init = [&](Machine& m) {
+            m.code(kCode, {59U << 26 | 3U << 21 | 1U << 16 | 2U << 11 | 21U << 1,         // fadds f3,f1,f2
+                           63U << 26 | 7U << 23 | 1U << 12 | 134U << 1,                    // mtfsfi 7,1
+                           59U << 26 | 4U << 21 | 1U << 16 | 2U << 11 | 21U << 1,         // fadds f4,f1,f2
+                           B(0)});
+            m.s().pc = kCode;
+            m.s().msr = fp_on ? MSR_FP : 0U;
+            m.s().fpr[1] = {0x3FF0000000000000ULL, 0x3FF0000000000000ULL}; // 1
+            m.s().fpr[2] = {0x3E78000000000000ULL, 0x3E78000000000000ULL}; // 1.5 * 2^-24
+        };
+        Machine a(kCode), b(kCode);
+        init(a);
+        init(b);
+        Jit j(*b.cpu, b.bus);
+        j.set_fast_fp(true);
+        (void)run_interp(a, 4);
+        (void)run_jit(j, 4);
+        for (unsigned r = 0; r < 8; ++r) CHECK_EQ(a.s().fpr[r].ps0, b.s().fpr[r].ps0);
+        CHECK_EQ(a.s().pc, b.s().pc);
+        CHECK_EQ(a.s().srr0, b.s().srr0);
+        if (fp_on) {
+            CHECK_EQ(b.s().fpr[3].ps0, 0x3FF0000020000000ULL); // to nearest
+            CHECK_EQ(b.s().fpr[4].ps0, 0x3FF0000000000000ULL); // toward zero
+        }
+    }
+}

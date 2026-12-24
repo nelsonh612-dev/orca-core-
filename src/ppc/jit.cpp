@@ -2,6 +2,8 @@
 //
 // Register use in translated code (AAPCS64):
 //   x19 = CpuState*, x20 = JitExit*, x21 = Jit*   (callee-saved, set in the prologue)
+//   x29 = Jit::fastmem_base_ (loaded in the prologue: the base changes only in Jit::run,
+//         between calls of translated code)
 //   x22-x28 = cache of guest GPRs (callee-saved, survive helper calls)
 //   w8-w15 = temporaries, x0-x3 = helper arguments, x16 = helper address
 // CR, XER, LR and CTR stay in CpuState and are read/written where used.
@@ -32,7 +34,7 @@ using jit::ZR;
 
 namespace {
 
-constexpr Reg kState = 19, kExit = 20, kSelf = 21;
+constexpr Reg kState = 19, kExit = 20, kSelf = 21, kFastmemBase = 29;
 constexpr Reg kCacheFirst = 22, kCacheCount = 7;
 constexpr Reg T0 = 8, T1 = 9, T2 = 10, T3 = 11, T4 = 12;
 
@@ -183,6 +185,22 @@ struct Jit::Compiler {
         dirty[static_cast<unsigned>(i)] = true;
         last_use[static_cast<unsigned>(i)] = ++clock;
         return static_cast<Reg>(kCacheFirst + i);
+    }
+    // host register that will receive guest GPR g, not yet written: the slot is
+    // taken but stays clean (a path that leaves before the write must not store
+    // it); mark_written(g) once the value is there
+    Reg def_late(unsigned g, unsigned keep_a = 99, unsigned keep_b = 99) {
+        int i = find(g);
+        if (i < 0) {
+            i = static_cast<int>(victim(keep_a, keep_b));
+            slot[static_cast<unsigned>(i)] = static_cast<int>(g);
+        }
+        last_use[static_cast<unsigned>(i)] = ++clock;
+        return static_cast<Reg>(kCacheFirst + i);
+    }
+    void mark_written(unsigned g) {
+        const int i = find(g);
+        if (i >= 0) dirty[static_cast<unsigned>(i)] = true;
     }
     void flush_dirty() {
         for (unsigned i = 0; i < kCacheCount; ++i)
@@ -363,6 +381,7 @@ struct Jit::Compiler {
         e.mov(true, kState, 0);
         e.mov(true, kExit, 1);
         e.mov(true, kSelf, 2);
+        e.ldr(8, kFastmemBase, kSelf, fastmem_off);
     }
     void epilogue() {
         const auto at = e.here();
@@ -400,7 +419,17 @@ struct Jit::Compiler {
     // `clean`: the register cache is written back and marked clean (otherwise
     // dirty registers are stored but stay dirty, for code that merges with a
     // path that did not store them).
-    void interp_call(u32 ins, u32 pc, u32 i, bool generic, bool update, unsigned ureg, bool clean);
+    void interp_call(u32 ins, u32 pc, u32 i, bool generic, bool update, unsigned ureg, bool clean,
+                     bool keeps_fp_guards = false);
+
+    // Floating point preconditions checked once per block (until an interpreter call
+    // that may change them): MSR[FP], HID2[PSE] and [LSQE], and FPSCR with no enabled
+    // exception and round to nearest. A failed check leaves the block for the
+    // interpreter at that instruction, so the instructions after it rely on the check
+    // instead of repeating it (Dolphin checks MSR[FP] once per block too).
+    bool g_fp = false, g_pse = false, g_lsqe = false, g_fpscr = false;
+    void fp_guards_reset() { g_fp = g_pse = g_lsqe = g_fpscr = false; }
+    void fp_guard(u32 pc, u32 i, bool pse, bool lsqe, bool fpscr);
 
     // --- native floating point (see fp_native) -------------------------------
     std::vector<Emitter::Label> to_slow; // branches to the instruction's interpreter call
@@ -605,25 +634,27 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
     ea_into(1);
     std::vector<Emitter::Label> miss;
     if (load) {
+        // the value goes straight into rt's cache register (not with the update forms:
+        // the EA is recomputed from rA/rB afterwards, and rB may be rt)
+        const Reg d = update ? T0 : def_late(rt, ra);
         std::size_t fm_site = 0;
         Emitter::Label after_load = 0;
         if (fastmem) {
             // fastmem: one load from the view of the address space; a fault there goes
             // to the translation-cache path below (once, or for good: jit_fastmem.cpp)
-            e.ldr(8, 14, kSelf, fastmem_off);
             fm_site = fm_sites.size();
             fm_sites.push_back({static_cast<u32>(e.here()), 0U});
-            e.ldr_reg(size, T0, 14, 1);
+            e.ldr_reg(size, d, kFastmemBase, 1);
             after_load = e.here();
         } else {
             // fast path: RAM through the translation cache (guest memory is big-endian)
             tlb_probe(size, false, miss);
-            e.ldr_reg(size, T0, 14, 1);
+            e.ldr_reg(size, d, 14, 1);
         }
         if (!reverse) {
-            if (size == 4U) e.rev(false, T0, T0);
-            else if (size == 2U) e.rev16(false, T0, T0);
-            if (sign) e.sxth(false, T0, T0);
+            if (size == 4U) e.rev(false, d, d);
+            else if (size == 2U) e.rev16(false, d, d);
+            if (sign) e.sxth(false, d, d);
         }
         const auto join = e.b();
         if (fastmem) {
@@ -631,7 +662,7 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
             // without fastmem (MMIO and the rest miss there and reach the bus below)
             fm_sites[fm_site].second = static_cast<u32>(e.here());
             tlb_probe(size, false, miss);
-            e.ldr_reg(size, T0, 14, 1);
+            e.ldr_reg(size, d, 14, 1);
             e.b_to(after_load);
         }
         for (auto l : miss) e.bind_here(l);
@@ -641,16 +672,21 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         const auto ok = e.cbnz(false, 0);
         exit_const(pc, i, kExitFallback);
         e.bind_here(ok);
-        e.ldr(4, T0, kExit, 4);
+        e.ldr(4, d, kExit, 4);
         if (reverse) {
-            if (size == 4U) e.rev(false, T0, T0);
-            else { e.rev16(false, T0, T0); e.uxth(T0, T0); }
+            if (size == 4U) e.rev(false, d, d);
+            else { e.rev16(false, d, d); e.uxth(d, d); }
         } else if (sign) {
-            e.sxth(false, T0, T0);
+            e.sxth(false, d, d);
         }
         e.bind_here(join);
-        if (update) { ea_into(T1); e.mov(false, def(ra, rt), T1); }
-        e.mov(false, def(rt, ra), T0);
+        if (update) {
+            ea_into(T1);
+            e.mov(false, def(ra, rt), T1);
+            e.mov(false, def(rt, ra), T0);
+        } else {
+            mark_written(rt);
+        }
     } else {
         const Reg v = value_reg_;
         tlb_probe(size, true, miss);
@@ -1074,7 +1110,11 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
     }
 }
 
-void Jit::Compiler::interp_call(u32 ins, u32 pc, u32 i, bool generic, bool update, unsigned ureg, bool clean) {
+void Jit::Compiler::interp_call(u32 ins, u32 pc, u32 i, bool generic, bool update, unsigned ureg, bool clean,
+                                 bool keeps_fp_guards) {
+    // an FP instruction whose checks passed cannot change MSR, HID2 or the FPSCR
+    // enables and rounding mode when the interpreter runs it; anything else may
+    if (!keeps_fp_guards) fp_guards_reset();
     flush_dirty();
     if (clean) after_flush_clean();
     e.mov_imm(false, 1, ins);
@@ -1312,6 +1352,37 @@ void Jit::Compiler::fp_commit(bool rc) {
 // fpu::store_single) where they are plain bit moves; everything else (FP unavailable,
 // unaligned EA, translation-cache miss, a single NaN or denormal to load, a double
 // below the single range to store) runs the interpreter's implementation.
+void Jit::Compiler::fp_guard(u32 pc, u32 i, bool pse, bool lsqe, bool fpscr) {
+    if (!g_fp) {
+        ld(T0, o.msr);
+        const auto ok = e.tbnz(T0, 13); // MSR[FP]
+        exit_const(pc, i, kExitFallback);
+        e.bind_here(ok);
+        g_fp = true;
+    }
+    if ((pse && !g_pse) || (lsqe && !g_lsqe)) {
+        ld(T0, o.hid2);
+        std::vector<Emitter::Label> fail;
+        if (pse) fail.push_back(e.tbz(T0, 29));  // HID2[PSE]
+        if (lsqe) fail.push_back(e.tbz(T0, 31)); // HID2[LSQE]
+        const auto ok = e.b();
+        for (auto l : fail) e.bind_here(l);
+        exit_const(pc, i, kExitFallback);
+        e.bind_here(ok);
+        g_pse = g_pse || pse;
+        g_lsqe = g_lsqe || lsqe;
+    }
+    if (fpscr && !g_fpscr) {
+        ld(T0, o.fpscr);
+        e.mov_imm(false, T1, kFpEnables | fpu::RN_MASK);
+        e.tst(false, T0, T1);
+        const auto ok = e.b_cond(Cond::EQ);
+        exit_const(pc, i, kExitFallback);
+        e.bind_here(ok);
+        g_fpscr = true;
+    }
+}
+
 bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
     enum class K { LoadS, LoadD, StoreS, StoreD, StoreIW };
     const unsigned op = ins >> 26, fs = F_RT(ins), ra = F_RA(ins), rb = F_RB(ins);
@@ -1339,10 +1410,9 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
     const unsigned size = k == K::LoadD || k == K::StoreD ? 8U : 4U;
     to_slow.clear();
     // guest operands first: no cache eviction after the first branch to the slow path
+    fp_guard(pc, i, false, false, false);
     const Reg base = get0(ra, rb);
     const Reg index = indexed ? get(rb, ra) : ZR;
-    ld(T0, o.msr);
-    to_slow.push_back(e.tbz(T0, 13)); // MSR[FP]
     if (indexed) {
         e.add(false, 1, base, index);
     } else {
@@ -1354,12 +1424,30 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
     }
     e.ands_imm(false, ZR, 1, 3);
     slow_if(Cond::NE);                // 750CL: FP accesses must be word aligned (alignment exception)
-    tlb_probe(size, store, to_slow);  // x14 = host base of the page (x15 = write stamp pointer)
+    // loads with fastmem: one load from the view (a fault goes to the probe below)
+    const bool fm = fastmem && !store;
+    std::size_t fm_site = 0;
+    Emitter::Label after_load = 0;
+    if (fm) {
+        fm_site = fm_sites.size();
+        fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+        e.ldr_reg(size, T0, kFastmemBase, 1);
+        after_load = e.here();
+    } else {
+        tlb_probe(size, store, to_slow);  // x14 = host base of the page (x15 = write stamp pointer)
+    }
     if (!store) {
-        e.ldr_reg(size, T0, 14, 1);
+        if (!fm) e.ldr_reg(size, T0, 14, 1);
         e.rev(size == 8U, T0, T0);
         if (k == K::LoadD) {
             e.str(8, T0, kState, fpr_off(fs, 0));
+        } else if (fast_fp) {
+            // fast floating point: the host's conversion (exact for every single but
+            // a signalling NaN, which comes out quiet)
+            e.fmov_s_from_w(16, T0);
+            e.fcvt_d_from_s(16, 16);
+            e.str_d(16, kState, fpr_off(fs, 0));
+            e.str_d(16, kState, fpr_off(fs, 1));
         } else {
             // load_single: zero or a normal single -> sign | (exp + 896) << 52 | frac << 29
             e.and_imm(false, 13, T0, 0x7FFFFFFFULL);
@@ -1412,9 +1500,15 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
     // writes it there too, and drops rA from the register cache on both paths)
     if (update) st(1, gpr_off(ra));
     const auto done = e.b();
+    if (fm) {
+        fm_sites[fm_site].second = static_cast<u32>(e.here());
+        tlb_probe(size, false, to_slow);
+        e.ldr_reg(size, T0, 14, 1);
+        e.b_to(after_load);
+    }
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
-    interp_call(ins, pc, i, false, update, ra, false);
+    interp_call(ins, pc, i, false, update, ra, false, true);
     e.bind_here(done);
     if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
@@ -1423,6 +1517,14 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
 // fpu::load_single for a zero or a normal single (the word in w`src`) into x`dst`;
 // anything else (denormal, Inf, NaN) branches to the slow path. dst != src.
 void Jit::Compiler::single_to_double(Reg src, Reg dst, Reg t1, Reg t2) {
+    if (fast_fp) {
+        // fast floating point: the host's conversion (only a signalling NaN differs:
+        // it comes out quiet)
+        e.fmov_s_from_w(16, src);
+        e.fcvt_d_from_s(16, 16);
+        e.fmov_to_x(dst, 16);
+        return;
+    }
     e.and_imm(false, dst, src, 0x7FFFFFFFULL);
     const auto zero = e.cbz(false, dst);
     e.sub_imm(false, t1, dst, 0x800U, true);     // exponent field 1..254 <=> m - 0x00800000 <= 0x7EFFFFFF
@@ -1483,13 +1585,9 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     const unsigned gq = indexed ? (ins >> 7) & 7U : (ins >> 12) & 7U;
     const unsigned size = w != 0U ? 4U : 8U;
     to_slow.clear();
+    fp_guard(pc, i, true, true, false);
     const Reg base = get0(ra, rb);
     const Reg index = indexed ? get(rb, ra) : ZR;
-    ld(T0, o.hid2);
-    to_slow.push_back(e.tbz(T0, 29));     // HID2[PSE]
-    to_slow.push_back(e.tbz(T0, 31));     // HID2[LSQE]
-    ld(T0, o.msr);
-    to_slow.push_back(e.tbz(T0, 13));     // MSR[FP]
     ld(T0, o.gqr + 4U * gq);
     // the GQR type, at run time (games change GQRs between calls): float here, the
     // integer types in the code after this path
@@ -1506,9 +1604,19 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     }
     e.ands_imm(false, ZR, 1, 3);
     slow_if(Cond::NE);
-    tlb_probe(size, store, to_slow);      // x14 = host base (x15 = write stamp pointer)
+    const bool fm = fastmem && !store;   // loads: fastmem as fp_mem
+    std::size_t fm_site = 0;
+    Emitter::Label after_load = 0;
+    if (fm) {
+        fm_site = fm_sites.size();
+        fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+        e.ldr_reg(size, T0, kFastmemBase, 1);
+        after_load = e.here();
+    } else {
+        tlb_probe(size, store, to_slow);  // x14 = host base (x15 = write stamp pointer)
+    }
     if (!store) {
-        e.ldr_reg(size, T0, 14, 1);
+        if (!fm) e.ldr_reg(size, T0, 14, 1);
         e.rev(size == 8U, T0, T0);
         if (w == 0U) {
             e.lsr_imm(true, 4, T0, 32);   // first element -> ps0
@@ -1542,11 +1650,17 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     }
     if (update) st(1, gpr_off(ra));
     std::vector<Emitter::Label> done{e.b()};
+    if (fm) {
+        fm_sites[fm_site].second = static_cast<u32>(e.here());
+        tlb_probe(size, false, to_slow);
+        e.ldr_reg(size, T0, 14, 1);
+        e.b_to(after_load);
+    }
     e.bind_here(integer);
     psq_integer(ins, fs, update ? ra : 0U, indexed, base, index, store, w, done);
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
-    interp_call(ins, pc, i, false, update, ra, false);
+    interp_call(ins, pc, i, false, update, ra, false, true);
     for (auto l : done) e.bind_here(l);
     if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
@@ -1812,16 +1926,9 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
     const bool ps = op == 4U;
     to_slow.clear();
 
-    // availability and FPSCR preconditions (otherwise: the interpreter's implementation)
-    ld(T0, o.msr);
-    to_slow.push_back(e.tbz(T0, 13)); // MSR[FP]
-    if (ps) { ld(T0, o.hid2); to_slow.push_back(e.tbz(T0, 29)); } // HID2[PSE]
-    if (k == K::Arith || k == K::Pair || k == K::Sum || k == K::Scalar || k == K::Cmp || k == K::ToInt) {
-        ld(T0, o.fpscr);
-        e.mov_imm(false, T1, k == K::Cmp ? kFpEnables : (kFpEnables | fpu::RN_MASK));
-        e.tst(false, T0, T1);
-        slow_if(Cond::NE);
-    }
+    // availability and FPSCR preconditions, once per block (see fp_guard)
+    fp_guard(pc, i, ps, false,
+             k == K::Arith || k == K::Pair || k == K::Sum || k == K::Scalar || k == K::Cmp || k == K::ToInt);
 
     auto load3 = [&](unsigned slot_a, unsigned slot_b, unsigned slot_c) {
         e.ldr_d(0, kState, fpr_off(fa, slot_a));
@@ -1970,10 +2077,11 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
         break;
     }
 
+    if (to_slow.empty()) return true; // nothing goes to the interpreter (moves, merges, ...)
     const auto done = e.b();
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
-    interp_call(ins, pc, i, false, false, 0, false);
+    interp_call(ins, pc, i, false, false, 0, false, true);
     e.bind_here(done);
     return true;
 }
@@ -2409,6 +2517,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
         const u32 ins = (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | p[3];
         const std::size_t mark = c.e.size();
         const auto saved_slot = c.slot; const auto saved_dirty = c.dirty; const auto saved_use = c.last_use;
+        const bool saved_g[4] = {c.g_fp, c.g_pse, c.g_lsqe, c.g_fpscr};
         const auto saved_exits = c.to_epilogue.size();
         const auto saved_sites = c.sites.size();
         bool ends = false;
@@ -2416,6 +2525,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
             // not translated: undo anything emitted and stop before it
             c.e.words().resize(mark);
             c.slot = saved_slot; c.dirty = saved_dirty; c.last_use = saved_use;
+            c.g_fp = saved_g[0]; c.g_pse = saved_g[1]; c.g_lsqe = saved_g[2]; c.g_fpscr = saved_g[3];
             c.to_epilogue.resize(saved_exits);
             c.sites.resize(saved_sites);
             break;
