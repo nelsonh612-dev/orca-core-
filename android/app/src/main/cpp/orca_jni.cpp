@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <sys/time.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -87,12 +88,14 @@ struct Session {
     std::thread thread;
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
-    std::atomic<bool> show_diagnostics{false}; // full report while running (tap the status line)
+    std::atomic<bool> show_diagnostics{false};
+    std::atomic<pid_t> gpu_tid{0}; // the GPU thread (its CPU clock for the report) // full report while running (tap the status line)
     // where the emulation thread's wall time goes (ns since start; emulation thread only)
     struct AppTime {
         orca::u64 cycles{0}, wall{0}, frame{0}, present{0}, swap{0}, sleep{0}, status{0};
         orca::u64 gpu{0}, gpu_frames{0}; // Mali time between swaps (EXT_disjoint_timer_query)
         orca::u64 gthread{0}, gwait{0}, gswap{0}; // GPU thread: busy, waited for by the CPU thread, its swaps
+        orca::u64 ecpu{0}, gcpu{0}; // time on a core (kernel thread CPU clock) of the emulation and GPU threads
     } app_time, app_mark;
     std::mutex window_mutex;
     ANativeWindow* window{nullptr};
@@ -593,6 +596,38 @@ std::vector<int> slower_cores() {
     return out;
 }
 
+// CPU time of a thread of this process (Linux: the clock id of a thread's
+// scheduler clock is ((~tid) << 3) | 6); 0 when it cannot be read.
+orca::u64 thread_cpu_ns(pid_t tid) {
+    if (tid <= 0) return 0;
+    const clockid_t id = static_cast<clockid_t>((~static_cast<unsigned>(tid)) << 3U | 6U);
+    timespec t{};
+    if (clock_gettime(id, &t) != 0) return 0;
+    return static_cast<orca::u64>(t.tv_sec) * 1000000000ULL + static_cast<orca::u64>(t.tv_nsec);
+}
+
+// current clock of each of the fastest cores ("6:2000 7:1800" MHz)
+std::string fast_core_clocks() {
+    const long n = sysconf(_SC_NPROCESSORS_CONF);
+    std::vector<std::pair<long, long>> c; // (max, cur) kHz
+    long best = 0;
+    for (long k = 0; k < n && k < CPU_SETSIZE; ++k) {
+        long mx = 0, cur = 0;
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", k);
+        if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%ld", &mx) != 1) mx = 0; std::fclose(f); }
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/scaling_cur_freq", k);
+        if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%ld", &cur) != 1) cur = 0; std::fclose(f); }
+        c.emplace_back(mx, cur);
+        best = std::max(best, mx);
+    }
+    std::string out;
+    for (std::size_t k = 0; k < c.size(); ++k)
+        if (best != 0 && c[k].first == best)
+            out += (out.empty() ? "" : " ") + std::to_string(k) + ":" + (c[k].second != 0 ? std::to_string(c[k].second / 1000) : std::string("?"));
+    return out.empty() ? std::string("unreadable") : out + " MHz";
+}
+
 void run(Session* s) {
     g_prof_tid.store(gettid());
     s->affinity = pin_to_fastest_cores();
@@ -616,6 +651,7 @@ void run(Session* s) {
                 s->emu.system()->start_gpu_thread(
                     [s] {
                         (void)pin_to_fastest_cores();
+                        s->gpu_tid.store(gettid());
                         eglMakeCurrent(s->egl_display, s->egl_surface, s->egl_surface, s->egl_context);
                     },
                     [s] { eglMakeCurrent(s->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); });
@@ -778,10 +814,26 @@ void run_loop(Session* s) {
             // (or whenever the user asked for it by tapping the status line)
             if (s->emu.frame().number == 0U || s->show_diagnostics.load()) s->status += "\n" + s->emu.diagnostics();
             if (s->show_diagnostics.load()) {
-                s->status += profile_report(*s);
-                // the emulation thread's wall time: the profile above only sees CPU time, not waits
+                // thread CPU clocks, read here on the emulation thread
+                s->app_time.ecpu = thread_cpu_ns(gettid());
+                s->app_time.gcpu = thread_cpu_ns(s->gpu_tid.load());
                 const Session::AppTime& n = s->app_time;
                 Session::AppTime& m = s->app_mark;
+                if (m.cycles != 0U && n.cycles > m.cycles) {
+                    // time on a core per emulated second, before the profile so it stays on
+                    // the screen: below the wall time, the thread waited or was not
+                    // scheduled (another thread on its core); with the core clocks, it says
+                    // whether a slow run is the code or the phone (heat, a busy core)
+                    const double es = static_cast<double>(n.cycles - m.cycles) / hz;
+                    const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };
+                    char w[240];
+                    std::snprintf(w, sizeof w,
+                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f; GPU thread busy %.0f, on a core %.0f; fast cores now %s",
+                                  ms(n.wall, m.wall), ms(n.ecpu, m.ecpu), ms(n.gthread, m.gthread), ms(n.gcpu, m.gcpu),
+                                  fast_core_clocks().c_str());
+                    s->status += w;
+                }
+                s->status += profile_report(*s);
                 if (m.cycles != 0U && n.cycles > m.cycles) {
                     const double es = static_cast<double>(n.cycles - m.cycles) / hz;
                     const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };
@@ -790,7 +842,6 @@ void run_loop(Session* s) {
                                   "\nemulation thread wall ms per emulated s: %.0f = emulation %.0f + presentation %.0f (of it eglSwapBuffers %.0f) + pacing sleep %.0f; status report %.0f",
                                   ms(n.wall, m.wall), ms(n.frame, m.frame), ms(n.present, m.present), ms(n.swap, m.swap),
                                   ms(n.sleep, m.sleep), ms(n.status, m.status));
-                    s->status += w;
                     s->status += w;
 #ifdef ORCA_HAVE_GLES
                     if (s->gpu_threaded) {

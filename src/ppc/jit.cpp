@@ -2590,14 +2590,22 @@ void Jit::tlb_check_context() {
     now.dbat = s.dbat;
     now.locked = cpu_.locked_cache_generation_;
     now.cpu_observers = bus_.observes_cpu_writes();
-    now.watching = bus_.watching();
+    now.watch_page = bus_.watching() ? (bus_.watch_address() >> 12) + 1U : 0U;
     if (!(now == tlb_context_)) {
         tlb_flush();
+        // the watched page (diagnostics: who writes 0x800000CC) takes the slow path for
+        // stores, the other pages keep their fastmem stores (with the whole map slow,
+        // RE0 spent ~25 % of its translated code in slow stw/sth/stwu)
+        if (now.watch_page != tlb_context_.watch_page) {
+            const u32 before = tlb_context_.watch_page;
+            tlb_context_.watch_page = now.watch_page;
+            if (before != 0U) store_map_page(before - 1U);
+            if (now.watch_page != 0U) store_map_page(now.watch_page - 1U);
+        }
         tlb_context_ = now;
         fastmem_check_context();
-        // fastmem stores only while no one needs to see CPU writes one by one
-        if (store_map_)
-            store_map_base_ = reinterpret_cast<u64>(now.cpu_observers || now.watching ? store_slow_all_.get() : store_map_.get());
+        // fastmem stores only while no one needs to see every CPU write
+        if (store_map_) store_map_base_ = reinterpret_cast<u64>(now.cpu_observers ? store_slow_all_.get() : store_map_.get());
     }
 }
 

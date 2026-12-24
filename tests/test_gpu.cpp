@@ -987,8 +987,8 @@ TEST_CASE(gpu_draw_program_to_xfb_on_a_gpu_thread) { gpu_draw_program(true); }
 TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     // With a GPU thread and a backend that encodes display copies on the GPU, the
     // copy's rows are read back on the GPU thread (where the backend's context lives)
-    // once the backend says the read-back finished (never waiting for it), and reach
-    // RAM through the bus. Here a fake backend:
+    // once the backend says the read-back finished, or at the latest before the next
+    // draw-done or token signal, and reach RAM through the bus. Here a fake backend:
     // encode records the plan, read writes 0x5A into each row and notes its thread.
     std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_draw.dol", std::ios::binary);
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1027,9 +1027,13 @@ TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     const auto r = sys.run(200000000ULL);
     CHECK(r.stop == ppc::StepResult::Halted);
     sys.gpu_thread()->wait_idle();
-    CHECK_EQ(reads.load(), 0);   // not ready: not read, the GPU thread did not wait
+    // the program waits for "draw done" after its copy (GXDrawDone): the read-back is
+    // in RAM before the CPU gets the signal, ready or not (a game reuses the buffer
+    // after it); nothing else made the GPU thread wait for it
+    CHECK_EQ(reads.load(), 1);
+    CHECK(sys.gpu().readbacks_landed_at_signal() >= 1U);
     ready = true;
-    sys.stop_gpu_thread();       // reads what is still on its way
+    sys.stop_gpu_thread();
     CHECK_EQ(sys.gpu().gpu_xfb_copies(), 1U);
     CHECK_EQ(reads.load(), 1);
     CHECK(read_on == gpu_id);

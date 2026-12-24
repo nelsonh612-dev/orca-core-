@@ -253,7 +253,11 @@ private:
     std::deque<PendingRows> pending_rows_;
 public:
     void poll_readbacks(bool all);
+    // draw-done / token signals that had to wait for read-backs first (gpu.cpp)
+    u64 readbacks_landed_at_signal() const noexcept { return readbacks_landed_at_signal_; }
 private:
+    void land_readbacks_before_signal();
+    u64 readbacks_landed_at_signal_{0};
 };
 
 } // namespace orca::gpu

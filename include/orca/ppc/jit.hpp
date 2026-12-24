@@ -285,7 +285,7 @@ private:
         std::array<BatPair, 8> dbat{};
         u64 locked{0};
         bool cpu_observers{false};
-        bool watching{false};
+        u32 watch_page{0}; // watched physical page + 1, 0 = none
         bool operator==(const TlbContext&) const = default;
     } tlb_context_{};
 

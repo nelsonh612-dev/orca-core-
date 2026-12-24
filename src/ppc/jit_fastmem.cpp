@@ -188,6 +188,7 @@ void Jit::store_map_page(u32 page) {
     if (!store_map_ || page >= kStoreMapPages) return;
     const u32 a = page << 12;
     const bool direct = page < mem::Bus::kEpochPages && bus_.is_ram(a, 0x1000U) && !bus_.is_code_page(a) &&
+                        !bus_.is_watched_page(a) &&
                         bus_.page_epoch_pointer(a) != nullptr;
     store_map_[page] = direct ? 0U : 1U;
 }

@@ -32,6 +32,15 @@ void Gpu::poll_readbacks(bool all) {
     }
 }
 
+// Before the GPU tells the CPU it got this far (draw done, token): the copies sent
+// before it are in RAM, as on the console (one wait per signal, ~once per frame,
+// instead of one per copy).
+void Gpu::land_readbacks_before_signal() {
+    if (pending_rows_.empty()) return;
+    ++readbacks_landed_at_signal_;
+    poll_readbacks(true);
+}
+
 bool Gpu::feed(std::span<const u8> bytes) {
     if (failed()) return false;
     if (!pending_rows_.empty()) poll_readbacks(false);
@@ -299,7 +308,10 @@ bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
     case bp::SET_DRAW_DONE:
         // Dolphin: only 0x02 in the low byte signals finish; other values are ignored (warning)
         if ((v & 0xFFU) != 0x02U) { ++ignored_draw_done_; return true; }
-        if (thread_ != nullptr) thread_->to_cpu([this] { pe_.set_finish(0); });
+        // the game takes "draw done" as "the copies before it are in RAM": it may then
+        // reuse their buffers (or read a file into them); a read-back landing after
+        // that overwrote newer data (RE GC stopped with a broken heap in event/eg00.emg)
+        if (thread_ != nullptr) { land_readbacks_before_signal(); thread_->to_cpu([this] { pe_.set_finish(0); }); }
         else pe_.set_finish(into);
         return true;
     case bp::CLEAR_BBOX1: case bp::CLEAR_BBOX2: {
@@ -321,7 +333,7 @@ bool Gpu::on_bp(u8 reg, u32 value, std::string& error) {
     case bp::PE_TOKEN: case bp::PE_TOKEN_INT: {
         const u16 token = static_cast<u16>(v & 0xFFFFU);
         const bool irq = reg == bp::PE_TOKEN_INT;
-        if (thread_ != nullptr) thread_->to_cpu([this, token, irq] { pe_.set_token(token, irq, 0); });
+        if (thread_ != nullptr) { land_readbacks_before_signal(); thread_->to_cpu([this, token, irq] { pe_.set_token(token, irq, 0); }); }
         else pe_.set_token(token, irq, into);
         return true;
     }

@@ -2018,6 +2018,27 @@ TEST_CASE(jit_fastmem_stores_to_code_and_with_observers_take_the_slow_path) {
     CHECK(d != nullptr && (u32{d[0]} << 24 | u32{d[1]} << 16 | u32{d[2]} << 8 | d[3]) == 99U); // r3 = 0..99
 }
 
+TEST_CASE(jit_fastmem_stores_with_a_watch_slow_only_on_the_watched_page) {
+    if (!jit::host_can_execute()) return;
+    // the bus watch (diagnostics: who writes the video mode word) needs every store to
+    // its page: those take the bus path and the watch sees each one, while stores to
+    // the other pages stay on the fast path (no translation-cache probe)
+    for (bool on_watched : {false, true}) {
+        Machine m(kCode);
+        m.code(kCode, {D(36, 3, 4, 0x10), D(14, 3, 3, 1), B(-8)});
+        m.s().pc = kCode;
+        m.s().gpr[4] = on_watched ? kData : kData + 0x2000U;
+        m.bus.set_watch(kData + 0x10U, 4, [] { return 0U; });
+        Jit j(*m.cpu, m.bus);
+        CHECK(j.set_fastmem(true));
+        (void)run_jit(j, 300);
+        CHECK_EQ(m.bus.watch_hit().count, on_watched ? 100U : 0U);
+        if (!on_watched) CHECK_EQ(j.stats().tlb_fill_calls, 0U);
+        const u8* d = m.bus.ram_pointer(m.s().gpr[4] + 0x10U, 4);
+        CHECK(d != nullptr && (u32{d[0]} << 24 | u32{d[1]} << 16 | u32{d[2]} << 8 | d[3]) == 99U);
+    }
+}
+
 TEST_CASE(jit_fastmem_store_across_a_page_boundary_stamps_both_pages) {
     if (!jit::host_can_execute()) return;
     // stw/sth at the last bytes of a page write into the next one too: both pages get
