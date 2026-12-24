@@ -12,7 +12,10 @@
 #include "test_framework.hpp"
 #include "test_port.hpp"
 
+#include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <thread>
 #include <fstream>
 #include <iterator>
 
@@ -980,6 +983,60 @@ void gpu_draw_program(bool threaded) {
 
 TEST_CASE(gpu_draw_program_to_xfb) { gpu_draw_program(false); }
 TEST_CASE(gpu_draw_program_to_xfb_on_a_gpu_thread) { gpu_draw_program(true); }
+
+TEST_CASE(gpu_display_copy_on_a_gpu_thread_stays_on_the_gpu_until_read) {
+    // With a GPU thread and a backend that encodes display copies on the GPU, the
+    // copy's rows are not read back when the copy happens: the CPU thread's bus gets
+    // a deferred range, and touching it reads the rows on the GPU thread (where the
+    // backend's context lives). Here a fake backend: encode records the plan, read
+    // writes 0x5A into each row and notes its thread.
+    std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_draw.dol", std::ios::binary);
+    const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(!file.empty());
+    system::System sys({});
+    struct NullSink : sw::TriangleSink {
+        void triangle(const sw::ScreenVertex&, const sw::ScreenVertex&, const sw::ScreenVertex&) override {}
+        bool flush(const BpMemory&, const XfMemory&, const sw::TevState&, const sw::TexSource&, const sw::SlopeState&,
+                   std::string&) override { return true; }
+    } sink;
+    sys.gpu().renderer().set_sink(&sink);
+    sw::XfbPlan plan;
+    std::atomic<int> reads{0}, drops{0};
+    std::thread::id read_on, gpu_id;
+    gpu::Gpu::GpuCopies copies;
+    copies.encode_xfb = [&](const sw::XfbPlan& p, u32& h, std::string&) { plan = p; h = 7; return true; };
+    copies.read_xfb = [&](u32 h, u8* dst) {
+        CHECK_EQ(h, 7U);
+        read_on = std::this_thread::get_id();
+        for (u32 y = 0; y < plan.lines; ++y) std::memset(dst + static_cast<std::size_t>(y) * plan.stride, 0x5A, plan.width * 2U);
+        ++reads;
+    };
+    copies.drop_xfb = [&](u32) { ++drops; };
+    copies.clear = [](const sw::CopyArea&, const sw::ClearPlan&, std::string&) { return true; };
+    sys.gpu().set_gpu_copies(copies);
+    sys.start_gpu_thread(nullptr, nullptr);
+    sys.gpu_thread()->call([&] { gpu_id = std::this_thread::get_id(); });
+    test::TestPort port;
+    port.cpu = &sys.cpu();
+    sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
+    std::string err;
+    CHECK(sys.load_executable(file, err));
+    const auto r = sys.run(200000000ULL);
+    CHECK(r.stop == ppc::StepResult::Halted);
+    sys.gpu_thread()->wait_idle();
+    sys.gpu_thread()->drain_to_cpu();
+    CHECK_EQ(sys.gpu().gpu_xfb_copies(), 1U);
+    CHECK_EQ(reads.load(), 0);              // still on the GPU
+    CHECK(sys.bus().lazy_ranges() > 0U);
+    std::vector<u8> row(plan.width * 2U);
+    CHECK(sys.bus().dma_read(plan.dest, row) == mem::BusStatus::Ok);
+    CHECK_EQ(reads.load(), 1);
+    CHECK(read_on == gpu_id);
+    CHECK(row.front() == 0x5AU && row.back() == 0x5AU);
+    sys.stop_gpu_thread();
+    CHECK_EQ(reads.load(), 1);
+    CHECK_EQ(drops.load(), 0);              // read back: nothing left to drop
+}
 #endif
 
 TEST_MAIN("gpu")

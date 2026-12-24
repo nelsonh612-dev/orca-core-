@@ -57,7 +57,7 @@ struct PendingXfb {
     PendingXfb(const PendingXfb&) = delete;
     PendingXfb& operator=(const PendingXfb&) = delete;
     ~PendingXfb() {
-        if (!done && *alive) drop(handle);
+        if (!done) drop(handle); // drop checks `alive` where the backend lives
     }
 };
 } // namespace
@@ -67,19 +67,52 @@ struct PendingXfb {
 bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::string& error) {
     auto p = std::make_shared<PendingXfb>();
     p->read = gpu_copies_.read_xfb;
-    p->drop = gpu_copies_.drop_xfb;
     p->alive = gpu_copies_alive_;
     p->handle = handle;
+    const u64 span = static_cast<u64>(lines - 1U) * stride + row;
+    const bool dense = stride == row;
+    if (thread_ != nullptr) {
+        // With a GPU thread the rows stay on the GPU too (reading every display copy back
+        // at once made the GPU thread wait for the GPU, 30 times a second): the CPU
+        // thread's bus gets the deferred range, and its fill asks the GPU thread for the
+        // rows. The backend's buffer is dropped on the GPU thread as well.
+        GpuThread* gt = thread_;
+        p->drop = [gt, alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) {
+            gt->post([alive, drop, h] { if (*alive) drop(h); });
+        };
+        auto fill = [p, gt, this](u8* dst) {
+            gt->call([&] {
+                if (p->done || !*p->alive) return;
+                p->done = true;
+                const core::HostTimer t(copy_ns_.readback);
+                p->read(p->handle, dst);
+            });
+        };
+        gt->to_cpu([this, gt, handle, dest, stride, row, lines, span, dense, fill] {
+            if (!bus_.set_lazy(dest, static_cast<u32>(span), fill, dense)) {
+                // not inside one RAM region: the rows go through the bus now
+                std::vector<u8> bytes(static_cast<std::size_t>(span));
+                fill(bytes.data());
+                for (u32 y = 0; y < lines; ++y) {
+                    const u32 addr = (dest + y * stride) & phys_mask_;
+                    (void)bus_.dma_write(addr, std::span<const u8>(bytes).subspan(static_cast<std::size_t>(y) * stride, row));
+                }
+            }
+            // the copy's records take the epoch from after these writes, so that the
+            // copy is still recognised on the GPU
+            const u64 e = bus_.write_epoch();
+            gt->post([this, handle, e] { restamp(handle, e); });
+        });
+        return true;
+    }
+    p->drop = [alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) { if (*alive) drop(h); };
     auto fill = [p, this](u8* dst) {
         if (p->done || !*p->alive) return;
         p->done = true;
         const core::HostTimer t(copy_ns_.readback);
         p->read(p->handle, dst);
     };
-    const u64 span = static_cast<u64>(lines - 1U) * stride + row;
-    // on a GPU thread the rows are read back now and written by it (below): the
-    // deferred ranges belong to the CPU thread's bus
-    if (thread_ == nullptr && bus_.set_lazy(dest, static_cast<u32>(span), fill, stride == row)) return true;
+    if (bus_.set_lazy(dest, static_cast<u32>(span), fill, dense)) return true;
     // not inside one RAM region: the rows go through the bus now
     std::vector<u8> bytes(static_cast<std::size_t>(span));
     fill(bytes.data());
@@ -92,14 +125,6 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
             error = b;
             return false;
         }
-    }
-    if (thread_ != nullptr) {
-        // the CPU thread stamps these writes (posted by the bus); then the copy's
-        // records take that epoch, so that the copy is still recognised on the GPU
-        thread_->to_cpu([this, handle] {
-            const u64 e = bus_.write_epoch();
-            thread_->post([this, handle, e] { restamp(handle, e); });
-        });
     }
     return true;
 }
@@ -152,13 +177,16 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
         }
         if (!defer_rows(handle, dest, stride, row, lines, error)) return false;
         ++(xfb ? paths_.gpu_display : paths_.gpu_texture);
-        if (gpu_copies_.placed) gpu_copies_.placed(handle, bus_.write_epoch());
+        // the bus's epoch belongs to the CPU thread: with a GPU thread the records get
+        // it from restamp (posted back by defer_rows), 0 until then
+        const u64 epoch_now = thread_ != nullptr ? 0U : bus_.write_epoch();
+        if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch_now);
         res.copied = true;
         res.xfb = xfb;
         res.address = dest;
         res.stride = stride;
         if (xfb) {
-            gpu_xfbs_[gpu_xfb_next_] = GpuXfbRecord{dest, stride, xp.width, lines, handle, bus_.write_epoch()};
+            gpu_xfbs_[gpu_xfb_next_] = GpuXfbRecord{dest, stride, xp.width, lines, handle, epoch_now};
             gpu_xfb_next_ = (gpu_xfb_next_ + 1U) % gpu_xfbs_.size();
             res.width = xp.width;
             res.height = lines;

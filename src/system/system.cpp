@@ -164,6 +164,11 @@ void System::stop_gpu_thread() {
         gpu_thread_->wait_idle();
         gpu_thread_->drain_to_cpu();
     }
+    // display copies still kept on the GPU: their deferred rows ask the GPU thread
+    // for the bytes, so they are read back while it still runs
+    bus_.materialize_all();
+    gpu_thread_->wait_idle();
+    gpu_thread_->drain_to_cpu();
     gpu_thread_->wait_idle();
     cp_->set_gpu_thread(nullptr);
     gpu_->set_thread(nullptr);

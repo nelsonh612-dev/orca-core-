@@ -23,6 +23,7 @@
 #include "orca/system/system.hpp"
 #include "orca/wiimote/wiimote.hpp"
 
+#include <atomic>
 #include <array>
 #include <deque>
 #include <functional>
@@ -113,7 +114,9 @@ public:
     const hw::XfbField& frame_field() const noexcept { return frame_field_; }
     void set_gpu_presenter(std::function<bool(u32 handle)> on_gpu) { gpu_presenter_ = std::move(on_gpu); }
     bool frame_rgba();
-    u64 gpu_frames() const noexcept { return gpu_frames_; }
+    u64 gpu_frames() const noexcept { return gpu_frames_.load(std::memory_order_relaxed); }
+    // a field presented from a display copy kept on the GPU (GPU thread presentation)
+    void count_gpu_field() noexcept { gpu_frames_.fetch_add(1, std::memory_order_relaxed); }
     const std::string& error() const noexcept { return error_; }
     u64 emulated_cycles() const noexcept { return cycles_; }
     u64 cpu_hz() const noexcept;
@@ -147,7 +150,7 @@ private:
     bool deferred_present_{false};
     hw::XfbField frame_field_;
     std::function<bool(u32)> gpu_presenter_;
-    u64 gpu_frames_{0};
+    std::atomic<u64> gpu_frames_{0};
     std::map<u32, u32> pc_samples_;
     bool halted_by_guest();
     enum class LoopKind { None, NoMemory, ReadsMemory };

@@ -310,8 +310,10 @@ void present_on_gpu_thread(Session& s, const orca::hw::XfbField f) {
         (void)g.flush_draws(e);
         const orca::gpu::Gpu::GpuField gf = g.gpu_field(f.address, f.width, f.height, f.stride);
         if (gf.valid && s.backend->xfb_on_gpu(gf.handle) &&
-            s.backend->present_xfb(gf.handle, gf.first_line, gf.line_step, f.width, f.height, 0, true, error))
+            s.backend->present_xfb(gf.handle, gf.first_line, gf.line_step, f.width, f.height, 0, true, error)) {
+            s.emu.count_gpu_field();
             return true;
+        }
         static thread_local std::vector<orca::u8> raw, rgba;
         raw.resize(static_cast<std::size_t>(f.stride) * f.height);
         if (sys->bus().dma_read(f.address, raw) != orca::mem::BusStatus::Ok) { error = "XFB outside RAM"; return false; }
