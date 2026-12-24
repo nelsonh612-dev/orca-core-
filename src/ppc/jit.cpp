@@ -97,7 +97,54 @@ struct Jit::Compiler {
     // --- state access -------------------------------------------------------
     void ld(Reg r, u32 off) { e.ldr(4, r, kState, off); }
     void st(Reg r, u32 off) { e.str(4, r, kState, off); }
-    u32 gpr_off(unsigned g) const { return o.gpr + 4U * g; }
+    // Guest GPRs 0-31, and CR (32) and XER (33): the cache holds them like GPRs
+    // (flushed at every exit and before every interpreter call, reloaded after the
+    // in-place interpreter calls that keep the cache), so a compare and the branch on
+    // its result no longer load and store CR and XER in memory each time.
+    static constexpr unsigned kCR = 32, kXER = 33;
+    u32 gpr_off(unsigned g) const { return g == kCR ? o.cr : g == kXER ? o.xer : o.gpr + 4U * g; }
+    // value of CR/XER: the cache register, or `tmp` loaded from the state
+    Reg sread(unsigned g, Reg tmp) {
+        const int c = find(g);
+        if (c >= 0) { last_use[static_cast<unsigned>(c)] = ++clock; return static_cast<Reg>(kCacheFirst + c); }
+        ld(tmp, gpr_off(g));
+        return tmp;
+    }
+    // CR/XER = v (whole value)
+    void swrite(unsigned g, Reg v) {
+        const int c = find(g);
+        if (c >= 0) {
+            e.mov(false, static_cast<Reg>(kCacheFirst + c), v);
+            dirty[static_cast<unsigned>(c)] = true;
+            last_use[static_cast<unsigned>(c)] = ++clock;
+        } else {
+            st(v, gpr_off(g));
+        }
+    }
+    // bits lsb..lsb+width-1 of CR/XER = v. `alloc`: bring it into the cache if it is
+    // not there (only where no other path merges with this one: the cache state must
+    // be the same on both sides of a merge); otherwise read-modify-write in memory.
+    void sinsert(unsigned g, Reg v, unsigned lsb, unsigned width, Reg tmp, bool alloc, unsigned keep = 99) {
+        int c = find(g);
+        if (c < 0 && alloc) { (void)get(g, keep); c = find(g); }
+        if (c >= 0) {
+            const Reg r = static_cast<Reg>(kCacheFirst + c);
+            e.bfi(false, r, v, lsb, width);
+            dirty[static_cast<unsigned>(c)] = true;
+            last_use[static_cast<unsigned>(c)] = ++clock;
+        } else {
+            ld(tmp, gpr_off(g));
+            e.bfi(false, tmp, v, lsb, width);
+            st(tmp, gpr_off(g));
+        }
+    }
+    // after an in-place interpreter call that keeps the cache: CR/XER may have changed
+    void reload_flags() {
+        for (unsigned g : {kCR, kXER}) {
+            const int c = find(g);
+            if (c >= 0) ld(static_cast<Reg>(kCacheFirst + c), gpr_off(g));
+        }
+    }
 
     int find(unsigned g) const {
         for (unsigned i = 0; i < kCacheCount; ++i) if (slot[i] == static_cast<int>(g)) return static_cast<int>(i);
@@ -259,10 +306,8 @@ struct Jit::Compiler {
 
     // --- flags --------------------------------------------------------------
     // CR field f (0-7) = 4-bit value in register v
-    void set_cr_field_reg(unsigned f, Reg v) {
-        ld(T4, o.cr);
-        e.bfi(false, T4, v, 28U - 4U * f, 4);
-        st(T4, o.cr);
+    void set_cr_field_reg(unsigned f, Reg v, bool alloc = false) {
+        sinsert(kCR, v, 28U - 4U * f, 4, T4, alloc, kXER);
     }
     // After a CMP of (a, b): field from the condition flags (signed or unsigned) + SO
     void cr_from_flags(unsigned f, bool is_signed) {
@@ -271,29 +316,27 @@ struct Jit::Compiler {
         e.csel(false, T2, T3, T2, is_signed ? Cond::LT : Cond::LO);
         e.movz(false, T3, 2);
         e.csel(false, T2, T3, T2, Cond::EQ);
-        ld(T3, o.xer);
-        e.lsr_imm(false, T3, T3, 31);
-        e.orr(false, T2, T2, T3);
-        set_cr_field_reg(f, T2);
+        // integer compares and record forms: nothing merges here, CR and XER may enter the cache
+        if (find(kXER) < 0) (void)get(kXER);
+        const Reg x = sread(kXER, T3);
+        e.orr(false, T2, T2, x, Shift::LSR, 31);
+        set_cr_field_reg(f, T2, true);
     }
     void cr0_of(Reg r) {
         e.cmp_imm(false, r, 0);
         cr_from_flags(0, true);
     }
     // XER[CA] = register c (0/1)
-    void set_ca_reg(Reg c) {
-        ld(T4, o.xer);
-        e.bfi(false, T4, c, 29, 1);
-        st(T4, o.xer);
-    }
+    void set_ca_reg(Reg c) { sinsert(kXER, c, 29, 1, T4, false); }
     // XER[OV] = c (0/1); SO |= c
     void set_ov_reg(Reg c) {
-        ld(T4, o.xer);
+        const Reg x = sread(kXER, T4);
+        if (x != T4) e.mov(false, T4, x);
         e.bfi(false, T4, c, 30, 1);
         e.orr(false, T4, T4, c, Shift::LSL, 31);
-        st(T4, o.xer);
+        swrite(kXER, T4);
     }
-    void load_ca(Reg r) { ld(r, o.xer); e.ubfx(false, r, r, 29, 1); }
+    void load_ca(Reg r) { const Reg x = sread(kXER, r); e.ubfx(false, r, x, 29, 1); }
 
     // value of a 32-bit constant in a temporary
     Reg imm(Reg t, u32 v) {
@@ -644,6 +687,18 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         ld(T1, kind == 1U ? o.lr : o.ctr);
         e.and_imm(false, T1, T1, 0xFFFFFFFCU);
     }
+    // bc on one CR bit, CTR untouched, constant target: a test of the bit in the cached
+    // CR register (no condition built in a register)
+    if (kind == 0U && (bo & 4U) != 0U && (bo & 16U) == 0U) {
+        if (lk) { e.mov_imm(false, T3, pc + 4U); st(T3, o.lr); }
+        const Reg cr = sread(kCR, T3);
+        const s32 disp = F_SIMM(ins & 0xFFFCU);
+        const auto not_taken = (bo & 8U) != 0U ? e.tbz(cr, 31U - bi) : e.tbnz(cr, 31U - bi);
+        exit_link((ins & 2U) != 0U ? static_cast<u32>(disp) : pc + static_cast<u32>(disp), i + 1U);
+        e.bind_here(not_taken);
+        exit_link(pc + 4U, i + 1U);
+        return true;
+    }
     // condition into T2 (1 = taken)
     e.movz(false, T2, 1);
     if ((bo & 4U) == 0U) {
@@ -656,8 +711,8 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         e.and_(false, T2, T2, T3);
     }
     if ((bo & 16U) == 0U) {
-        ld(T3, o.cr);
-        e.ubfx(false, T3, T3, 31U - bi, 1);
+        const Reg cr = sread(kCR, T3);
+        e.ubfx(false, T3, cr, 31U - bi, 1);
         if ((bo & 8U) == 0U) e.eor_imm(false, T3, T3, 1);
         e.and_(false, T2, T2, T3);
     }
@@ -734,7 +789,8 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         return true;
     }
     case 19: { // mfcr
-        ld(T0, o.cr);
+        const Reg cr = sread(kCR, T0);
+        if (cr != T0) e.mov(false, T0, cr);
         e.mov(false, def(rt), T0);
         return true;
     }
@@ -743,7 +799,8 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         u32 mask = 0;
         for (unsigned k = 0; k < 8U; ++k) if ((fxm & (0x80U >> k)) != 0U) mask |= 0xF0000000U >> (k * 4U);
         const Reg s = get(rt);
-        ld(T0, o.cr);
+        const Reg cr = sread(kCR, T0);
+        if (cr != T0) e.mov(false, T0, cr);
         if (mask == 0xFFFFFFFFU) { e.mov(false, T0, s); }
         else if (mask != 0U) {
             e.mov_imm(false, T1, mask);
@@ -751,7 +808,7 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
             e.and_(false, T2, s, T1);
             e.orr(false, T0, T0, T2);
         }
-        st(T0, o.cr);
+        swrite(kCR, T0);
         return true;
     }
     case 83: { // mfmsr (Dolphin JitArm64::mfmsr): a load of MSR; privileged, so in
@@ -821,10 +878,13 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
             exit_const(pc, i, kExitFallback);
             e.bind_here(supervisor);
         }
-        if (xo10 == 339U) { ld(T0, off); e.mov(false, def(rt), T0); }
-        else {
+        if (xo10 == 339U) {
+            if (n == 1U) { const Reg x = sread(kXER, T0); if (x != T0) e.mov(false, T0, x); }
+            else ld(T0, off);
+            e.mov(false, def(rt), T0);
+        } else {
             const Reg s = get(rt);
-            if (n == 1U) { e.mov_imm(false, T1, XER_SO | XER_OV | XER_CA | XER_BYTE_COUNT); e.and_(false, T0, s, T1); st(T0, off); }
+            if (n == 1U) { e.mov_imm(false, T1, XER_SO | XER_OV | XER_CA | XER_BYTE_COUNT); e.and_(false, T0, s, T1); swrite(kXER, T0); }
             else st(s, off);
         }
         return true;
@@ -1001,7 +1061,10 @@ void Jit::Compiler::interp_call(u32 ins, u32 pc, u32 i, bool generic, bool updat
     exit_const(pc, i, kExitFallback);
     e.bind_here(ok);
     if (generic) slot.fill(-1); // any GPR may have changed in memory
-    else if (update) { const int k = find(ureg); if (k >= 0) slot[static_cast<unsigned>(k)] = -1; } // rA changed in memory
+    else {
+        if (update) { const int k = find(ureg); if (k >= 0) slot[static_cast<unsigned>(k)] = -1; } // rA changed in memory
+        reload_flags(); // an FP compare or record form writes CR in the state
+    }
     // 1: go on; 2: code was invalidated, leave; 3: MSR changed (mtmsr), leave
     // so that run() re-checks its entry conditions
     e.cmp_imm(false, 0, 1);
@@ -1601,7 +1664,7 @@ bool Jit::Compiler::multiple(u32 ins, u32 pc, u32 i) {
     // the registers of the range: values to the state (stmw reads them there; the
     // interpreter's slow path does too), cached copies clean
     for (unsigned c = 0; c < kCacheCount; ++c)
-        if (slot[c] >= static_cast<int>(rt) && dirty[c]) {
+        if (slot[c] >= static_cast<int>(rt) && slot[c] < 32 && dirty[c]) {
             st(static_cast<Reg>(kCacheFirst + c), gpr_off(static_cast<unsigned>(slot[c])));
             dirty[c] = false;
         }
@@ -1642,7 +1705,7 @@ bool Jit::Compiler::multiple(u32 ins, u32 pc, u32 i) {
     // lmw: the loaded registers now live in the state only
     if (!store)
         for (unsigned c = 0; c < kCacheCount; ++c)
-            if (slot[c] >= static_cast<int>(rt)) { slot[c] = -1; dirty[c] = false; }
+            if (slot[c] >= static_cast<int>(rt) && slot[c] < 32) { slot[c] = -1; dirty[c] = false; }
     return true;
 }
 
@@ -2014,20 +2077,22 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
         if (xo == 528U) return branch(ins, pc, i, 2, ends);
         if (xo == 0U) { // mcrf
             const unsigned bf = (ins >> 23) & 7U, bfa = (ins >> 18) & 7U;
-            ld(T0, o.cr);
+            const Reg cr = sread(kCR, T0);
+            if (cr != T0) e.mov(false, T0, cr);
             e.ubfx(false, T1, T0, 28U - 4U * bfa, 4);
             e.bfi(false, T0, T1, 28U - 4U * bf, 4);
-            st(T0, o.cr);
+            swrite(kCR, T0);
             return true;
         }
         const unsigned bt = rt, ba = ra, bb = F_RB(ins);
         auto crop = [&](auto f) {
-            ld(T0, o.cr);
+            const Reg cr = sread(kCR, T0);
+            if (cr != T0) e.mov(false, T0, cr);
             e.ubfx(false, T1, T0, 31U - ba, 1);
             e.ubfx(false, T2, T0, 31U - bb, 1);
             f(T1, T2);
             e.bfi(false, T0, T1, 31U - bt, 1);
-            st(T0, o.cr);
+            swrite(kCR, T0);
             return true;
         };
         switch (xo) {
