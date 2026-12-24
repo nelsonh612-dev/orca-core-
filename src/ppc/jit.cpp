@@ -991,9 +991,9 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         bool handled = true;
         auto logical2 = [&](auto op) {
             const Reg a = get(rs, rb), b = get(rb, rs);
-            op(T0, a, b);
-            e.mov(false, def(ra, rs, rb), T0);
-            if (rc) cr0_of(T0);
+            const Reg d = def(ra, rs, rb); // operands read before the write (d may be one of them)
+            op(d, a, b);
+            if (rc) cr0_of(d);
         };
         switch (xo10) {
         case 28: logical2([&](Reg d, Reg a, Reg b) { e.and_(false, d, a, b); }); break;
@@ -1006,9 +1006,9 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         case 476: logical2([&](Reg d, Reg a, Reg b) { e.and_(false, d, a, b); e.mvn(false, d, d); }); break;
         case 922: case 954: case 26: { // extsh / extsb / cntlzw
             const Reg s = get(rs);
-            if (xo10 == 922U) e.sxth(false, T0, s); else if (xo10 == 954U) e.sxtb(false, T0, s); else e.clz(false, T0, s);
-            e.mov(false, def(ra, rs), T0);
-            if (rc) cr0_of(T0);
+            const Reg d = def(ra, rs);
+            if (xo10 == 922U) e.sxth(false, d, s); else if (xo10 == 954U) e.sxtb(false, d, s); else e.clz(false, d, s);
+            if (rc) cr0_of(d);
             break;
         }
         case 24: case 536: { // slw / srw: 6-bit amount, 64-bit shift gives 0 for 32..63
@@ -1067,6 +1067,17 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         if (oe && ov_valid) set_ov_reg(T3);
         if (rc) cr0_of(value);
     };
+    // add / subf / neg without OE: one instruction into rT's register
+    if (!oe && (xo9 == 266U || xo9 == 40U || xo9 == 104U)) {
+        const Reg a = get(ra, rb);
+        const Reg b = xo9 == 104U ? ZR : get(rb, ra);
+        const Reg d = def(rt, ra, rb);
+        if (xo9 == 266U) e.add(false, d, a, b);
+        else if (xo9 == 40U) e.sub(false, d, b, a); // rB - rA
+        else e.neg(false, d, a);
+        if (rc) cr0_of(d);
+        return true;
+    }
     switch (xo9) {
     case 266: case 10: case 138: case 202: case 234: case 40: case 8: case 136: case 200: case 232: case 104: {
         // a + b + c with a = RA or ~RA, b = RB / 0 / -1, c = 0 / 1 / CA
@@ -2152,8 +2163,9 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
     switch (op) {
     case 14: case 15: { // addi / addis
         const u32 v = op == 14U ? static_cast<u32>(simm) : static_cast<u32>(simm) << 16;
-        if (ra == 0U) { e.mov_imm(false, T0, v); e.mov(false, def(rt), T0); }
-        else { const Reg s = get(ra); add_const(T0, s, v); e.mov(false, def(rt, ra), T0); }
+        // straight into rt's register (operands first: def may evict, never rA)
+        if (ra == 0U) { e.mov_imm(false, def(rt), v); }
+        else { const Reg s = get(ra); add_const(def(rt, ra), s, v); }
         return true;
     }
     case 12: case 13: { // addic / addic.
@@ -2194,16 +2206,32 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
         const unsigned rs = rt;
         const u32 v = (op & 1U) != 0U ? uimm << 16 : uimm;
         const Reg s = get(rs);
-        if (op <= 25U) { if (v == 0U) e.mov(false, T0, s); else if (!e.orr_imm(false, T0, s, v)) { e.mov_imm(false, T1, v); e.orr(false, T0, s, T1); } }
-        else if (op <= 27U) { if (v == 0U) e.mov(false, T0, s); else if (!e.eor_imm(false, T0, s, v)) { e.mov_imm(false, T1, v); e.eor(false, T0, s, T1); } }
-        else { if (v == 0U) e.mov(false, T0, ZR); else if (!e.and_imm(false, T0, s, v)) { e.mov_imm(false, T1, v); e.and_(false, T0, s, T1); } }
-        e.mov(false, def(ra, rs), T0);
-        if (op >= 28U) cr0_of(T0);
+        const Reg d = def(ra, rs);
+        if (op <= 25U) { if (v == 0U) e.mov(false, d, s); else if (!e.orr_imm(false, d, s, v)) { e.mov_imm(false, T1, v); e.orr(false, d, s, T1); } }
+        else if (op <= 27U) { if (v == 0U) e.mov(false, d, s); else if (!e.eor_imm(false, d, s, v)) { e.mov_imm(false, T1, v); e.eor(false, d, s, T1); } }
+        else { if (v == 0U) e.mov(false, d, ZR); else if (!e.and_imm(false, d, s, v)) { e.mov_imm(false, T1, v); e.and_(false, d, s, T1); } }
+        if (op >= 28U) cr0_of(d);
         return true;
     }
     case 21: case 23: case 20: { // rlwinm / rlwnm / rlwimi
         const unsigned rs = rt, sh = F_RB(ins), mb = (ins >> 6) & 31U, me = (ins >> 1) & 31U;
         const u32 m = ppc_mask(mb, me);
+        if (op != 20U) { // rlwinm / rlwnm straight into rA's register
+            Reg d;
+            if (op == 23U) {
+                const Reg s = get(rs, sh), b = get(sh, rs);
+                e.neg(false, T1, b);
+                d = def(ra, rs, sh);
+                e.rorv(false, d, s, T1);
+            } else {
+                const Reg s = get(rs, ra);
+                d = def(ra, rs);
+                if (sh == 0U) e.mov(false, d, s); else e.ror_imm(false, d, s, 32U - sh);
+            }
+            if (m != 0xFFFFFFFFU) e.and_imm(false, d, d, m);
+            if (F_RC(ins)) cr0_of(d);
+            return true;
+        }
         if (op == 23U) {
             const Reg s = get(rs, sh), b = get(sh, rs);
             e.neg(false, T1, b);
