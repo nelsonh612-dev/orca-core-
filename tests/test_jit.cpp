@@ -1868,7 +1868,6 @@ TEST_CASE(jit_fast_fp_loads_give_the_interpreters_values) {
             for (u32 k = 0; k < 6U; ++k) prog.push_back(56U << 26 | (12 + k) << 21 | 28U << 16 | (8U * k)); // psq_l f12..f17 (pairs)
             prog.push_back(56U << 26 | 18U << 21 | 28U << 16 | 1U << 15 | 12U);                  // psq_l f18, w = 1
             prog.push_back(B(0));
-            m.code(kCode, std::initializer_list<u32>{});
             for (std::size_t k = 0; k < prog.size(); ++k) m.bus.write32(kCode + 4U * static_cast<u32>(k), prog[k]);
             m.s().pc = kCode;
             m.s().msr = MSR_FP;
@@ -1891,8 +1890,10 @@ TEST_CASE(jit_fast_fp_loads_give_the_interpreters_values) {
         }
         CHECK_EQ(a.s().gpr[29], b.s().gpr[29]);
         CHECK_EQ(a.s().pc, b.s().pc);
-        CHECK_EQ(j.stats().helper_steps, 0U);
-        CHECK(j.stats().block_steps >= 18U);
+        // without fastmem the first load misses the empty translation cache: the
+        // interpreter call runs it and fills the entry
+        CHECK(j.stats().helper_steps <= (fastmem ? 0U : 1U));
+        CHECK(j.stats().block_steps >= 17U);
     }
 }
 
@@ -1930,4 +1931,88 @@ TEST_CASE(jit_fp_checks_once_per_block_until_an_interpreter_call) {
             CHECK_EQ(b.s().fpr[4].ps0, 0x3FF0000000000000ULL); // toward zero
         }
     }
+}
+
+TEST_CASE(jit_fastmem_stores_through_the_views) {
+    if (!jit::host_can_execute()) return;
+    // stw/sth/stb/stwx/stwu/sthbrx/stwbrx through the SDK's BAT aliases and in real
+    // mode, mixed with loads of what they wrote: same memory, state and write epoch as
+    // the interpreter, no translation-cache probe; the written page gets a newer write
+    // stamp and a page nobody wrote keeps its own
+    auto prog = [&](Machine& m, bool translated) {
+        const u32 hi = translated ? 0x8001U : 0x0001U, hi2 = translated ? 0xC001U : 0x0001U;
+        m.code(kCode, {D(15, 4, 0, hi), D(15, 5, 0, hi2), D(14, 6, 0, 0x40),
+                       D(36, 3, 4, 0x10), D(44, 3, 5, 0x22), D(38, 3, 4, 0x31),        // stw sth stb
+                       X31(151, 7, 4, 6, false), D(37, 8, 4, 0x48),                   // stwx, stwu (r4 += 0x48)
+                       X31(918, 9, 5, 6, false), X31(662, 10, 5, 6, false),           // sthbrx stwbrx
+                       D(32, 11, 4, -0x48 + 0x10), D(40, 12, 5, 0x40),                // lwz lhz of the stores
+                       D(14, 3, 3, 0x111), D(14, 7, 7, 3), D(14, 9, 9, 5), D(14, 10, 10, 7),
+                       D(15, 4, 0, hi), B(-0x44)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0x11223344U;
+        m.s().gpr[7] = 0x55667788U;
+        m.s().gpr[8] = 0x99AABBCCU;
+        m.s().gpr[9] = 0x0000C0DEU;
+        m.s().gpr[10] = 0xFEEDFACEU;
+        if (translated) {
+            m.s().msr = MSR_DR;
+            m.s().dbat[0] = BatPair{0x800003FFU, 0x00000002U};
+            m.s().dbat[1] = BatPair{0xC00003FFU, 0x0000002AU};
+        }
+    };
+    g_fastmem = true;
+    for (bool translated : {false, true}) {
+        Jit::Stats st{};
+        CHECK(lockstep_same([&](Machine& m) { prog(m, translated); }, 1800, 180, nothing, &st));
+        CHECK_EQ(st.tlb_fill_calls, 0U);
+        CHECK_EQ(st.fastmem_patches, 0U);
+        CHECK_EQ(st.helper_steps, 0U);
+        // write stamps: the data page changed after a mid-run epoch, the code page not
+        Machine m(kCode);
+        prog(m, translated);
+        Jit j(*m.cpu, m.bus);
+        CHECK(j.set_fastmem(true));
+        (void)run_jit(j, 18);
+        const u64 mid = m.bus.write_epoch();
+        CHECK(m.bus.unchanged_since(kData, 0x100U, mid));
+        (void)run_jit(j, 18);
+        CHECK(!m.bus.unchanged_since(kData, 0x100U, mid));
+        CHECK(m.bus.unchanged_since(kData + 0x4000U, 0x100U, 0));
+        CHECK_EQ(j.stats().tlb_fill_calls, 0U);
+    }
+    g_fastmem = false;
+}
+
+TEST_CASE(jit_fastmem_stores_to_code_and_with_observers_take_the_slow_path) {
+    if (!jit::host_can_execute()) return;
+    // a fastmem store into translated code (the next instruction of a loop, rewritten
+    // each pass) must invalidate it as without fastmem; and while a bus observer wants
+    // CPU writes, every store goes through the bus (the observer sees each one)
+    auto init = [](Machine& m) {
+        m.code(kCode, {D(36, 5, 4, 0x8),            // stw r5, 8(r4): rewrites the instruction at kCode + 8
+                       D(14, 5, 5, 1),               // addi r5, r5, 1 (next value: "addi r6, r6, n + 1")
+                       D(14, 6, 6, 0),               // rewritten each pass
+                       B(-0xC)});
+        m.s().pc = kCode;
+        m.s().gpr[4] = kCode;
+        m.s().gpr[5] = 0x38C60001U;                 // addi r6, r6, 1
+    };
+    g_fastmem = true;
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 400, 40, nothing, &st));
+    CHECK(st.invalidations > 0U);
+    g_fastmem = false;
+
+    Machine m(kCode);
+    m.code(kCode, {D(36, 3, 4, 0), D(14, 3, 3, 1), B(-8)});
+    m.s().pc = kCode;
+    m.s().gpr[4] = kData;
+    u64 seen = 0;
+    m.bus.add_write_observer([&](const mem::WriteEvent&) { ++seen; }, true);
+    Jit j(*m.cpu, m.bus);
+    CHECK(j.set_fastmem(true));
+    (void)run_jit(j, 300);
+    CHECK_EQ(seen, 100U);
+    const u8* d = m.bus.ram_pointer(kData, 4);
+    CHECK(d != nullptr && (u32{d[0]} << 24 | u32{d[1]} << 16 | u32{d[2]} << 8 | d[3]) == 99U); // r3 = 0..99
 }

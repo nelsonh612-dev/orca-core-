@@ -127,6 +127,7 @@ public:
     void ldrsh_w(Reg t, Reg n, u32 imm = 0) { ls_imm(2, 0x39C00000U, t, n, imm); }
     void ldr_reg(unsigned size, Reg t, Reg n, Reg m) { ls_reg(size, 0x38606800U, t, n, m); }
     void str_reg(unsigned size, Reg t, Reg n, Reg m) { ls_reg(size, 0x38206800U, t, n, m); }
+    void str_reg_scaled(unsigned size, Reg t, Reg n, Reg m) { ls_reg(size, 0x38207800U, t, n, m); } // [n, m, LSL #log2(size)]
     // 64-bit pairs: pre-index (writeback), post-index, signed offset
     void stp_pre(Reg t1, Reg t2, Reg n, s32 imm) { pair(0xA9800000U, t1, t2, n, imm); }
     void ldp_post(Reg t1, Reg t2, Reg n, s32 imm) { pair(0xA8C00000U, t1, t2, n, imm); }

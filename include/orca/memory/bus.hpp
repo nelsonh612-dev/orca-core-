@@ -167,6 +167,7 @@ public:
     };
     void set_watch(u32 address, u32 size, std::function<u32()> pc_source);
     const WatchHit& watch_hit() const noexcept { return watch_hit_; }
+    bool watching() const noexcept { return watch_size_ != 0U; }
     bool is_watched_page(u32 address) const noexcept {
         return watch_size_ != 0U && (address >> kPageShift) == (watch_address_ >> kPageShift);
     }

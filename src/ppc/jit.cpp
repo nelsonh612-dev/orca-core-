@@ -404,7 +404,9 @@ struct Jit::Compiler {
     void fp_fast(fpu::Op op, bool single, u8 va, u8 vb, u8 vc, u8 out);
     u32 tlb_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
     bool fastmem = false;           // Jit::set_fastmem: integer loads through Jit::fastmem_base_
+    bool fast_stores = false;       // integer stores through the view too (store_map_base_ says where)
     u32 fastmem_off = 0;            // offset from x21 of fastmem_base_
+    u32 store_map_off = 0, stamps_off = 0; // offsets from x21 of store_map_base_ and page_stamps_
     std::vector<std::pair<u32, u32>> fm_sites; // (fastmem load, its slow path) word indices
     u64 ext_line_addr = 0;          // address of Cpu::external_line_ (bool), read after mtmsr
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
@@ -689,6 +691,37 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         }
     } else {
         const Reg v = value_reg_;
+        // fastmem store: a RAM page with no translated code (one byte of
+        // store_map_base_ per physical page, EA & 0x1FFFFFFF in both views) is written
+        // through the view and its write stamp set; anything else, and a fault in the
+        // view, takes the translation-cache path below
+        Emitter::Label fast_done = 0;
+        bool have_fast = false;
+        std::size_t fm_site = 0;
+        std::vector<Emitter::Label> to_probe;
+        if (fast_stores) {
+            have_fast = true;
+            e.ubfx(false, 13, 1, 12, 17);                   // physical page (bits 12-28)
+            e.ldr(8, 14, kSelf, store_map_off);
+            e.ldr_reg(1, 14, 14, 13);
+            to_probe.push_back(e.cbnz(false, 14));
+            if (!reverse && size == 4U) e.rev(false, 3, v);
+            else if (!reverse && size == 2U) e.rev16(false, 3, v);
+            else e.mov(false, 3, v);              // byte, or byte-reversed forms: as stored on the host
+            fm_site = fm_sites.size();
+            fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+            e.str_reg(size, 3, kFastmemBase, 1);
+            e.ldr(8, 14, kSelf, epoch_off);                 // ++epoch; stamp of the page = epoch
+            e.ldr(8, 15, 14, 0);
+            e.add_imm(true, 15, 15, 1);
+            e.str(8, 15, 14, 0);
+            e.ldr(8, 14, kSelf, stamps_off);
+            e.str_reg_scaled(8, 15, 14, 13);
+            if (update) e.movz(false, 0, 1);
+            fast_done = e.b();
+            fm_sites[fm_site].second = static_cast<u32>(e.here());
+            for (auto l : to_probe) e.bind_here(l);
+        }
         tlb_probe(size, true, miss);
         if (!reverse && size == 4U) e.rev(false, 3, v);
         else if (!reverse && size == 2U) e.rev16(false, 3, v);
@@ -718,12 +751,14 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         exit_const(pc, i, kExitFallback);
         e.bind_here(ok);
         e.bind_here(join);
+        if (have_fast && update) e.bind_here(fast_done); // with w0 = 1
         if (update) { ea_into(T1); e.mov(false, def(ra), T1); }
         // w0 == 2: the store hit this block's own code -> stop right after it
         e.cmp_imm(false, 0, 2);
         const auto same = e.b_cond(Cond::NE);
         exit_const(pc + 4U, i + 1U, kExitNormal);
         e.bind_here(same);
+        if (have_fast && !update) e.bind_here(fast_done);
     }
     return true;
 }
@@ -2267,7 +2302,7 @@ void Jit::clear() {
     dispatch_.fill(DispatchEntry{});
     sites_.clear();
     pending_site_ = nullptr;
-    for (auto& [page, list] : page_blocks_) bus_.unmark_code_page(page << 12);
+    for (auto& [page, list] : page_blocks_) { bus_.unmark_code_page(page << 12); store_map_page(page); }
     no_block_.clear();
     blocks_.clear();
     page_blocks_.clear();
@@ -2298,7 +2333,7 @@ void Jit::invalidate(u32 address, u32 size) {
         }
         std::erase_if(it->second, [](Block* b) { return !b->valid; });
         std::erase_if(no_block_, [p](const auto& kv) { return (kv.second >> 12) == p; });
-        if (it->second.empty()) { bus_.unmark_code_page(p << 12); page_blocks_.erase(it); }
+        if (it->second.empty()) { bus_.unmark_code_page(p << 12); store_map_page(p); page_blocks_.erase(it); }
         if (p == 0xFFFFFU) break;
     }
 }
@@ -2467,7 +2502,15 @@ void Jit::tlb_check_context() {
     now.dbat = s.dbat;
     now.locked = cpu_.locked_cache_generation_;
     now.cpu_observers = bus_.observes_cpu_writes();
-    if (!(now == tlb_context_)) { tlb_flush(); tlb_context_ = now; fastmem_check_context(); }
+    now.watching = bus_.watching();
+    if (!(now == tlb_context_)) {
+        tlb_flush();
+        tlb_context_ = now;
+        fastmem_check_context();
+        // fastmem stores only while no one needs to see CPU writes one by one
+        if (store_map_)
+            store_map_base_ = reinterpret_cast<u64>(now.cpu_observers || now.watching ? store_slow_all_.get() : store_map_.get());
+    }
 }
 
 namespace {
@@ -2489,6 +2532,9 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     Compiler c;
     c.fastmem = fastmem();
     c.fastmem_off = static_cast<u32>(reinterpret_cast<const char*>(&fastmem_base_) - reinterpret_cast<const char*>(this));
+    c.store_map_off = static_cast<u32>(reinterpret_cast<const char*>(&store_map_base_) - reinterpret_cast<const char*>(this));
+    c.stamps_off = static_cast<u32>(reinterpret_cast<const char*>(&page_stamps_) - reinterpret_cast<const char*>(this));
+    c.fast_stores = c.fastmem && store_map_ != nullptr && page_stamps_ != 0U;
     c.link_ctx_off = static_cast<u32>(reinterpret_cast<const char*>(&link_context_) - reinterpret_cast<const char*>(this));
     c.native_fp = native_fp_;
     c.fast_fp = fast_fp_;
@@ -2499,7 +2545,8 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     if (time_.cycles_per_tick != 0U)
         c.time_off = static_cast<u32>(reinterpret_cast<const char*>(&time_) - reinterpret_cast<const char*>(this));
     // both must be reachable with scaled LDR offsets from x21 (they are the first members)
-    if (c.fastmem_off >= 32768U || (c.fastmem_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
+    if (c.fastmem_off >= 32768U || (c.fastmem_off & 7U) != 0U || c.store_map_off >= 32768U || (c.store_map_off & 7U) != 0U ||
+        c.stamps_off >= 32768U || (c.stamps_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
         c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off >= (1U << 24) ||
         (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U) {
         error = "Jit layout: translation cache out of reach";
@@ -2636,6 +2683,7 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
         no_block_[pc] = pa;
         page_blocks_[pa >> 12];                 // keep the page tracked so a write clears the entry
         bus_.mark_code_page(pa & ~0xFFFU);
+        store_map_page(pa >> 12);
         tlb_drop_writes_to(pa & ~0xFFFU);
         return nullptr;
     }
@@ -2653,7 +2701,7 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     for (const auto& [load, slow] : fm_words) fastmem_sites_[code + load] = FastmemSite{code + slow, 0U};
     blocks_[pc] = std::move(b);
     const u32 first = pa >> 12, last = (pa + count * 4U - 1U) >> 12;
-    for (u32 p = first; p <= last; ++p) { page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); tlb_drop_writes_to(p << 12); }
+    for (u32 p = first; p <= last; ++p) { page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); store_map_page(p); tlb_drop_writes_to(p << 12); }
     ++stats_.blocks_compiled;
     return raw;
 }

@@ -218,6 +218,11 @@ private:
     // the translation cache follows them (its entries are indexed from its start).
     u64* bus_write_epoch_{nullptr};
     u64 fastmem_base_{0}; // view of the address space used by fastmem loads (see set_fastmem)
+    // fastmem stores: byte per physical page (EA & 0x1FFFFFFF) >> 12, 0 = RAM with no
+    // translated code that a store may write directly (then it stamps the page's write
+    // epoch at page_stamps_); store_slow_all_ while the bus wants to see CPU writes
+    u64 store_map_base_{0};
+    u64 page_stamps_{0};
     // Block linking: a link site jumps to its target only while link_context_ (the
     // current instruction-translation context) equals the id patched into the site.
     u32 link_context_{kNoContext};
@@ -262,6 +267,7 @@ private:
         std::array<BatPair, 8> dbat{};
         u64 locked{0};
         bool cpu_observers{false};
+        bool watching{false};
         bool operator==(const TlbContext&) const = default;
     } tlb_context_{};
 
@@ -280,6 +286,9 @@ private:
     bool native_fp_{true};
     bool fast_fp_{false};
     std::size_t lazy_listener_{0};
+    static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
+    std::unique_ptr<u8[]> store_map_, store_slow_all_;
+    void store_map_page(u32 page); // recompute one entry (code marked or unmarked)
     std::size_t lazy_range_listener_{0};
     JitExit exit_{};
     Stats stats_;

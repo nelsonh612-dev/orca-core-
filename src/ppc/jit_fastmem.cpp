@@ -99,7 +99,7 @@ u8* reserve_view() {
     return p == MAP_FAILED ? nullptr : static_cast<u8*>(p);
 }
 bool map_ram_at(u8* at, const mem::Bus::RamBlock& b) {
-    return ::mmap(at, b.size, PROT_READ, MAP_SHARED | MAP_FIXED, b.fd, 0) != MAP_FAILED;
+    return ::mmap(at, b.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, b.fd, 0) != MAP_FAILED;
 }
 bool unmap_at(u8* at, u32 size) {
     return ::mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
@@ -152,6 +152,13 @@ bool Jit::set_fastmem(bool on) {
         for (u32 p = 0; p < mem::Bus::kEpochPages; ++p)
             if (bus_.lazy_covers(p << 12, 0x1000U)) fastmem_lazy(p << 12, 0x1000U, true);
     lazy_range_listener_ = bus_.add_lazy_range_listener([this](u32 a, u32 s, bool added) { fastmem_lazy(a, s, added); });
+    // stores: which physical pages a store may write through the view
+    store_map_ = std::make_unique<u8[]>(kStoreMapPages);
+    store_slow_all_ = std::make_unique<u8[]>(kStoreMapPages);
+    std::memset(store_slow_all_.get(), 1, kStoreMapPages);
+    for (u32 p = 0; p < kStoreMapPages; ++p) store_map_page(p);
+    page_stamps_ = reinterpret_cast<u64>(bus_.page_epoch_pointer(0));
+    store_map_base_ = reinterpret_cast<u64>(store_slow_all_.get()); // until the next context check
     fastmem_on_ = true;
     tlb_context_ = TlbContext{}; // the next run() picks the view
     tlb_context_.msr = 0xFFFFFFFFU;
@@ -175,6 +182,14 @@ void Jit::fastmem_release() noexcept {
     delete fm_;
     fm_ = nullptr;
 #endif
+}
+
+void Jit::store_map_page(u32 page) {
+    if (!store_map_ || page >= kStoreMapPages) return;
+    const u32 a = page << 12;
+    const bool direct = page < mem::Bus::kEpochPages && bus_.is_ram(a, 0x1000U) && !bus_.is_code_page(a) &&
+                        bus_.page_epoch_pointer(a) != nullptr;
+    store_map_[page] = direct ? 0U : 1U;
 }
 
 // Called from tlb_check_context when the data translation context changed.
@@ -268,7 +283,7 @@ void Jit::fastmem_lazy(u32 address, u32 size, bool added) {
                 const u64 p = (b.base + g) >> 12;
                 if (p < fm.lazy.size() && fm.lazy[p] != 0U) { hidden = true; break; }
             }
-            const int prot = hidden ? PROT_NONE : PROT_READ;
+            const int prot = hidden ? PROT_NONE : PROT_READ | PROT_WRITE;
             if (prot != run_prot) {
                 if (run_prot >= 0) apply(run_start, h, run_prot);
                 run_start = h;
