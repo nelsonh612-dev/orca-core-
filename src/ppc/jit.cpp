@@ -311,12 +311,12 @@ struct Jit::Compiler {
         refuse = e.b_cond(Cond::HI);
         e.bind_here(body_jump);
     }
-    void linked_entry_finish(u32 block_pc, u32 count) {
+    void linked_entry_finish(u32 start_pc, u32 count) {
         Emitter t;
         t.add_imm(false, T0, T0, count);
         e.words()[count_word] = t.words()[0];
         e.bind_here(refuse);
-        e.mov_imm(false, T0, block_pc);
+        e.mov_imm(false, T0, start_pc);
         st(T0, o.pc);
         e.movz(false, 0, 0);
         to_epilogue.push_back(e.b());
@@ -426,6 +426,21 @@ struct Jit::Compiler {
             cold.push_back({cold_start, static_cast<u32>(e.here()), insn_words.empty() ? 0U : static_cast<u32>(insn_words.size() - 1U)});
     }
     bool relayout();
+    // Conditional branches with a constant target that is not a loop back into this
+    // block: the taken path leaves (a linkable side exit) and the block goes on with
+    // the next instruction, so a not-taken bc costs a test instead of a block exit and
+    // a block entry (RE0: bc, bclr, b and block entries were ~37 % of translated code).
+    u32 block_pc = 0;
+    bool continue_after_bc = true;
+    bool side_exit(Emitter::Label not_taken, u32 pc, u32 target, u32 i, bool& ends) {
+        if (!continue_after_bc || (target >= block_pc && target <= pc)) return false; // loops keep ending here
+        const auto s0 = slot; const auto d0 = dirty; const auto u0 = last_use; const u32 c0 = clock;
+        exit_link(target, i + 1U);
+        slot = s0; dirty = d0; last_use = u0; clock = c0;
+        e.bind_here(not_taken);
+        ends = false;
+        return true;
+    }
     std::vector<u32> insn_words; // word where each guest instruction's code starts (profile)
     std::vector<std::pair<u32, u32>> cold_owners; // (first word of a moved region, its instruction)
     u32 hot_words = 0;           // words before the cold regions (relayout), else all
@@ -817,7 +832,9 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         const Reg cr = sread(kCR, T3);
         const s32 disp = F_SIMM(ins & 0xFFFCU);
         const auto not_taken = (bo & 8U) != 0U ? e.tbz(cr, 31U - bi) : e.tbnz(cr, 31U - bi);
-        exit_link((ins & 2U) != 0U ? static_cast<u32>(disp) : pc + static_cast<u32>(disp), i + 1U);
+        const u32 target = (ins & 2U) != 0U ? static_cast<u32>(disp) : pc + static_cast<u32>(disp);
+        if (side_exit(not_taken, pc, target, i, ends)) return true;
+        exit_link(target, i + 1U);
         e.bind_here(not_taken);
         exit_link(pc + 4U, i + 1U);
         return true;
@@ -843,7 +860,9 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
     if (kind == 0U) { // constant target: two linkable exits
         const s32 disp = F_SIMM(ins & 0xFFFCU);
         const auto not_taken = e.cbz(false, T2);
-        exit_link((ins & 2U) != 0U ? static_cast<u32>(disp) : pc + static_cast<u32>(disp), i + 1U);
+        const u32 target = (ins & 2U) != 0U ? static_cast<u32>(disp) : pc + static_cast<u32>(disp);
+        if (side_exit(not_taken, pc, target, i, ends)) return true;
+        exit_link(target, i + 1U);
         e.bind_here(not_taken);
         exit_link(pc + 4U, i + 1U);
         return true;
@@ -2728,6 +2747,8 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
         error = "Jit layout: translation cache out of reach";
         return false;
     }
+    c.block_pc = pc;
+    c.continue_after_bc = continue_after_bc_;
     c.prologue();
     c.linked_entry_begin();
     count = 0;

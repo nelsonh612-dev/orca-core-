@@ -94,6 +94,7 @@ public:
     // and FPSCR bit as the interpreter, at many more host instructions per operation.
     void set_fast_fp(bool on) noexcept { fast_fp_ = on; }
     void set_cold_layout(bool on) noexcept { cold_layout_ = on; } // slow paths moved after the block (default on)
+    void set_continue_after_bc(bool on) noexcept { continue_after_bc_ = on; } // side exits for forward bc (default on)
     // Fastmem, as Dolphin's JIT: integer loads of blocks compiled afterwards read the
     // guest address straight from a view of the address space (RAM mapped again at
     // its guest addresses: the physical ones for translation off, the BAT aliases
@@ -304,6 +305,7 @@ private:
     bool fast_fp_{false};
     std::size_t lazy_listener_{0};
     bool cold_layout_{true}; // slow paths after the epilogue (Compiler::relayout)
+    bool continue_after_bc_{true}; // blocks go on after a forward bc (Compiler::side_exit)
     std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
     static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
     std::unique_ptr<u8[]> store_map_, store_slow_all_;
