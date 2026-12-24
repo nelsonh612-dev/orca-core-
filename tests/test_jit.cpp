@@ -2016,3 +2016,29 @@ TEST_CASE(jit_fastmem_stores_to_code_and_with_observers_take_the_slow_path) {
     const u8* d = m.bus.ram_pointer(kData, 4);
     CHECK(d != nullptr && (u32{d[0]} << 24 | u32{d[1]} << 16 | u32{d[2]} << 8 | d[3]) == 99U); // r3 = 0..99
 }
+
+TEST_CASE(jit_fastmem_store_across_a_page_boundary_stamps_both_pages) {
+    if (!jit::host_can_execute()) return;
+    // stw/sth at the last bytes of a page write into the next one too: both pages get
+    // the interpreter's write stamps (the fast path leaves such stores to the
+    // translation-cache path, which splits them)
+    auto init = [](Machine& m) {
+        m.code(kCode, {D(36, 3, 4, 0x0FFE), D(44, 3, 4, 0x1FFF), D(14, 3, 3, 1), B(-0xC)});
+        m.s().pc = kCode;
+        m.s().gpr[3] = 0xA1B2C3D4U;
+        m.s().gpr[4] = kData;
+    };
+    Machine a(kCode), b(kCode);
+    init(a);
+    init(b);
+    Jit j(*b.cpu, b.bus);
+    CHECK(j.set_fastmem(true));
+    (void)run_interp(a, 40);
+    (void)run_jit(j, 40);
+    for (u32 page = kData; page < kData + 0x3000U; page += 0x1000U)
+        CHECK_EQ(*a.bus.page_epoch_pointer(page), *b.bus.page_epoch_pointer(page));
+    CHECK_EQ(a.bus.write_epoch(), b.bus.write_epoch());
+    const u8* pa = a.bus.ram_pointer(kData, 0x3000U);
+    const u8* pb = b.bus.ram_pointer(kData, 0x3000U);
+    CHECK(std::memcmp(pa, pb, 0x3000U) == 0);
+}

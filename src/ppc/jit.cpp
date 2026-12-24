@@ -705,6 +705,11 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
             e.ldr(8, 14, kSelf, store_map_off);
             e.ldr_reg(1, 14, 14, 13);
             to_probe.push_back(e.cbnz(false, 14));
+            if (size > 1U) { // a store across a page boundary stamps (and checks) two pages
+                e.and_imm(false, 15, 1, 0xFFF);
+                e.cmp_imm(false, 15, 4096U - size);
+                to_probe.push_back(e.b_cond(Cond::HI));
+            }
             if (!reverse && size == 4U) e.rev(false, 3, v);
             else if (!reverse && size == 2U) e.rev16(false, 3, v);
             else e.mov(false, 3, v);              // byte, or byte-reversed forms: as stored on the host
