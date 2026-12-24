@@ -93,6 +93,7 @@ public:
     // or FPRF updates and with the host's NaN propagation. Off (default): every result
     // and FPSCR bit as the interpreter, at many more host instructions per operation.
     void set_fast_fp(bool on) noexcept { fast_fp_ = on; }
+    void set_cold_layout(bool on) noexcept { cold_layout_ = on; } // slow paths moved after the block (default on)
     // Fastmem, as Dolphin's JIT: integer loads of blocks compiled afterwards read the
     // guest address straight from a view of the address space (RAM mapped again at
     // its guest addresses: the physical ones for translation off, the BAT aliases
@@ -286,6 +287,7 @@ private:
     bool native_fp_{true};
     bool fast_fp_{false};
     std::size_t lazy_listener_{0};
+    bool cold_layout_{true}; // slow paths after the epilogue (Compiler::relayout)
     static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
     std::unique_ptr<u8[]> store_map_, store_slow_all_;
     void store_map_page(u32 page); // recompute one entry (code marked or unmarked)

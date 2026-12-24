@@ -408,6 +408,23 @@ struct Jit::Compiler {
     u32 fastmem_off = 0;            // offset from x21 of fastmem_base_
     u32 store_map_off = 0, stamps_off = 0; // offsets from x21 of store_map_base_ and page_stamps_
     std::vector<std::pair<u32, u32>> fm_sites; // (fastmem load, its slow path) word indices
+
+    // Cold code (slow paths: translation-cache probes after a fastmem fault, bus
+    // helpers, interpreter calls): marked between cold_begin() (right after the
+    // unconditional branch that skips it) and cold_end() (right before that branch's
+    // target is bound). relayout() moves every such region after the epilogue, so the
+    // code that runs is contiguous in the instruction cache (a load was 4 words to run
+    // among ~40). Nested marks belong to the outer region.
+    struct ColdRegion { u32 begin, end; };
+    std::vector<ColdRegion> cold;
+    unsigned cold_depth = 0;
+    u32 cold_start = 0;
+    void cold_begin() { if (cold_depth++ == 0U) cold_start = static_cast<u32>(e.here()); }
+    void cold_end() {
+        if (cold_depth == 0U) return;
+        if (--cold_depth == 0U && e.here() > cold_start) cold.push_back({cold_start, static_cast<u32>(e.here())});
+    }
+    bool relayout();
     u64 ext_line_addr = 0;          // address of Cpu::external_line_ (bool), read after mtmsr
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
     // (and x15 = its write stamp pointer for stores); otherwise branch to `miss`.
@@ -659,6 +676,7 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
             if (sign) e.sxth(false, d, d);
         }
         const auto join = e.b();
+        cold_begin();
         if (fastmem) {
             // where a faulting fastmem load goes: the translation-cache probe, as
             // without fastmem (MMIO and the rest miss there and reach the bus below)
@@ -681,6 +699,7 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         } else if (sign) {
             e.sxth(false, d, d);
         }
+        cold_end();
         e.bind_here(join);
         if (update) {
             ea_into(T1);
@@ -724,6 +743,7 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
             e.str_reg_scaled(8, 15, 14, 13);
             if (update) e.movz(false, 0, 1);
             fast_done = e.b();
+            cold_begin();
             fm_sites[fm_site].second = static_cast<u32>(e.here());
             for (auto l : to_probe) e.bind_here(l);
         }
@@ -756,14 +776,14 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         exit_const(pc, i, kExitFallback);
         e.bind_here(ok);
         e.bind_here(join);
-        if (have_fast && update) e.bind_here(fast_done); // with w0 = 1
+        if (have_fast && update) { cold_end(); e.bind_here(fast_done); } // with w0 = 1
         if (update) { ea_into(T1); e.mov(false, def(ra), T1); }
         // w0 == 2: the store hit this block's own code -> stop right after it
         e.cmp_imm(false, 0, 2);
         const auto same = e.b_cond(Cond::NE);
         exit_const(pc + 4U, i + 1U, kExitNormal);
         e.bind_here(same);
-        if (have_fast && !update) e.bind_here(fast_done);
+        if (have_fast && !update) { cold_end(); e.bind_here(fast_done); }
     }
     return true;
 }
@@ -857,8 +877,10 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
         e.add(false, 1, a, b);
         tlb_probe(1, xo10 == 470U, slow);
         const auto done = e.b();
+        cold_begin();
         for (auto l : slow) e.bind_here(l);
         interp_call(ins, pc, i, false, false, 0, false);
+        cold_end();
         e.bind_here(done);
         return true;
     }
@@ -1551,6 +1573,7 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
     // writes it there too, and drops rA from the register cache on both paths)
     if (update) st(1, gpr_off(ra));
     const auto done = e.b();
+    cold_begin();
     if (fm) {
         fm_sites[fm_site].second = static_cast<u32>(e.here());
         tlb_probe(size, false, to_slow);
@@ -1560,6 +1583,7 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
     interp_call(ins, pc, i, false, update, ra, false, true);
+    cold_end();
     e.bind_here(done);
     if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
@@ -1701,6 +1725,7 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     }
     if (update) st(1, gpr_off(ra));
     std::vector<Emitter::Label> done{e.b()};
+    cold_begin(); // fault target, integer GQR types and the interpreter call
     if (fm) {
         fm_sites[fm_site].second = static_cast<u32>(e.here());
         tlb_probe(size, false, to_slow);
@@ -1712,6 +1737,7 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
     interp_call(ins, pc, i, false, update, ra, false, true);
+    cold_end();
     for (auto l : done) e.bind_here(l);
     if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
@@ -1825,9 +1851,11 @@ bool Jit::Compiler::dcbz(u32 ins, u32 pc, u32 i) {
     e.str(8, 14, 15, 0);
     e.bind_here(untracked);
     const auto done = e.b();
+    cold_begin();
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
     interp_call(ins, pc, i, false, false, 0, false);
+    cold_end();
     e.bind_here(done);
     return true;
 }
@@ -1886,9 +1914,11 @@ bool Jit::Compiler::multiple(u32 ins, u32 pc, u32 i) {
         e.bind_here(untracked);
     }
     const auto done = e.b();
+    cold_begin();
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
     interp_call(ins, pc, i, false, false, 0, false);
+    cold_end();
     e.bind_here(done);
     // lmw: the loaded registers now live in the state only
     if (!store)
@@ -2130,9 +2160,11 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
 
     if (to_slow.empty()) return true; // nothing goes to the interpreter (moves, merges, ...)
     const auto done = e.b();
+    cold_begin();
     for (auto l : to_slow) e.bind_here(l);
     to_slow.clear();
     interp_call(ins, pc, i, false, false, 0, false, true);
+    cold_end();
     e.bind_here(done);
     return true;
 }
@@ -2560,6 +2592,109 @@ bool host_fp_control_is_default() noexcept {
 }
 } // namespace
 
+namespace {
+// PC-relative instructions the emitter makes: word offset to the target (ADR: byte
+// offset / 4, always a multiple of 4 here), or false for any other instruction
+bool pcrel_target(u32 w, s64& off) {
+    auto sx = [](u32 v, unsigned bits) { return static_cast<s64>(static_cast<s32>(v << (32U - bits)) >> (32U - bits)); };
+    if ((w & 0x7C000000U) == 0x14000000U) { off = sx(w & 0x03FFFFFFU, 26); return true; }       // B, BL
+    if ((w & 0xFF000010U) == 0x54000000U) { off = sx((w >> 5) & 0x7FFFFU, 19); return true; }   // B.cond
+    if ((w & 0x7E000000U) == 0x34000000U) { off = sx((w >> 5) & 0x7FFFFU, 19); return true; }   // CBZ, CBNZ
+    if ((w & 0x7E000000U) == 0x36000000U) { off = sx((w >> 5) & 0x3FFFU, 14); return true; }    // TBZ, TBNZ
+    if ((w & 0x9F000000U) == 0x10000000U) {                                                    // ADR
+        const s64 bytes = sx(((w >> 5) & 0x7FFFFU) << 2 | ((w >> 29) & 3U), 21);
+        if ((bytes & 3) != 0) return false;
+        off = bytes / 4;
+        return true;
+    }
+    return false;
+}
+bool pcrel_set(u32& w, s64 off) {
+    auto fits = [&](unsigned bits) { return off >= -(s64{1} << (bits - 1U)) && off < (s64{1} << (bits - 1U)); };
+    if ((w & 0x7C000000U) == 0x14000000U) { if (!fits(26)) return false; w = (w & 0xFC000000U) | (static_cast<u32>(off) & 0x03FFFFFFU); return true; }
+    if ((w & 0xFF000010U) == 0x54000000U || (w & 0x7E000000U) == 0x34000000U) {
+        if (!fits(19)) return false;
+        w = (w & 0xFF00001FU) | (static_cast<u32>(off) & 0x7FFFFU) << 5;
+        return true;
+    }
+    if ((w & 0x7E000000U) == 0x36000000U) { if (!fits(14)) return false; w = (w & 0xFFF8001FU) | (static_cast<u32>(off) & 0x3FFFU) << 5; return true; }
+    if ((w & 0x9F000000U) == 0x10000000U) {
+        const s64 bytes = off * 4;
+        if (bytes < -(s64{1} << 20) || bytes >= (s64{1} << 20)) return false;
+        const u32 imm = static_cast<u32>(bytes) & 0x1FFFFFU;
+        w = (w & 0x9F00001FU) | (imm & 3U) << 29 | (imm >> 2) << 5;
+        return true;
+    }
+    return false;
+}
+} // namespace
+
+bool Jit::Compiler::relayout() {
+    std::vector<u32>& w = e.words();
+    const u32 n = static_cast<u32>(w.size());
+    // keep the regions whose skip branch (the word before) is a B to their end
+    std::vector<ColdRegion> rs;
+    for (const ColdRegion& r : cold) {
+        s64 off = 0;
+        if (r.begin == 0U || r.end > n || (w[r.begin - 1U] & 0xFC000000U) != 0x14000000U || !pcrel_target(w[r.begin - 1U], off) ||
+            static_cast<s64>(r.begin - 1U) + off != static_cast<s64>(r.end))
+            continue;
+        if (!rs.empty() && r.begin < rs.back().end) continue;
+        rs.push_back(r);
+    }
+    if (rs.empty()) return true;
+    // new order: hot words (minus the skip branches), then each region + a B back
+    constexpr u32 kDeleted = 0xFFFFFFFFU;
+    std::vector<u32> where(n + 1U, kDeleted); // old index -> new index
+    std::vector<u32> order;                   // new index -> old index (kDeleted: an added B)
+    std::vector<u32> back_to;                 // for added Bs: old index of the target
+    order.reserve(n + rs.size());
+    std::size_t k = 0;
+    for (u32 i = 0; i < n; ++i) {
+        if (k < rs.size() && i == rs[k].begin - 1U) continue; // skip branch: removed
+        if (k < rs.size() && i == rs[k].begin) { i = rs[k].end - 1U; ++k; continue; }
+        where[i] = static_cast<u32>(order.size());
+        order.push_back(i);
+    }
+    std::vector<u32> added; // new index of each added B
+    for (const ColdRegion& r : rs) {
+        for (u32 i = r.begin; i < r.end; ++i) { where[i] = static_cast<u32>(order.size()); order.push_back(i); }
+        added.push_back(static_cast<u32>(order.size()));
+        order.push_back(kDeleted);
+        back_to.push_back(r.end);
+    }
+    where[n] = static_cast<u32>(order.size()); // one past the end (unused)
+    // a removed skip branch stands for its target
+    for (const ColdRegion& r : rs) where[r.begin - 1U] = where[r.end];
+    std::vector<u32> out(order.size());
+    std::size_t a = 0;
+    for (u32 j = 0; j < order.size(); ++j) {
+        if (order[j] == kDeleted) {
+            out[j] = 0x14000000U;
+            if (!pcrel_set(out[j], static_cast<s64>(where[back_to[a]]) - j)) return false;
+            ++a;
+            continue;
+        }
+        const u32 i = order[j];
+        u32 word = w[i];
+        s64 off = 0;
+        if (pcrel_target(word, off)) {
+            const s64 t = static_cast<s64>(i) + off;
+            // inside the block: follow the target; outside (none today): same address
+            const s64 nt = (t >= 0 && t <= static_cast<s64>(n)) ? static_cast<s64>(where[static_cast<u32>(t)]) : t;
+            if (nt == static_cast<s64>(kDeleted) || !pcrel_set(word, nt - j)) return false;
+        }
+        out[j] = word;
+    }
+    auto map = [&](u32 i) { return where[i]; };
+    linked_entry = map(linked_entry);
+    count_word = map(count_word);
+    for (u32& s : sites) s = map(s);
+    for (auto& [site, slow] : fm_sites) { site = map(site); slow = map(slow); }
+    w = std::move(out);
+    return true;
+}
+
 bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::string& error, u32* linked_offset,
                   std::vector<u32>* sites, std::vector<std::pair<u32, u32>>* fastmem_sites) {
     Compiler c;
@@ -2600,6 +2735,8 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
         const bool saved_g[4] = {c.g_fp, c.g_pse, c.g_lsqe, c.g_fpscr};
         const auto saved_exits = c.to_epilogue.size();
         const auto saved_sites = c.sites.size();
+        const auto saved_cold = c.cold.size();
+        const auto saved_fm = c.fm_sites.size();
         bool ends = false;
         if (!c.insn(ins, cur, count, ends)) {
             // not translated: undo anything emitted and stop before it
@@ -2608,6 +2745,9 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
             c.g_fp = saved_g[0]; c.g_pse = saved_g[1]; c.g_lsqe = saved_g[2]; c.g_fpscr = saved_g[3];
             c.to_epilogue.resize(saved_exits);
             c.sites.resize(saved_sites);
+            c.cold.resize(saved_cold);
+            c.fm_sites.resize(saved_fm);
+            c.cold_depth = 0;
             break;
         }
         ++count;
@@ -2621,6 +2761,19 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     }
     c.linked_entry_finish(pc, count);
     c.epilogue();
+    if (cold_layout_) {
+        // a copy to fall back on: relayout may refuse (a branch out of range)
+        const std::vector<u32> plain = c.e.words();
+        const auto plain_sites = c.sites;
+        const auto plain_fm = c.fm_sites;
+        const u32 plain_linked = c.linked_entry;
+        if (!c.relayout()) {
+            c.e.words() = plain;
+            c.sites = plain_sites;
+            c.fm_sites = plain_fm;
+            c.linked_entry = plain_linked;
+        }
+    }
     words = std::move(c.e.words());
     if (linked_offset != nullptr) *linked_offset = c.linked_entry;
     if (sites != nullptr) *sites = std::move(c.sites);
