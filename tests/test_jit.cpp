@@ -1278,6 +1278,9 @@ TEST_CASE(jit_directed_fp_loads_and_stores_stay_in_the_block) {
     };
     Jit::Stats st{};
     CHECK(lockstep_same(program, 4000, 700, nothing, &st));
+    g_fastmem = true; // fastmem psq_st (float type) and loads
+    CHECK(lockstep_same(program, 4000, 700, nothing));
+    g_fastmem = false;
     std::printf("[jit] FP loads/stores: %llu instructions in blocks, %llu by the interpreter call (slow path: NaN, denormals, first touch)\n",
                 static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));
     CHECK(st.helper_steps * 8U < st.block_steps);
@@ -1413,6 +1416,9 @@ TEST_CASE(jit_directed_integer_quantized_psq) {
         Jit::Stats st{};
         CHECK(lockstep_same(program, 1200, 150, nothing, &st));
         CHECK(st.helper_steps * 10U < st.block_steps);
+        g_fastmem = true; // the same through the fastmem loads and stores
+        CHECK(lockstep_same(program, 1200, 150, nothing));
+        g_fastmem = false;
         if (variant == 0U)
             std::printf("[jit] integer psq: %llu instructions in blocks, %llu by the interpreter call\n",
                         static_cast<unsigned long long>(st.block_steps), static_cast<unsigned long long>(st.helper_steps));

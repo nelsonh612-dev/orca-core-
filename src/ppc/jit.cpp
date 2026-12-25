@@ -452,6 +452,13 @@ struct Jit::Compiler {
     // Translation-cache probe for the EA in w1: on a hit x14 = host base of the page
     // (and x15 = its write stamp pointer for stores); otherwise branch to `miss`.
     void tlb_probe(unsigned size, bool write, std::vector<Emitter::Label>& miss);
+    // fastmem stores (fast_stores): [x1, x1 + size) on a RAM page with no translated code
+    // inside one page, else a branch to `fail`; x13 = the physical page for the stamp
+    void fast_store_check(unsigned size, std::vector<Emitter::Label>& fail);
+    void fast_store_stamp(); // ++epoch, stamp of page x13 = epoch (x14, x15)
+    void psq_float_store_value(unsigned fs, unsigned w);
+    void psq_integer_element(unsigned fs, unsigned k, unsigned type, unsigned esize);
+    void psq_integer_loads(unsigned fs, unsigned type, unsigned esize, unsigned count, unsigned w, std::vector<std::size_t>* fault_sites);
     bool insn(u32 ins, u32 pc, u32 i, bool& ends);
     bool load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load, bool update, bool sign, bool reverse,
                     unsigned rt, unsigned ra, Reg ea_reg_or_zr, s32 disp, Reg rb_reg);
@@ -658,6 +665,27 @@ void Jit::Compiler::tlb_probe(unsigned size, bool write, std::vector<Emitter::La
     }
     if (write) e.ldr(8, 15, 14, tlb_off + 16U);     // write stamp pointer
     e.ldr(8, 14, 14, tlb_off + 8U);                 // host base
+}
+
+void Jit::Compiler::fast_store_check(unsigned size, std::vector<Emitter::Label>& fail) {
+    e.ubfx(false, 13, 1, 12, 17);                   // physical page (bits 12-28)
+    e.ldr(8, 14, kSelf, store_map_off);
+    e.ldr_reg(1, 14, 14, 13);
+    fail.push_back(e.cbnz(false, 14));
+    if (size > 1U) {
+        e.and_imm(false, 15, 1, 0xFFF);
+        e.cmp_imm(false, 15, 4096U - size);
+        fail.push_back(e.b_cond(Cond::HI));
+    }
+}
+
+void Jit::Compiler::fast_store_stamp() {
+    e.ldr(8, 14, kSelf, epoch_off);
+    e.ldr(8, 15, 14, 0);
+    e.add_imm(true, 15, 15, 1);
+    e.str(8, 15, 14, 0);
+    e.ldr(8, 14, kSelf, stamps_off);
+    e.str_reg_scaled(8, 15, 14, 13);
 }
 
 bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load, bool update, bool sign, bool reverse,
@@ -1669,6 +1697,21 @@ void Jit::Compiler::double_to_single(Reg src, Reg dst) {
 // types, paired singles or quantized loads/stores disabled in HID2, FP unavailable,
 // unaligned EA, translation-cache miss -- the locked cache included --, a single
 // that is not zero or normal, a double below the single range) runs the interpreter.
+// x3 = the bytes psq_st writes for the float type: ps0 (and ps1 when W = 0) as
+// singles, big-endian (x4-x7, x13; to_slow for what fpu::store_single does not do here)
+void Jit::Compiler::psq_float_store_value(unsigned fs, unsigned w) {
+    e.ldr(8, 5, kState, fpr_off(fs, 0));
+    double_to_single(5, 6);
+    if (w == 0U) {
+        e.ldr(8, 7, kState, fpr_off(fs, 1));
+        double_to_single(7, 4);
+        e.orr(true, 3, 4, 6, Shift::LSL, 32);
+        e.rev(true, 3, 3);
+    } else {
+        e.rev(false, 3, 6);
+    }
+}
+
 bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     const unsigned op = ins >> 26, fs = F_RT(ins), ra = F_RA(ins), rb = F_RB(ins);
     bool indexed = false, update = false, store = false;
@@ -1714,6 +1757,43 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     const bool fm = fastmem && !store;   // loads: fastmem as fp_mem
     std::size_t fm_site = 0;
     Emitter::Label after_load = 0;
+    if (store && fast_stores) {
+        // fastmem store (RE0: psq_st ~6 % plus ~7 % in its slow paths): the value first,
+        // then the store-map check, the store through the view and the page's stamp; a
+        // miss or a fault in the view takes the translation-cache probe (cold)
+        psq_float_store_value(fs, w);
+        std::vector<Emitter::Label> to_probe;
+        fast_store_check(size, to_probe);
+        const std::size_t site = fm_sites.size();
+        fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+        e.str_reg(size, 3, kFastmemBase, 1);
+        fast_store_stamp();
+        if (update) st(1, gpr_off(ra));
+        std::vector<Emitter::Label> done{e.b()};
+        cold_begin();
+        fm_sites[site].second = static_cast<u32>(e.here());
+        for (auto l : to_probe) e.bind_here(l);
+        tlb_probe(size, true, to_slow);
+        e.str_reg(size, 3, 14, 1);
+        e.ldr(8, 13, kSelf, epoch_off);
+        e.ldr(8, 14, 13, 0);
+        e.add_imm(true, 14, 14, 1);
+        e.str(8, 14, 13, 0);
+        const auto untracked = e.cbz(true, 15);
+        e.str(8, 14, 15, 0);
+        e.bind_here(untracked);
+        if (update) st(1, gpr_off(ra));
+        done.push_back(e.b());
+        e.bind_here(integer);
+        psq_integer(ins, fs, update ? ra : 0U, indexed, base, index, store, w, done);
+        for (auto l : to_slow) e.bind_here(l);
+        to_slow.clear();
+        interp_call(ins, pc, i, false, update, ra, false, true);
+        cold_end();
+        for (auto l : done) e.bind_here(l);
+        if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
+        return true;
+    }
     if (fm) {
         fm_site = fm_sites.size();
         fm_sites.push_back({static_cast<u32>(e.here()), 0U});
@@ -1736,16 +1816,7 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
         e.str(8, 5, kState, fpr_off(fs, 0));
         e.str(8, 6, kState, fpr_off(fs, 1));
     } else {
-        e.ldr(8, 5, kState, fpr_off(fs, 0));
-        double_to_single(5, 6);
-        if (w == 0U) {
-            e.ldr(8, 7, kState, fpr_off(fs, 1));
-            double_to_single(7, 4);
-            e.orr(true, 3, 4, 6, Shift::LSL, 32);
-            e.rev(true, 3, 3);
-        } else {
-            e.rev(false, 3, 6);
-        }
+        psq_float_store_value(fs, w);
         e.str_reg(size, 3, 14, 1);
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
@@ -1782,6 +1853,48 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
 // and the clamp to the type, as Cpu::op_psq. One bus stamp per access (store_raw).
 // update_ra: the register written with the EA (0: none). Each type ends with a branch
 // added to `done`.
+// T2 = element k of fs for an integer psq_st type: value * 2^scale (d1), FCVTZS,
+// clamped to the type, byte-swapped for 16 bits (T3 scratch)
+void Jit::Compiler::psq_integer_element(unsigned fs, unsigned k, unsigned type, unsigned esize) {
+    const s64 lo = type == 4U || type == 5U ? 0 : (type == 6U ? -128 : -32768);
+    const s64 hi = type == 4U ? 255 : (type == 5U ? 65535 : (type == 6U ? 127 : 32767));
+    e.ldr_d(0, kState, fpr_off(fs, k));
+    e.fmul(0, 0, 1);
+    e.fcvtzs_x_from_d(T2, 0);
+    e.mov_imm(true, T3, static_cast<u64>(lo));
+    e.cmp(true, T2, T3);
+    e.csel(true, T2, T3, T2, Cond::LT);
+    e.mov_imm(true, T3, static_cast<u64>(hi));
+    e.cmp(true, T2, T3);
+    e.csel(true, T2, T3, T2, Cond::GT);
+    if (esize == 2U) e.rev16(false, T2, T2);
+}
+
+// Loads the elements of an integer psq_l type from x14 into fs (int * 2^-scale in d1;
+// ps1 = 1.0 when W = 1). With `sites`: each load is a fastmem fault site.
+void Jit::Compiler::psq_integer_loads(unsigned fs, unsigned type, unsigned esize, unsigned count, unsigned w,
+                                      std::vector<std::size_t>* fault_sites) {
+    const bool sign = type >= 6U;
+    for (unsigned k = 0; k < count; ++k) {
+        if (fault_sites != nullptr) {
+            fault_sites->push_back(fm_sites.size());
+            fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+        }
+        e.ldr(esize, T2, 14, esize * k);
+        if (esize == 2U) e.rev16(false, T2, T2);
+        if (sign) { if (esize == 1U) e.sxtb(true, T2, T2); else e.sxth(true, T2, T2); }
+        else if (esize == 2U) e.uxth(T2, T2);
+        e.scvtf_d_from_x(0, T2);
+        e.fmul(0, 0, 1);
+        e.fmov_to_x(5, 0);
+        e.str(8, 5, kState, fpr_off(fs, k));
+    }
+    if (w != 0U) {
+        e.mov_imm(true, 6, 0x3FF0000000000000ULL); // ps1 = 1.0
+        e.str(8, 6, kState, fpr_off(fs, 1));
+    }
+}
+
 void Jit::Compiler::psq_integer(u32 ins, unsigned fs, unsigned update_ra, bool indexed, Reg base, Reg index, bool store, unsigned w,
                                 std::vector<Emitter::Label>& done) {
     const unsigned count = w != 0U ? 1U : 2U;
@@ -1803,40 +1916,42 @@ void Jit::Compiler::psq_integer(u32 ins, unsigned fs, unsigned update_ra, bool i
     }
     for (unsigned type = 4; type <= 7U; ++type) {
         const unsigned esize = (type == 4U || type == 6U) ? 1U : 2U;
-        const bool sign = type >= 6U;
         e.cmp_imm(false, T1, type);
         const auto other = e.b_cond(Cond::NE);
+        std::vector<Emitter::Label> to_probe;
+        std::vector<std::size_t> fm_idx;
+        if (store && fast_stores) {
+            // fastmem: the elements through the view (each store a fault site; the
+            // probe path below redoes them all), the page's stamp
+            fast_store_check(esize * count, to_probe);
+            e.add(true, 14, kFastmemBase, 1);
+            for (unsigned k = 0; k < count; ++k) {
+                psq_integer_element(fs, k, type, esize);
+                fm_idx.push_back(fm_sites.size());
+                fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+                e.str(esize, T2, 14, esize * k);
+            }
+            fast_store_stamp();
+            if (update_ra != 0U) st(1, gpr_off(update_ra));
+            done.push_back(e.b());
+            for (std::size_t sidx : fm_idx) fm_sites[sidx].second = static_cast<u32>(e.here());
+            for (auto l : to_probe) e.bind_here(l);
+        } else if (!store && fastmem) {
+            // fastmem loads: the elements from the view (each load a fault site; a
+            // fault goes to the probe path below, which loads them all again)
+            e.add(true, 14, kFastmemBase, 1);
+            psq_integer_loads(fs, type, esize, count, w, &fm_idx);
+            if (update_ra != 0U) st(1, gpr_off(update_ra));
+            done.push_back(e.b());
+            for (std::size_t sidx : fm_idx) fm_sites[sidx].second = static_cast<u32>(e.here());
+        }
         tlb_probe(esize * count, store, to_slow);     // x14 = host base (x15 = write stamp pointer)
         e.add(true, 14, 14, 1);
         if (!store) {
-            for (unsigned k = 0; k < count; ++k) {
-                e.ldr(esize, T2, 14, esize * k);
-                if (esize == 2U) e.rev16(false, T2, T2);
-                if (sign) { if (esize == 1U) e.sxtb(true, T2, T2); else e.sxth(true, T2, T2); }
-                else if (esize == 2U) e.uxth(T2, T2);
-                e.scvtf_d_from_x(0, T2);
-                e.fmul(0, 0, 1);
-                e.fmov_to_x(5, 0);
-                e.str(8, 5, kState, fpr_off(fs, k));
-            }
-            if (w != 0U) {
-                e.mov_imm(true, 6, 0x3FF0000000000000ULL); // ps1 = 1.0
-                e.str(8, 6, kState, fpr_off(fs, 1));
-            }
+            psq_integer_loads(fs, type, esize, count, w, nullptr);
         } else {
-            const s64 lo = type == 4U || type == 5U ? 0 : (type == 6U ? -128 : -32768);
-            const s64 hi = type == 4U ? 255 : (type == 5U ? 65535 : (type == 6U ? 127 : 32767));
             for (unsigned k = 0; k < count; ++k) {
-                e.ldr_d(0, kState, fpr_off(fs, k));
-                e.fmul(0, 0, 1);
-                e.fcvtzs_x_from_d(T2, 0);
-                e.mov_imm(true, T3, static_cast<u64>(lo));
-                e.cmp(true, T2, T3);
-                e.csel(true, T2, T3, T2, Cond::LT);
-                e.mov_imm(true, T3, static_cast<u64>(hi));
-                e.cmp(true, T2, T3);
-                e.csel(true, T2, T3, T2, Cond::GT);
-                if (esize == 2U) e.rev16(false, T2, T2);
+                psq_integer_element(fs, k, type, esize);
                 e.str(esize, T2, 14, esize * k);
             }
             e.ldr(8, 13, kSelf, epoch_off);
