@@ -2,6 +2,9 @@
 // latency, underruns, the frontend ring) and streaming audio through the AI.
 #include "orca/audio/mixer.hpp"
 #include "orca/system/system.hpp"
+#include "orca/frontend/audio_out.hpp"
+#include <cmath>
+#include <deque>
 #include "test_framework.hpp"
 
 #include <vector>
@@ -131,6 +134,82 @@ TEST_CASE(streaming_audio_reaches_the_mixer_through_the_ai) {
     CHECK(constant);
     CHECK_EQ(sys.mixer().stream_underruns(), 0U);
     CHECK(sys.di().stream_playing());
+}
+
+
+namespace {
+// The emulator side for AudioOut: a sine (440 Hz, both channels) produced at
+// `speed` times real time, in 10 ms blocks, while the device takes 5 ms at a time.
+struct SineSource {
+    double phase{0.0};
+    std::deque<s16> q;
+    void produce(std::size_t frames) {
+        for (std::size_t f = 0; f < frames; ++f) {
+            const auto v = static_cast<s16>(std::lround(8000.0 * std::sin(phase)));
+            phase += 2.0 * 3.14159265358979 * 440.0 / 48000.0;
+            q.push_back(v);
+            q.push_back(v);
+        }
+    }
+    std::size_t pull(std::span<s16> out) {
+        const std::size_t n = std::min(out.size(), q.size());
+        for (std::size_t i = 0; i < n; ++i) { out[i] = q.front(); q.pop_front(); }
+        return n;
+    }
+};
+
+struct Played { std::size_t silent_after_start{0}; u64 underruns{0}; int max_jump{0}; };
+
+Played play(double speed, unsigned ms) {
+    SineSource src;
+    frontend::AudioOut a;
+    Played r;
+    double made = 0.0;
+    std::vector<s16> out(240U * 2U);
+    bool started = false;
+    int prev = 0;
+    for (unsigned t = 0; t < ms; t += 5) {
+        made += 240.0 * speed;
+        const auto whole = static_cast<std::size_t>(made);
+        src.produce(whole);
+        made -= static_cast<double>(whole);
+        const std::size_t silent = a.render(out, [&](std::span<s16> o) { return src.pull(o); });
+        if (started) r.silent_after_start += silent;
+        if (silent < 240U) started = true;
+        for (std::size_t f = 0; f < 240U; ++f) {
+            const int v = out[2U * f];
+            if (started) r.max_jump = std::max(r.max_jump, std::abs(v - prev));
+            prev = v;
+            CHECK_EQ(out[2U * f], out[2U * f + 1U]);
+        }
+    }
+    r.underruns = a.underruns();
+    return r;
+}
+} // namespace
+
+TEST_CASE(audio_out_plays_without_gaps_at_full_speed) {
+    const Played p = play(1.0, 5000);
+    CHECK_EQ(p.underruns, 0U);
+    CHECK_EQ(p.silent_after_start, 0U);
+    // a 440 Hz sine of amplitude 8000 changes by at most ~460 per sample at 48 kHz
+    CHECK(p.max_jump < 600);
+}
+
+TEST_CASE(audio_out_stretches_a_slightly_slow_emulation_without_gaps) {
+    // 95 %: played a little slower instead of running dry
+    const Played p = play(0.95, 10000);
+    CHECK_EQ(p.underruns, 0U);
+    CHECK_EQ(p.silent_after_start, 0U);
+    CHECK(p.max_jump < 600);
+}
+
+TEST_CASE(audio_out_fades_in_and_out_when_it_runs_dry) {
+    // 70 %: it must stop now and then, but never with a step (the crackle)
+    const Played p = play(0.70, 10000);
+    CHECK(p.underruns > 0U);
+    CHECK(p.underruns < 30U); // about two gaps of ~0.1 s a second, not one per callback
+    CHECK(p.max_jump < 600);
 }
 
 TEST_MAIN("audio")

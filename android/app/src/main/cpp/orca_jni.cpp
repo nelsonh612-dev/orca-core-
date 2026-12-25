@@ -6,6 +6,7 @@
 // is ahead); when the phone is too slow the game runs slower instead of
 // skipping work.
 #include "orca/frontend/emulator.hpp"
+#include "orca/frontend/audio_out.hpp"
 #include "orca/ios/iosc.hpp"
 #include "orca/wiimote/wiimote.hpp"
 
@@ -100,6 +101,8 @@ struct Session {
     std::mutex window_mutex;
     ANativeWindow* window{nullptr};
     AAudioStream* audio{nullptr};
+    orca::frontend::AudioOut audio_out; // used only by the AAudio callback
+    std::atomic<orca::u64> audio_gaps{0};
     std::mutex input_mutex;
     orca::hw::PadState pad[4];
     bool pad_used[4]{true, false, false, false};
@@ -143,8 +146,11 @@ aaudio_data_callback_result_t audio_callback(AAudioStream*, void* user, void* da
     auto* s = static_cast<Session*>(user);
     auto* out = static_cast<int16_t*>(data);
     const std::size_t want = static_cast<std::size_t>(frames) * 2U;
-    const std::size_t got = s->emu.take_audio(std::span<orca::s16>(out, want));
-    if (got < want) std::memset(out + got, 0, (want - got) * sizeof(int16_t)); // underrun: silence
+    // a little slower instead of running dry, and faded gaps when it does (the
+    // crackle came from silence cut in mid-wave at every short callback)
+    (void)s->audio_out.render(std::span<orca::s16>(out, want),
+                              [s](std::span<orca::s16> o) { return s->emu.take_audio(o); });
+    s->audio_gaps.store(s->audio_out.underruns(), std::memory_order_relaxed);
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -826,11 +832,11 @@ void run_loop(Session* s) {
                     // whether a slow run is the code or the phone (heat, a busy core)
                     const double es = static_cast<double>(n.cycles - m.cycles) / hz;
                     const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };
-                    char w[240];
+                    char w[320];
                     std::snprintf(w, sizeof w,
-                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f; GPU thread busy %.0f, on a core %.0f; fast cores now %s",
-                                  ms(n.wall, m.wall), ms(n.ecpu, m.ecpu), ms(n.gthread, m.gthread), ms(n.gcpu, m.gcpu),
-                                  fast_core_clocks().c_str());
+                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f, waiting for the GPU thread %.0f; GPU thread busy %.0f, on a core %.0f; Mali %.0f; fast cores now %s; audio gaps %llu",
+                                  ms(n.wall, m.wall), ms(n.ecpu, m.ecpu), ms(n.gwait, m.gwait), ms(n.gthread, m.gthread), ms(n.gcpu, m.gcpu), ms(n.gpu, m.gpu),
+                                  fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()));
                     s->status += w;
                 }
                 s->status += profile_report(*s);

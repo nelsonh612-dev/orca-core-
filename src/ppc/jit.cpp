@@ -432,6 +432,10 @@ struct Jit::Compiler {
     // a block entry (RE0: bc, bclr, b and block entries were ~37 % of translated code).
     u32 block_pc = 0;
     bool continue_after_bc = true;
+    // A forward b (or bl) to the same page: the block goes on at its target instead of
+    // ending (one block entry and one link less; RE0: b ~10 %, block entries ~15 %).
+    bool follow_branches = true;
+    u32 redirect = 0; // set by branch(): the next instruction is there, not at pc + 4
     bool side_exit(Emitter::Label not_taken, u32 pc, u32 target, u32 i, bool& ends) {
         if (!continue_after_bc || (target >= block_pc && target <= pc)) return false; // loops keep ending here
         const auto s0 = slot; const auto d0 = dirty; const auto u0 = last_use; const u32 c0 = clock;
@@ -815,6 +819,11 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         const s32 li = static_cast<s32>((ins & 0x03FFFFFCU) << 6) >> 6;
         const u32 target = (ins & 2U) != 0U ? static_cast<u32>(li) : pc + static_cast<u32>(li);
         if (lk) { e.mov_imm(false, T0, pc + 4U); st(T0, o.lr); }
+        if (follow_branches && target > pc && (target >> 12) == (block_pc >> 12) && i + 1U < kMaxBlock) {
+            redirect = target; // forward only: no loop is ever unrolled into one block
+            ends = false;
+            return true;
+        }
         exit_link(target, i + 1U);
         return true;
     }
@@ -2406,12 +2415,12 @@ void Jit::invalidate(u32 address, u32 size) {
         if (it == page_blocks_.end()) continue;
         for (Block* b : it->second) {
             if (!b->valid) continue;
-            const u32 bend = b->pa + b->count * 4U;
+            const u32 bend = b->pa + b->bytes;
             if (static_cast<u64>(address) + size <= b->pa || address >= bend) continue;
             b->valid = false;
             dispatch_drop(b);
             ++stats_.invalidations;
-            if (b == running_ || (current_pc_valid_ && current_pc_ - b->ea < b->count * 4U)) running_invalidated_ = true;
+            if (b == running_ || (current_pc_valid_ && current_pc_ - b->ea < b->bytes)) running_invalidated_ = true;
             unlink_incoming(b);
             auto bi = blocks_.find(b->ea);
             if (bi != blocks_.end() && bi->second.get() == b) {
@@ -2757,6 +2766,9 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     }
     c.block_pc = pc;
     c.continue_after_bc = continue_after_bc_;
+    c.follow_branches = follow_branches_;
+    insn_offsets_out_.clear();
+    bytes_out_ = 0;
     c.prologue();
     c.linked_entry_begin();
     count = 0;
@@ -2776,6 +2788,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
         const auto saved_cold = c.cold.size();
         const auto saved_fm = c.fm_sites.size();
         bool ends = false;
+        c.redirect = 0;
         if (!c.insn(ins, cur, count, ends)) {
             // not translated: undo anything emitted and stop before it
             c.e.words().resize(mark);
@@ -2789,8 +2802,10 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
             c.insn_words.pop_back();
             break;
         }
+        insn_offsets_out_.push_back(static_cast<u16>(cur - pc));
+        bytes_out_ = std::max(bytes_out_, cur + 4U - pc);
         ++count;
-        cur += 4U;
+        cur = c.redirect != 0U ? c.redirect : cur + 4U;
         if (ends) { ended = true; break; }
     }
     if (count == 0U) { error = "first instruction not translated"; return false; }
@@ -2928,16 +2943,18 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     }
     auto b = std::make_unique<Block>();
     b->ea = pc; b->pa = pa; b->count = count; b->code = code; b->linked_offset = linked_offset;
+    b->bytes = bytes_out_;
+    b->insn_offsets = std::move(insn_offsets_out_);
     b->insn_words = std::move(insn_words);
     b->cold_owners = std::move(cold_owners_out_);
     b->hot_words = hot_words;
     b->words = static_cast<u32>(words.size());
-    b->busy_wait = busy_wait_loop(bus_.ram_pointer(pa, count * 4U), count, pc);
+    b->busy_wait = b->bytes == count * 4U && busy_wait_loop(bus_.ram_pointer(pa, count * 4U), count, pc);
     Block* raw = b.get();
     for (const u32 w : site_words) sites_[code + w] = raw;
     for (const auto& [load, slow] : fm_words) fastmem_sites_[code + load] = FastmemSite{code + slow, 0U};
     blocks_[pc] = std::move(b);
-    const u32 first = pa >> 12, last = (pa + count * 4U - 1U) >> 12;
+    const u32 first = pa >> 12, last = (pa + raw->bytes - 1U) >> 12;
     for (u32 p = first; p <= last; ++p) { page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); store_map_page(p); tlb_drop_writes_to(p << 12); }
     ++stats_.blocks_compiled;
     return raw;
@@ -3190,7 +3207,7 @@ void Jit::classify_samples(const std::vector<const void*>& pcs, std::vector<u32>
             if (ii == b->insn_words.begin()) { keys.push_back(kSampleEntry); continue; }
             idx = static_cast<u32>(std::prev(ii) - b->insn_words.begin());
         }
-        const u8* g = bus_.ram_pointer(b->pa + 4U * idx, 4);
+        const u8* g = idx < b->insn_offsets.size() ? bus_.ram_pointer(b->pa + b->insn_offsets[idx], 4) : nullptr;
         if (g == nullptr) { keys.push_back(kSampleUnknown); continue; }
         keys.push_back(cold_flag | op_key(u32{g[0]} << 24 | u32{g[1]} << 16 | u32{g[2]} << 8 | g[3]));
     }

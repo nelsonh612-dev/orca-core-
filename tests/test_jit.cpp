@@ -958,6 +958,39 @@ TEST_CASE(jit_directed_store_into_a_linked_block) {
     CHECK(st.links > 0U);
 }
 
+TEST_CASE(jit_directed_followed_branches_stay_in_one_block) {
+    if (!jit::host_can_execute()) return;
+    // a forward bl in the page: the block goes on at its target (LR set), so the loop
+    // is one block; its store rewrites an instruction past 4 * count bytes from the
+    // block start (the skipped words make the block longer than its instructions),
+    // which must still stop the block before it, as on the interpreter
+    constexpr u32 A = kCode;
+    auto init = [](Machine& m) {
+        m.code(A, {D(14, 4, 4, 1),             // r4++
+                   B(0x10, true),             // bl -> A + 0x14
+                   D(14, 3, 3, 100), D(14, 3, 3, 100), D(14, 3, 3, 100),
+                   D(36, 6, 8, 0),            // stw r6, 0(r8): rewrites A + 0x1C
+                   D(14, 0, 0, 0),
+                   D(14, 3, 3, 1),            // becomes addi r3, r3, 7
+                   B(-0x20)});
+        m.s().pc = A;
+        m.s().gpr[6] = 0x38630007U;
+        m.s().gpr[8] = A + 0x1CU;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(init, 6 * 40, 6 * 40, nothing, &st));
+    CHECK(st.invalidations >= 1U);
+    Machine m(kCode);
+    init(m);
+    m.s().gpr[8] = kData; // no rewriting: one block for the whole loop
+    Jit j(*m.cpu, m.bus);
+    (void)run_jit(j, 6 * 50);
+    CHECK_EQ(j.stats().blocks_compiled, 1U);
+    CHECK_EQ(m.s().gpr[4], 50U);
+    CHECK_EQ(m.s().gpr[3], 50U);
+    CHECK_EQ(m.s().lr, A + 8U);
+}
+
 TEST_CASE(jit_directed_data_page_that_becomes_code) {
     if (!jit::host_can_execute()) return;
     // Phase 1 stores to page P (the translation cache gets a write entry for it);

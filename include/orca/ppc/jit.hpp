@@ -95,6 +95,7 @@ public:
     void set_fast_fp(bool on) noexcept { fast_fp_ = on; }
     void set_cold_layout(bool on) noexcept { cold_layout_ = on; } // slow paths moved after the block (default on)
     void set_continue_after_bc(bool on) noexcept { continue_after_bc_ = on; } // side exits for forward bc (default on)
+    void set_follow_branches(bool on) noexcept { follow_branches_ = on; } // forward b/bl in the page go on in the block (default on)
     // Fastmem, as Dolphin's JIT: integer loads of blocks compiled afterwards read the
     // guest address straight from a view of the address space (RAM mapped again at
     // its guest addresses: the physical ones for translation off, the BAT aliases
@@ -182,6 +183,8 @@ public:
 private:
     struct Block {
         u32 ea{0}, pa{0}, count{0};
+        u32 bytes{0}; // guest bytes the block spans from pa (more than 4 * count when it followed a b)
+        std::vector<u16> insn_offsets; // byte offset from pa of each translated instruction
         const u32* code{nullptr};
         u32 linked_offset{0};                 // entry for linked jumps (after the prologue), in words
         bool valid{true};
@@ -306,7 +309,10 @@ private:
     std::size_t lazy_listener_{0};
     bool cold_layout_{true}; // slow paths after the epilogue (Compiler::relayout)
     bool continue_after_bc_{true}; // blocks go on after a forward bc (Compiler::side_exit)
+    bool follow_branches_{true};   // blocks go on at the target of a forward b/bl in the same page
     std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
+    std::vector<u16> insn_offsets_out_; // compile() -> lookup_or_compile
+    u32 bytes_out_{0};
     static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
     std::unique_ptr<u8[]> store_map_, store_slow_all_;
     void store_map_page(u32 page); // recompute one entry (code marked or unmarked)
