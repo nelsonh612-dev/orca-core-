@@ -1431,12 +1431,14 @@ TEST_CASE(jit_overshoot_runs_a_block_past_the_budget) {
     Machine a(kCode);
     program(a);
     Jit ja(*a.cpu, a.bus);
+    ja.set_follow_branches(false);
     CHECK_EQ(ja.run(2).steps, 1U);
     CHECK_EQ(a.s().gpr[3], 1U);
     CHECK_EQ(ja.stats().overshoots, 0U);
     Machine b(kCode);
     program(b);
     Jit jb(*b.cpu, b.bus);
+    jb.set_follow_branches(false); // the block ends at its b (followed, it would take in the target)
     jb.set_overshoot(true);
     CHECK_EQ(jb.run(2).steps, 6U);
     CHECK_EQ(b.s().gpr[3], 5U);
@@ -1621,6 +1623,7 @@ TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     e.code(kCode, {D(14, 4, 4, 1), B(4), D(32, 0, 3, 0), D(10, 0, 0, 0), BC(12, 2, -8)});
     e.s().gpr[3] = kData;
     Jit je(*e.cpu, e.bus);
+    je.set_follow_branches(false); // (followed, the b's block runs the first iteration itself)
     CHECK_EQ(je.run(1000).steps, 2U);
     CHECK_EQ(e.s().pc, kCode + 8U);
     // a loop that carries a register between iterations (a counter) is not a wait
