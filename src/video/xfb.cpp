@@ -10,7 +10,7 @@ bool decode_xfb(std::span<const u8> src, u32 width, u32 height, u32 stride, std:
     if (height != 0U && width != 0U &&
         static_cast<std::size_t>(height - 1U) * stride + static_cast<std::size_t>(width) * 2U > src.size())
         return false;
-    rgba.assign(static_cast<std::size_t>(width) * height * 4U, 0);
+    rgba.resize(static_cast<std::size_t>(width) * height * 4U); // every byte is written below
     // BT.601 limited range to RGB in 10-bit fixed point (1.164, 1.596, 0.392, 0.813,
     // 2.017 times 1024), rounded down: integer arithmetic, so that the GPU
     // presentation (gles::Backend::present_xfb) gives the same pixels.

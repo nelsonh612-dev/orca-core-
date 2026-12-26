@@ -116,6 +116,8 @@ public:
     // the copy back.
     void copy_placed(u32 handle, u64 epoch) noexcept;
     u64 textures_from_copies() const noexcept { return tex_from_copies_; }
+    // why textures over a GPU copy came from RAM instead ("" when none did)
+    std::string copy_texture_misses() const;
 
     // Specialized pixel shaders (Dolphin's specialized shaders next to its
     // ubershaders): after `threshold` draws with the same pipeline

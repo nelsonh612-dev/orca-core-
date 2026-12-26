@@ -144,7 +144,8 @@ struct Session {
     std::string present_error;
     // the GPU on its own thread (System::start_gpu_thread): fields are presented there
     bool gpu_threaded{false};
-    orca::u64 presents_posted{0};
+    std::atomic<orca::u64> presents_posted{0};
+    std::atomic<orca::u64> presents_skipped{0}; // on the GPU thread: a newer field was already waiting
     std::atomic<orca::u64> presents_done{0};
     std::mutex present_mutex;
     std::condition_variable present_cv;
@@ -757,7 +758,14 @@ void run_loop(Session* s) {
             const orca::hw::XfbField field = s->emu.frame_field();
             const orca::u64 n = ++s->presents_posted;
             s->emu.system()->gpu_thread()->post([s, field, n] {
-                present_on_gpu_thread(*s, field);
+                // behind (the next field is already queued): skip this one's swap, which
+                // waits for a display buffer, so that the GPU thread catches up with the
+                // game (fewer frames shown instead of a slower game)
+                if (s->presents_posted.load(std::memory_order_relaxed) > n) {
+                    s->presents_skipped.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    present_on_gpu_thread(*s, field);
+                }
                 {
                     std::lock_guard<std::mutex> lock(s->present_mutex);
                     s->presents_done.store(n);
@@ -853,6 +861,11 @@ void run_loop(Session* s) {
                                   static_cast<unsigned long long>(s->backend->texture_hashes()),
                                   static_cast<double>(s->backend->texture_hash_ns()) / 1e6);
                     s->status += t;
+                    // why copies were not used from the GPU (they go through RAM then)
+                    if (const std::string why = s->backend->copy_texture_misses(); !why.empty()) s->status += "\n" + why;
+                    if (sys != nullptr) {
+                        if (const std::string why = sys->gpu().field_misses(); !why.empty()) s->status += "\n" + why;
+                    }
                 }
             }
 #endif
@@ -874,9 +887,10 @@ void run_loop(Session* s) {
                     const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };
                     char w[320];
                     std::snprintf(w, sizeof w,
-                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f, waiting for the GPU thread %.0f; GPU thread busy %.0f, on a core %.0f; Mali %.0f; fast cores now %s; audio gaps %llu",
+                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f, waiting for the GPU thread %.0f; GPU thread busy %.0f, on a core %.0f; Mali %.0f; fast cores now %s; audio gaps %llu; frames skipped %llu",
                                   ms(n.wall, m.wall), ms(n.ecpu, m.ecpu), ms(n.gwait, m.gwait), ms(n.gthread, m.gthread), ms(n.gcpu, m.gcpu), ms(n.gpu, m.gpu),
-                                  fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()));
+                                  fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()),
+                                  static_cast<unsigned long long>(s->presents_skipped.load()));
                     s->status += w;
                 }
                 s->status += gpu_profile_report(); // short, before the long CPU profile

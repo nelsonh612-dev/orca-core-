@@ -1172,14 +1172,21 @@ void main() {
         if (!range.ram || range.size == 0U || bus == nullptr || tc_state != 1) return false;
         const u32 m0 = tex_reg(bp, map, 0), i0 = tex_reg(bp, map, 2);
         const u32 fmt = bits(i0, 20, 4);
-        if (fmt > 6U || bits(m0, 5, 2) != 0U) return false; // one level (no mipmaps), I4..RGBA8
         const u32 w = bits(i0, 0, 10) + 1U, h = bits(i0, 10, 10) + 1U;
+        // why a texture over a copy's rows is not taken from it (for the report)
+        int why = -1;
+        const auto miss = [&](int reason) { if (why < reason) why = reason; };
         for (std::size_t k = 0; k < tc_slot.size(); ++k) {
             const TexSlotUse& u = tc_slot[k];
-            if (u.handle == 0U || !u.placed || u.stride != u.row) continue; // dense rows only
+            if (u.handle == 0U) continue;
             const u64 end = static_cast<u64>(u.dest) + static_cast<u64>(u.row) * u.lines;
-            if (range.lo < u.dest || static_cast<u64>(range.lo) + range.size > end) continue;
-            if (!bus->unchanged_since(range.lo, range.size, u.epoch)) continue;
+            if (static_cast<u64>(range.lo) + range.size <= u.dest || range.lo >= end) continue; // not over it
+            if (range.lo < u.dest || static_cast<u64>(range.lo) + range.size > end) { miss(0); continue; }
+            if (u.stride != u.row) { miss(1); continue; } // dense rows only
+            if (fmt > 6U) { miss(2); continue; }          // I4..RGBA8
+            if (bits(m0, 5, 2) != 0U) { miss(3); continue; } // one level (no mipmaps)
+            if (!u.placed) { miss(4); continue; }
+            if (!bus->unchanged_since(range.lo, range.size, u.epoch)) { miss(5); continue; }
             if (dec_state == 0) {
                 std::string e;
                 dec_state = setup_decode(e) ? 1 : -1;
@@ -1228,8 +1235,16 @@ void main() {
             key = 0x9E3779B97F4A7C15ULL ^ (static_cast<u64>(u.handle) << 32) ^ (static_cast<u64>(fmt) << 24) ^ range.lo;
             return true;
         }
+        if (why >= 0) {
+            ++tfc_miss[static_cast<std::size_t>(why)];
+            if (why == 2 || why == 3) { tfc_last_fmt = fmt; tfc_last_mip = bits(m0, 5, 2); }
+        }
         return false;
     }
+    // texture lookups over a copy not taken from it: partly outside, not dense, format
+    // (CI / Z), mipmaps, not placed, changed since
+    std::array<u64, 6> tfc_miss{};
+    u32 tfc_last_fmt{0}, tfc_last_mip{0};
 
     // Starts the asynchronous read-back of a w x h RGBA8 area of the bound
     // read framebuffer; returns its handle (0 on a GL error, `error` set).
@@ -2143,6 +2158,18 @@ u64 Backend::specialized_builds() const noexcept { return impl_->spec_builds; }
 void Backend::copy_placed(u32 handle, u64 epoch) noexcept {
     for (auto& u : impl_->tc_slot)
         if (u.handle == handle && handle != 0U) { u.epoch = epoch; u.placed = true; }
+}
+
+std::string Backend::copy_texture_misses() const {
+    if (!impl_) return "";
+    const auto& m = impl_->tfc_miss;
+    if (m[0] + m[1] + m[2] + m[3] + m[4] + m[5] == 0U) return "";
+    char b[200];
+    std::snprintf(b, sizeof b, "copy textures from RAM: %llu partly outside, %llu not dense, %llu format %u, %llu mipmaps %u, %llu not placed, %llu changed",
+                  static_cast<unsigned long long>(m[0]), static_cast<unsigned long long>(m[1]), static_cast<unsigned long long>(m[2]),
+                  impl_->tfc_last_fmt, static_cast<unsigned long long>(m[3]), impl_->tfc_last_mip,
+                  static_cast<unsigned long long>(m[4]), static_cast<unsigned long long>(m[5]));
+    return b;
 }
 
 bool Backend::xfb_on_gpu(u32 handle) const noexcept {

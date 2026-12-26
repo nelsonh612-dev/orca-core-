@@ -146,6 +146,8 @@ public:
     // the GPU instead of reading RAM back.
     struct GpuField { bool valid{false}; u32 handle{0}, first_line{0}, line_step{1}; };
     GpuField gpu_field(u32 address, u32 width, u32 height, u32 stride) const;
+    // why fields were not shown from a GPU copy (report; "" when all were)
+    std::string field_misses() const;
 
     // CPU access to one EFB pixel (24-bit colour / depth values), from the software EFB
     // or the GPU backend that draws.
@@ -257,6 +259,8 @@ public:
     u64 readbacks_landed_at_signal() const noexcept { return readbacks_landed_at_signal_; }
 private:
     void land_readbacks_before_signal();
+    mutable std::array<u64, 5> field_miss_{};
+    mutable std::array<u32, 8> field_miss_last_{};
     u64 readbacks_landed_at_signal_{0};
 };
 

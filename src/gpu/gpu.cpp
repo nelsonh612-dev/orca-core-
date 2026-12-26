@@ -237,23 +237,40 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
 Gpu::GpuField Gpu::gpu_field(u32 address, u32 width, u32 height, u32 stride) const {
     GpuField f;
     if (width == 0U || height == 0U || !gpu_copies_.encode_xfb) return f;
-    // newest first
+    // newest first; why = the furthest test a record got to (for the report)
+    int why = 0;
+    const auto miss = [&](int reason) { if (why < reason) why = reason; };
     for (std::size_t k = 0; k < gpu_xfbs_.size(); ++k) {
         const GpuXfbRecord& r = gpu_xfbs_[(gpu_xfb_next_ + gpu_xfbs_.size() - 1U - k) % gpu_xfbs_.size()];
-        if (r.handle == 0U || r.stride == 0U || address < r.dest || width > r.width) continue;
+        if (r.handle == 0U || r.stride == 0U || address < r.dest) continue;
+        if (k == 0U) field_miss_last_ = {address, width, height, stride, r.dest, r.width, r.stride, r.lines};
+        if (width > r.width) { miss(1); continue; }
         const u32 off = address - r.dest;
-        if (off % r.stride != 0U || stride % r.stride != 0U || stride == 0U) continue;
+        if (off % r.stride != 0U || stride % r.stride != 0U || stride == 0U) { miss(2); continue; }
         const u32 first = off / r.stride, step = stride / r.stride;
-        if (first + static_cast<u64>(step) * (height - 1U) >= r.lines) continue;
+        if (first + static_cast<u64>(step) * (height - 1U) >= r.lines) { miss(3); continue; }
         const u64 span = static_cast<u64>(r.lines - 1U) * r.stride + r.width * 2U;
-        if (!bus_.unchanged_since(r.dest, static_cast<u32>(span), r.epoch)) continue;
+        if (!bus_.unchanged_since(r.dest, static_cast<u32>(span), r.epoch)) { miss(4); continue; }
         f.valid = true;
         f.handle = r.handle;
         f.first_line = first;
         f.line_step = step;
         return f;
     }
+    ++field_miss_[static_cast<std::size_t>(why)];
     return f;
+}
+
+std::string Gpu::field_misses() const {
+    const auto& m = field_miss_;
+    if (m[0] + m[1] + m[2] + m[3] + m[4] == 0U) return "";
+    const auto& l = field_miss_last_;
+    char b[260];
+    std::snprintf(b, sizeof b,
+                  "fields from RAM: %llu no copy there, %llu wider, %llu rows apart, %llu taller, %llu changed (last: VI %08X %ux%u stride %u; copy %08X width %u stride %u lines %u)",
+                  static_cast<unsigned long long>(m[0]), static_cast<unsigned long long>(m[1]), static_cast<unsigned long long>(m[2]),
+                  static_cast<unsigned long long>(m[3]), static_cast<unsigned long long>(m[4]), l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
+    return b;
 }
 
 bool Gpu::on_cp(u8 reg, u32 value, std::string& error) {

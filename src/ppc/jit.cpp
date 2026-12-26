@@ -2576,7 +2576,9 @@ u32 Jit::helper_load(Jit* self, u32 ea, u32 size, JitExit* out) {
         // on in the block, instead of leaving it and coming back through run() and the
         // interpreter (RE0: ~110k such loads/s, each a block exit and re-entry). Not
         // in the translation cache: the next one comes here again.
-        if (!self->mmio_loads_ || !c.locked_cache_.empty()) return 0;
+        // (with locked-cache lines, as Cpu::load: no line holds these bytes -> the bus)
+        if (!self->mmio_loads_) return 0;
+        if (!c.locked_cache_.empty() && c.locked_cache_.find((lo + size - 1U) & ~31U) != c.locked_cache_.end()) return 0;
         u64 v = 0;
         if (self->bus_.read(lo, size, v) != mem::BusStatus::Ok) return 0;
         out->value = static_cast<u32>(v);
