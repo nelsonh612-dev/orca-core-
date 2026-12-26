@@ -1575,9 +1575,13 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
         fm_sites.push_back({static_cast<u32>(e.here()), 0U});
         e.ldr_reg(size, T0, kFastmemBase, 1);
         after_load = e.here();
-    } else {
+    } else if (!(store && fast_stores)) {
         tlb_probe(size, store, to_slow);  // x14 = host base of the page (x15 = write stamp pointer)
     }
+    // fastmem stores: the value first, then the store-map check (probe in the cold path)
+    const bool fast_store = store && fast_stores;
+    std::vector<Emitter::Label> to_probe;
+    std::size_t store_site = 0;
     if (!store) {
         if (!fm) e.ldr_reg(size, T0, 14, 1);
         e.rev(size == 8U, T0, T0);
@@ -1628,8 +1632,37 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
             e.orr(false, 3, 3, 13);
             e.rev(false, 3, 3);
         }
+        if (fast_store) {
+            // through the view (GBIE08's menus: ~600k stfsx/s each missing the
+            // translation cache and going to the interpreter)
+            fast_store_check(size, to_probe);
+            store_site = fm_sites.size();
+            fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+            e.str_reg(size, 3, kFastmemBase, 1);
+            fast_store_stamp();
+        } else {
+            e.str_reg(size, 3, 14, 1);
+            // the bus's write stamps (texture cache): ++epoch; page stamp = epoch (as load_store)
+            e.ldr(8, 13, kSelf, epoch_off);
+            e.ldr(8, 14, 13, 0);
+            e.add_imm(true, 14, 14, 1);
+            e.str(8, 14, 13, 0);
+            const auto untracked = e.cbz(true, 15);
+            e.str(8, 14, 15, 0);
+            e.bind_here(untracked);
+        }
+    }
+    const Emitter::Label after_store = e.here();
+    // update forms: rA = EA, written to the state (the slow path's interpreter call
+    // writes it there too, and drops rA from the register cache on both paths)
+    if (update) st(1, gpr_off(ra));
+    const auto done = e.b();
+    cold_begin();
+    if (fast_store) {
+        fm_sites[store_site].second = static_cast<u32>(e.here());
+        for (auto l : to_probe) e.bind_here(l);
+        tlb_probe(size, true, to_slow);   // x3 (the value) is kept
         e.str_reg(size, 3, 14, 1);
-        // the bus's write stamps (texture cache): ++epoch; page stamp = epoch (as load_store)
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
         e.add_imm(true, 14, 14, 1);
@@ -1637,12 +1670,8 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
         e.bind_here(untracked);
+        e.b_to(after_store);
     }
-    // update forms: rA = EA, written to the state (the slow path's interpreter call
-    // writes it there too, and drops rA from the register cache on both paths)
-    if (update) st(1, gpr_off(ra));
-    const auto done = e.b();
-    cold_begin();
     if (fm) {
         fm_sites[fm_site].second = static_cast<u32>(e.here());
         tlb_probe(size, false, to_slow);

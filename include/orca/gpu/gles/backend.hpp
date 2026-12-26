@@ -155,6 +155,12 @@ public:
     // clips, culls and interpolates (TriangleSink::hw_primitive). Not bit-exact; implies
     // fast attributes. Backends initialized from now on; off by default.
     static void set_default_hw_geometry(bool on) noexcept;
+    // EFB copies (display and texture) also read back into RAM (default on). Off: they
+    // stay on the GPU only, as Dolphin's default "store EFB/XFB copies to texture only"
+    // -- no read-back stalls; the CPU and textures that do not match a copy see the old
+    // RAM. Backends made after the call.
+    static void set_default_copies_to_ram(bool on) noexcept;
+    bool copies_to_ram() const noexcept;
     bool hw_geometry() const override;
     void hw_primitive(Primitive prim, std::span<const sw::InputVertex> v) override;
     bool fast_attributes() const noexcept;
@@ -196,6 +202,7 @@ private:
     static std::vector<int> default_compile_cpus_;
     static bool default_fast_attributes_;
     static bool default_hw_geometry_;
+    static bool default_copies_to_ram_;
     static constexpr std::size_t kHwWords = 33; // words per hardware-geometry vertex
     std::vector<u32> hw_verts_;
     u64 hw_count_{0};                           // vertices in hw_verts_
@@ -224,7 +231,8 @@ inline Gpu::GpuCopies gpu_copies(Backend& backend) {
         [b](const sw::CopyArea& a, const sw::ClearPlan& c, std::string& e) { return b->clear_efb(a, c, e); },
         [b](const sw::TexCopyPlan& p, u32& h, std::string& e) { return b->encode_texture_copy(p, h, e); },
         [b](u32 h, u64 epoch) { b->copy_placed(h, epoch); },
-        [b](u32 h) { return b->xfb_ready(h); }};
+        [b](u32 h) { return b->xfb_ready(h); },
+        backend.copies_to_ram()};
 }
 
 } // namespace orca::gpu::gles

@@ -145,7 +145,6 @@ struct Session {
     // the GPU on its own thread (System::start_gpu_thread): fields are presented there
     bool gpu_threaded{false};
     std::atomic<orca::u64> presents_posted{0};
-    std::atomic<orca::u64> presents_skipped{0}; // on the GPU thread: a newer field was already waiting
     std::atomic<orca::u64> presents_done{0};
     std::mutex present_mutex;
     std::condition_variable present_cv;
@@ -235,6 +234,10 @@ bool start_gles(Session& s, std::string& error) {
     // generates texture coordinates, the GPU clips and interpolates; the CPU only decodes
     // the vertices. Not bit-exact (colours within 1-2, edges may differ by a pixel).
     orca::gpu::gles::Backend::set_default_hw_geometry(true);
+    // EFB copies stay on the GPU (Dolphin's default "texture only"): no read-backs. They
+    // made the GPU thread wait for the Mali up to every draw done (RE0: 3.5-6.5 s per
+    // emulated second in heavy scenes; RE GC 0.1-0.2 s)
+    orca::gpu::gles::Backend::set_default_copies_to_ram(false);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
@@ -758,14 +761,7 @@ void run_loop(Session* s) {
             const orca::hw::XfbField field = s->emu.frame_field();
             const orca::u64 n = ++s->presents_posted;
             s->emu.system()->gpu_thread()->post([s, field, n] {
-                // behind (the next field is already queued): skip this one's swap, which
-                // waits for a display buffer, so that the GPU thread catches up with the
-                // game (fewer frames shown instead of a slower game)
-                if (s->presents_posted.load(std::memory_order_relaxed) > n) {
-                    s->presents_skipped.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    present_on_gpu_thread(*s, field);
-                }
+                present_on_gpu_thread(*s, field);
                 {
                     std::lock_guard<std::mutex> lock(s->present_mutex);
                     s->presents_done.store(n);
@@ -887,10 +883,9 @@ void run_loop(Session* s) {
                     const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };
                     char w[320];
                     std::snprintf(w, sizeof w,
-                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f, waiting for the GPU thread %.0f; GPU thread busy %.0f, on a core %.0f; Mali %.0f; fast cores now %s; audio gaps %llu; frames skipped %llu",
+                                  "\nms per emulated s: emulation thread wall %.0f, on a core %.0f, waiting for the GPU thread %.0f; GPU thread busy %.0f, on a core %.0f; Mali %.0f; fast cores now %s; audio gaps %llu",
                                   ms(n.wall, m.wall), ms(n.ecpu, m.ecpu), ms(n.gwait, m.gwait), ms(n.gthread, m.gthread), ms(n.gcpu, m.gcpu), ms(n.gpu, m.gpu),
-                                  fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()),
-                                  static_cast<unsigned long long>(s->presents_skipped.load()));
+                                  fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()));
                     s->status += w;
                 }
                 s->status += gpu_profile_report(); // short, before the long CPU profile

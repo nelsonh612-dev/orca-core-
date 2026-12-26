@@ -121,6 +121,8 @@ public:
         // optional: true once the copy's read-back finished on the GPU (read_xfb would not
         // wait); with a GPU thread the rows are written to RAM only then
         std::function<bool(u32)> ready_xfb;
+        // false: the copies stay on the GPU (nothing read back, RAM keeps its bytes)
+        bool to_ram{true};
     };
     void set_gpu_copies(GpuCopies copies);
     // Copies done by GpuCopies, and the ones with a GpuCopies that took the CPU path.

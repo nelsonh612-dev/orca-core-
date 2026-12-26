@@ -480,6 +480,7 @@ struct Backend::Impl {
     GLuint vs_shader{0};
     bool fast{false};              // attributes as varyings (set_default_fast_attributes)
     bool hw{false};                // hardware geometry (set_default_hw_geometry; implies fast)
+    bool readback{true};           // EFB copies read back for RAM (set_default_copies_to_ram)
     GLuint xf_ubo{0};
     GLint ubo_align{256};
     std::string frag_prefix;
@@ -1249,6 +1250,7 @@ void main() {
     // Starts the asynchronous read-back of a w x h RGBA8 area of the bound
     // read framebuffer; returns its handle (0 on a GL error, `error` set).
     u32 start_readback(int w, int h, u32 row_bytes, u32 lines, u32 stride, std::string& error) {
+        if (!readback) return xfb_next++; // copies stay on the GPU: a handle, nothing to read
         PendingXfb x;
         x.row_bytes = row_bytes;
         x.lines = lines;
@@ -1406,6 +1408,7 @@ bool Backend::init(std::string& error) {
     if (!fetch) { error = "GL_EXT_shader_framebuffer_fetch is required"; return false; }
     Impl& g = *impl_;
     g.hw = default_hw_geometry_;
+    g.readback = default_copies_to_ram_;
     g.fast = default_fast_attributes_ || g.hw;
     const GLuint vs = compile(GL_VERTEX_SHADER, g.hw ? kVertexShaderHw : g.fast ? kVertexShaderFast : kVertexShader, error);
     if (vs == 0) return false;
@@ -1974,6 +1977,29 @@ bool Backend::encode_xfb(const sw::XfbPlan& plan, u32& handle, std::string& erro
     glUniform3ui(g.u_xfb_w, plan.weights[0], plan.weights[1], plan.weights[2]);
     glUniform2i(g.u_xfb_flags, plan.wrap ? 1 : 0, plan.six ? 1 : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!g.readback) { // copies stay on the GPU (no read-back, no flush)
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE10);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(static_cast<GLenum>(unit));
+        if (dither == GL_TRUE) glEnable(GL_DITHER);
+        glBindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+        glViewport(0, 0, kW, kH);
+        glUseProgram(g.prog);
+        glBindVertexArray(g.vao);
+        const GLenum e = glGetError();
+        if (e != GL_NO_ERROR) {
+            g.xfb_slot[static_cast<std::size_t>(slot)] = Impl::SlotUse{};
+            char b[64];
+            std::snprintf(b, sizeof b, "GL error 0x%X in the XFB encoder", e);
+            error = b;
+            return false;
+        }
+        handle = g.xfb_next++;
+        g.xfb_slot[static_cast<std::size_t>(slot)] = Impl::SlotUse{handle, plan.width, plan.lines};
+        ++xfb_encodes_;
+        return true;
+    }
     // asynchronous read-back into a pixel pack buffer, waited for in read_xfb
     Impl::PendingXfb x;
     x.row_bytes = plan.width * 2U;
@@ -2128,6 +2154,9 @@ bool Backend::encode_texture_copy(const sw::TexCopyPlan& plan, u32& handle, std:
 int Backend::default_spec_threshold_ = 8;
 bool Backend::default_fast_attributes_ = false;
 bool Backend::default_hw_geometry_ = false;
+bool Backend::default_copies_to_ram_ = true;
+void Backend::set_default_copies_to_ram(bool on) noexcept { default_copies_to_ram_ = on; }
+bool Backend::copies_to_ram() const noexcept { return !impl_ || impl_->readback; }
 void Backend::set_default_hw_geometry(bool on) noexcept { default_hw_geometry_ = on; }
 void Backend::set_default_fast_attributes(bool on) noexcept { default_fast_attributes_ = on; }
 bool Backend::fast_attributes() const noexcept { return impl_->fast; }

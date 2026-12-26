@@ -1,7 +1,7 @@
 #pragma once
 // Smooths the emulator's 48 kHz stereo audio for a device that pulls it at a
 // fixed rate (AAudio's callback). When the emulation runs a little slow, it is
-// played a little slower (up to kMinStep: a slight pitch drop) instead of
+// played a little slower (up to kMinStep: a slight pitch drop, changed slowly) instead of
 // running dry; when it does run dry, the sound fades out instead of stopping on
 // a step (the crackle), and it comes back, faded in, once kTarget frames are
 // queued again (fewer, longer gaps instead of many tiny ones). Not thread safe:
@@ -21,7 +21,7 @@ public:
     static constexpr std::size_t kTarget = 3840;   // frames queued (80 ms) before playing, and kept
     static constexpr std::size_t kMax = 4 * kTarget; // more than this: the oldest frames go
     static constexpr std::size_t kRamp = 96;       // frames of fade in / out (2 ms)
-    static constexpr double kMinStep = 0.90;       // input frames per output frame when short
+    static constexpr double kMinStep = 0.95;       // input frames per output frame when short
     static constexpr double kMaxStep = 1.02;       // ... when ahead (catches up on latency)
 
     // `pull` appends what the emulator produced (interleaved stereo) and returns
@@ -45,6 +45,13 @@ public:
         }
         const std::size_t frames = out.size() / 2U;
         std::size_t silent = 0;
+        // the playback rate moves slowly, once a callback (a rate that followed the queue
+        // sample by sample made the pitch wobble)
+        {
+            const double fill = static_cast<double>(buf_.size() / 2U) / static_cast<double>(kTarget);
+            const double want = std::clamp(1.0 + 0.1 * (fill - 1.0), kMinStep, kMaxStep);
+            step_ += (want - step_) * 0.05;
+        }
         for (std::size_t f = 0; f < frames; ++f) {
             const std::size_t have = buf_.size() / 2U;
             if (!playing_ && have >= kTarget) { playing_ = true; ramp_in_ = 0; }
@@ -73,9 +80,7 @@ public:
                 last_[c] = (a + (b - a) * fr) * gain;
                 out[2U * f + c] = static_cast<s16>(std::clamp(std::lround(last_[c]), -32768L, 32767L));
             }
-            // a little slower while the queue is under the target, a little faster over it
-            const double fill = static_cast<double>(have) / static_cast<double>(kTarget);
-            pos_ += std::clamp(1.0 + 0.1 * (fill - 1.0), kMinStep, kMaxStep);
+            pos_ += step_; // a little slower while the queue is under the target, a little faster over it
         }
         const auto used = static_cast<std::size_t>(pos_);
         const std::size_t keep_from = std::min(used, buf_.size() / 2U);
@@ -91,6 +96,7 @@ public:
 private:
     std::vector<s16> buf_;
     double pos_{0.0};
+    double step_{1.0};
     bool playing_{false};
     std::size_t ramp_in_{kRamp}, ramp_out_{0};
     double last_[2]{0.0, 0.0};

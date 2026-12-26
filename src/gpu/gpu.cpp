@@ -194,7 +194,7 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
             const bool ok = xfb ? gpu_copies_.encode_xfb(xp, handle, why) : gpu_copies_.encode_texture(tp, handle, why);
             if (!ok) return fallback(why);
         }
-        if (!defer_rows(handle, dest, stride, row, lines, error)) return false;
+        if (gpu_copies_.to_ram && !defer_rows(handle, dest, stride, row, lines, error)) return false;
         ++(xfb ? paths_.gpu_display : paths_.gpu_texture);
         // the bus's epoch belongs to the CPU thread: with a GPU thread, the epoch the CPU
         // handed this FIFO block over at (its writes before it are before this copy), so
