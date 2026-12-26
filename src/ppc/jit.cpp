@@ -2327,6 +2327,11 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
 
 bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
     ends = false;
+    // sync / eieio / isync: nothing to do for the in-order interpreter (Cpu: done()),
+    // nor here; no call into it (RE0: ~35k a second)
+    if (((ins >> 26) == 31U && (((ins >> 1) & 0x3FFU) == 598U || ((ins >> 1) & 0x3FFU) == 854U)) ||
+        ((ins >> 26) == 19U && ((ins >> 1) & 0x3FFU) == 150U))
+        return true;
     {
         bool update = false;
         unsigned ureg = 0;
