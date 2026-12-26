@@ -564,6 +564,7 @@ struct Backend::Impl {
     std::array<u64, 8> tex_pkey{};  // parameters + palette only
     std::array<u64, 8> tex_epoch{}; // bus write epoch when the texels were last known equal
     std::array<bool, 8> tex_epoch_valid{};
+    std::array<u32, 8> tex_lo{}, tex_size{}; // RAM range of each sampler's texture
     // Textures kept by content (parameters + palette + texels), as Dolphin's texture
     // cache keeps every texture a game uses instead of one per sampler: a game that
     // switches between textures does not decode and upload them again each draw.
@@ -1619,7 +1620,11 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
         }
         g.tex_pkey[m] = pkey;
         g.tex_epoch_valid[m] = range.ram && tex.bus != nullptr;
-        if (g.tex_epoch_valid[m]) g.tex_epoch[m] = tex.bus->write_epoch();
+        // the epoch of this point in the commands: on a GPU thread the CPU may already
+        // have written the next frame's data (bus->write_epoch() would hide those writes)
+        if (g.tex_epoch_valid[m]) g.tex_epoch[m] = tex.epoch != 0U ? tex.epoch : tex.bus->write_epoch();
+        g.tex_lo[m] = range.lo;
+        g.tex_size[m] = range.size;
         if (!same_memory && !from_copy && key != g.tex_key[m]) {
             bool hit = false;
             const GLuint id = g.cached_texture(key, static_cast<u64>(aw) * ah * 4U, hit);
@@ -2094,6 +2099,13 @@ bool Backend::encode_texture_copy(const sw::TexCopyPlan& plan, u32& handle, std:
         return false;
     }
     g.tc_slot[static_cast<std::size_t>(slot)] = Impl::TexSlotUse{handle, plan.dest, plan.stride, row, plan.blocks_y, 0, false};
+    // a sampler's texture in the copy's rows is out of date now, even with no RAM write
+    // yet (the rows reach RAM later, or never): look it up again (the copy, usually)
+    {
+        const u64 lo = plan.dest, hi = lo + static_cast<u64>(plan.stride) * plan.blocks_y;
+        for (std::size_t m = 0; m < g.tex_epoch_valid.size(); ++m)
+            if (g.tex_epoch_valid[m] && g.tex_lo[m] < hi && static_cast<u64>(g.tex_lo[m]) + g.tex_size[m] > lo) g.tex_epoch_valid[m] = false;
+    }
     ++texture_copy_encodes_;
     return true;
 }

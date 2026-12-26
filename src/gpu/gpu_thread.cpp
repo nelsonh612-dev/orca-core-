@@ -20,13 +20,14 @@ GpuThread::~GpuThread() {
     if (thread_.joinable()) thread_.join();
 }
 
-void GpuThread::push_fifo(std::span<const u8> blocks) {
+void GpuThread::push_fifo(std::span<const u8> blocks, u64 cpu_epoch) {
     if (blocks.empty()) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (std::size_t at = 0; at + 32U <= blocks.size(); at += 32U) {
             Item it;
             std::memcpy(it.block.data(), blocks.data() + at, 32U);
+            it.epoch = cpu_epoch;
             queue_.push_back(std::move(it));
         }
     }
@@ -102,7 +103,7 @@ void GpuThread::loop() {
         u64 n = 0;
         for (Item& it : batch) {
             if (it.fn) it.fn();
-            else { fifo_(it.block); ++n; }
+            else { fifo_epoch_ = it.epoch; fifo_(it.block); ++n; }
         }
         batch.clear();
         blocks_.fetch_add(n, std::memory_order_relaxed);

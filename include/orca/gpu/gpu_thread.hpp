@@ -35,8 +35,11 @@ public:
     GpuThread(const GpuThread&) = delete;
     GpuThread& operator=(const GpuThread&) = delete;
 
-    // CPU thread: FIFO blocks (32 bytes each), in order.
-    void push_fifo(std::span<const u8> blocks);
+    // CPU thread: FIFO blocks (32 bytes each), in order. `cpu_epoch`: the bus write
+    // epoch when the CPU handed them over (writes after it are after these commands).
+    void push_fifo(std::span<const u8> blocks, u64 cpu_epoch = 0);
+    // GPU thread: the cpu_epoch of the FIFO block running now.
+    u64 fifo_epoch() const noexcept { return fifo_epoch_; }
     // Runs `fn` on the GPU thread after what is queued (no wait).
     void post(std::function<void()> fn);
     // Runs `fn` on the GPU thread after what is queued and waits for it (on the GPU
@@ -59,8 +62,10 @@ public:
 private:
     struct Item {
         std::array<u8, 32> block{};
+        u64 epoch{0};
         std::function<void()> fn; // empty: a FIFO block
     };
+    u64 fifo_epoch_{0}; // GPU thread only
     void loop();
     std::function<void(std::span<const u8>)> fifo_;
     std::function<void()> on_start_, on_stop_;

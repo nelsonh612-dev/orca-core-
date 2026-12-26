@@ -34,7 +34,10 @@ using jit::ZR;
 
 namespace {
 
-constexpr Reg kState = 19, kExit = 20, kSelf = 21, kFastmemBase = 29;
+// x20: the step budget left (JitExit::limit - steps), counted down by the blocks and
+// checked by the linked entries in a register (no JitExit loads and stores per block);
+// the epilogue writes JitExit::steps back. JitExit itself is reached from x21.
+constexpr Reg kState = 19, kBudget = 20, kSelf = 21, kFastmemBase = 29;
 constexpr Reg kCacheFirst = 22, kCacheCount = 7;
 constexpr Reg T0 = 8, T1 = 9, T2 = 10, T3 = 11, T4 = 12;
 
@@ -211,10 +214,15 @@ struct Jit::Compiler {
     // --- exits --------------------------------------------------------------
     // Leave the block: guest PC (in register or constant), steps completed, kind.
     // JitExit::steps accumulates over linked blocks
+    u32 exit_off = 0; // offset from x21 of Jit::exit_
     void add_steps(u32 steps) {
-        e.ldr(4, T0, kExit, 0);
-        if (steps != 0U) e.add_imm(false, T0, T0, steps);
-        e.str(4, T0, kExit, 0);
+        if (steps != 0U) e.sub_imm(false, kBudget, kBudget, steps);
+    }
+    // x`d` = &Jit::exit_ (the out pointer of the memory helpers)
+    void exit_ptr(Reg d) {
+        if ((exit_off & 0xFFFU) != 0U || exit_off == 0U) e.add_imm(true, d, kSelf, exit_off & 0xFFFU);
+        else e.mov(true, d, kSelf);
+        if ((exit_off >> 12) != 0U) e.add_imm(true, d, d, exit_off >> 12, true);
     }
     void exit_const(u32 pc, u32 steps, u32 kind) {
         flush_dirty();
@@ -237,7 +245,8 @@ struct Jit::Compiler {
     //   ticks = (remainder + (steps_before_block + i) * cpi) / cycles_per_tick
     void ticks_before(u32 i) {
         e.ldr(8, 13, kSelf, time_off + 24U);            // steps run() completed before this C++ entry
-        e.ldr(4, 14, kExit, 0);                         // + steps of the linked blocks before this one
+        e.ldr(4, 14, kSelf, exit_off + 8U);             // + steps of the linked blocks before this one
+        e.sub(false, 14, 14, kBudget);                  //   (limit - budget left)
         e.add(true, 13, 13, 14);
         if (i != 0U) {
             if (i < 4096U) e.add_imm(true, 13, 13, i);
@@ -289,7 +298,7 @@ struct Jit::Compiler {
         e.bind_here(ne);
         e.bind_here(linked);
         e.adr(T1, -static_cast<s32>((e.here() - site) * 4U));
-        e.str(8, T1, kExit, 16);
+        e.str(8, T1, kSelf, exit_off + 16U);
         e.mov_imm(false, T0, target);
         st(T0, o.pc);
         e.movz(false, 0, 0);
@@ -303,17 +312,14 @@ struct Jit::Compiler {
     void linked_entry_begin() {
         body_jump = e.b();
         linked_entry = static_cast<u32>(e.here());
-        e.ldr(4, T0, kExit, 0);
         count_word = static_cast<u32>(e.here());
-        e.add_imm(false, T0, T0, 0);       // + block length (patched at the end)
-        e.ldr(4, T1, kExit, 8);
-        e.cmp(false, T0, T1);
-        refuse = e.b_cond(Cond::HI);
+        e.cmp_imm(false, kBudget, 0);      // budget left >= block length (patched at the end)
+        refuse = e.b_cond(Cond::LO);
         e.bind_here(body_jump);
     }
     void linked_entry_finish(u32 start_pc, u32 count) {
         Emitter t;
-        t.add_imm(false, T0, T0, count);
+        t.cmp_imm(false, kBudget, count);
         e.words()[count_word] = t.words()[0];
         e.bind_here(refuse);
         e.mov_imm(false, T0, start_pc);
@@ -379,13 +385,16 @@ struct Jit::Compiler {
         e.stp(25, 26, jit::SP, 64);
         e.stp(27, 28, jit::SP, 80);
         e.mov(true, kState, 0);
-        e.mov(true, kExit, 1);
+        e.ldr(4, kBudget, 1, 8);           // JitExit::limit (steps start at 0)
         e.mov(true, kSelf, 2);
         e.ldr(8, kFastmemBase, kSelf, fastmem_off);
     }
     void epilogue() {
         const auto at = e.here();
         for (auto l : to_epilogue) e.bind(l, at);
+        e.ldr(4, 15, kSelf, exit_off + 8U);   // JitExit::steps = limit - budget left
+        e.sub(false, 15, 15, kBudget);
+        e.str(4, 15, kSelf, exit_off);
         e.ldp(19, 20, jit::SP, 16);
         e.ldp(21, 22, jit::SP, 32);
         e.ldp(23, 24, jit::SP, 48);
@@ -738,12 +747,12 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         }
         for (auto l : miss) e.bind_here(l);
         e.movz(false, 2, static_cast<u16>(size));
-        e.mov(true, 3, kExit);
+        exit_ptr(3);
         call(reinterpret_cast<const void*>(&Jit::helper_load));
         const auto ok = e.cbnz(false, 0);
         exit_const(pc, i, kExitFallback);
         e.bind_here(ok);
-        e.ldr(4, d, kExit, 4);
+        e.ldr(4, d, kSelf, exit_off + 4U);
         if (reverse) {
             if (size == 4U) e.rev(false, d, d);
             else { e.rev16(false, d, d); e.uxth(d, d); }
@@ -2562,7 +2571,18 @@ u32 Jit::helper_load(Jit* self, u32 ea, u32 size, JitExit* out) {
         }
     }
     if (p == nullptr) p = self->bus_.ram_pointer(lo, size);
-    if (p == nullptr) return 0;
+    if (p == nullptr) {
+        // a hardware register (or memory the bus serves itself): read it here and go
+        // on in the block, instead of leaving it and coming back through run() and the
+        // interpreter (RE0: ~110k such loads/s, each a block exit and re-entry). Not
+        // in the translation cache: the next one comes here again.
+        if (!self->mmio_loads_ || !c.locked_cache_.empty()) return 0;
+        u64 v = 0;
+        if (self->bus_.read(lo, size, v) != mem::BusStatus::Ok) return 0;
+        out->value = static_cast<u32>(v);
+        ++self->stats_.mmio_loads;
+        return 1;
+    }
     u32 v = 0;
     for (u32 k = 0; k < size; ++k) v = (v << 8) | p[k];
     out->value = v;
@@ -2871,11 +2891,13 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     c.dispatch_off = static_cast<u32>(reinterpret_cast<const char*>(dispatch_.data()) - reinterpret_cast<const char*>(this));
     if (time_.cycles_per_tick != 0U)
         c.time_off = static_cast<u32>(reinterpret_cast<const char*>(&time_) - reinterpret_cast<const char*>(this));
+    c.exit_off = static_cast<u32>(reinterpret_cast<const char*>(&exit_) - reinterpret_cast<const char*>(this));
     // both must be reachable with scaled LDR offsets from x21 (they are the first members)
     if (c.fastmem_off >= 32768U || (c.fastmem_off & 7U) != 0U || c.store_map_off >= 32768U || (c.store_map_off & 7U) != 0U ||
         c.stamps_off >= 32768U || (c.stamps_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
         c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off >= (1U << 24) ||
-        (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U) {
+        (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U ||
+        c.exit_off + 16U >= 16384U || (c.exit_off & 7U) != 0U) {
         error = "Jit layout: translation cache out of reach";
         return false;
     }

@@ -77,6 +77,9 @@ struct TexSource {
     mem::Bus* bus{nullptr};
     u32 phys_mask{0x03FFFFFFU};
     std::span<const u8> tmem;
+    // the bus write epoch at this point of the command stream (GPU thread: when the
+    // CPU handed the FIFO block over); 0: bus->write_epoch() now
+    u64 epoch{0};
 };
 
 // Depth slope kept between primitives for z freeze (Rasterizer.cpp ZSlope;

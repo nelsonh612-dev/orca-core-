@@ -95,7 +95,10 @@ public:
     void set_fast_fp(bool on) noexcept { fast_fp_ = on; }
     void set_cold_layout(bool on) noexcept { cold_layout_ = on; } // slow paths moved after the block (default on)
     void set_continue_after_bc(bool on) noexcept { continue_after_bc_ = on; } // side exits for forward bc (default on)
-    void set_follow_branches(bool on) noexcept { follow_branches_ = on; } // forward b/bl in the page go on in the block (default on)
+    void set_follow_branches(bool on) noexcept { follow_branches_ = on; }
+    // Loads from hardware registers inside the block (default on): at the scheduler
+    // time of the run() call, as a fallback resumed in place would see it
+    void set_mmio_loads(bool on) noexcept { mmio_loads_ = on; } // forward b/bl in the page go on in the block (default on)
     // Fastmem, as Dolphin's JIT: integer loads of blocks compiled afterwards read the
     // guest address straight from a view of the address space (RAM mapped again at
     // its guest addresses: the physical ones for translation off, the BAT aliases
@@ -115,6 +118,7 @@ public:
     struct Stats {
         u64 blocks_compiled{0}, block_runs{0}, block_steps{0}, interpreter_steps{0}, invalidations{0},
             fallback_exits{0};
+        u64 mmio_loads{0};   // loads from outside RAM (hardware registers) done by helper_load, in the block
         u64 helper_steps{0}; // block instructions executed by the in-block interpreter call (FP, PS, lmw/stmw, ...)
         u64 chained{0};      // blocks entered directly after another one inside the same run()
         u64 tlb_fills{0};    // translation-cache entries created by the load/store helpers
@@ -239,6 +243,7 @@ private:
     // the translation cache follows them (its entries are indexed from its start).
     u64* bus_write_epoch_{nullptr};
     u64 fastmem_base_{0}; // view of the address space used by fastmem loads (see set_fastmem)
+    JitExit exit_{};      // near x21: the blocks reach it with scaled offsets (exit_off)
     // fastmem stores: byte per physical page (EA & 0x1FFFFFFF) >> 12, 0 = RAM with no
     // translated code that a store may write directly (then it stamps the page's write
     // epoch at page_stamps_); store_slow_all_ while the bus wants to see CPU writes
@@ -310,6 +315,7 @@ private:
     bool cold_layout_{true}; // slow paths after the epilogue (Compiler::relayout)
     bool continue_after_bc_{true}; // blocks go on after a forward bc (Compiler::side_exit)
     bool follow_branches_{true};   // blocks go on at the target of a forward b/bl in the same page
+    bool mmio_loads_{true};        // helper_load reads hardware registers itself (no exit to the interpreter)
     std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
     std::vector<u16> insn_offsets_out_; // compile() -> lookup_or_compile
     u32 bytes_out_{0};
@@ -317,7 +323,6 @@ private:
     std::unique_ptr<u8[]> store_map_, store_slow_all_;
     void store_map_page(u32 page); // recompute one entry (code marked or unmarked)
     std::size_t lazy_range_listener_{0};
-    JitExit exit_{};
     Stats stats_;
     std::unordered_map<u32, u64> helper_ops_, fallback_ops_;
 };

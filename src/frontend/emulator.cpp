@@ -706,6 +706,7 @@ std::string Emulator::diagnostics() {
             now.helper = js.helper_steps;
             now.fallbacks = js.fallback_exits;
             now.resumed = js.resumed;
+            now.mmio = js.mmio_loads;
             now.tlb_calls = js.tlb_fill_calls;
             now.tlb_fills = js.tlb_fills;
             now.links = js.links;
@@ -787,13 +788,13 @@ std::string Emulator::diagnostics() {
                 const u64 runs = now.jit_runs - host_mark_.jit_runs;
                 std::snprintf(b, sizeof b,
                               "\nCPU JIT: %.1f%% of %.0fM instr in blocks (%.1f per block run; %.0f%% of those by in-block interpreter), "
-                              "%.0f slices, %.0f blocks compiled, %.0f invalidations, %.0f fallbacks (%.0f interpreted in place)",
+                              "%.0f slices, %.0f blocks compiled, %.0f invalidations, %.0f fallbacks (%.0f interpreted in place), %.0f register loads in blocks",
                               js + ip != 0U ? 100.0 * static_cast<double>(js) / static_cast<double>(js + ip) : 0.0,
                               per(js + ip) / 1e6, runs != 0U ? static_cast<double>(js) / static_cast<double>(runs) : 0.0,
                               js != 0U ? 100.0 * static_cast<double>(now.helper - host_mark_.helper) / static_cast<double>(js) : 0.0,
                               per(now.slices - host_mark_.slices), per(now.compiled - host_mark_.compiled),
                               per(now.invalidations - host_mark_.invalidations), per(now.fallbacks - host_mark_.fallbacks),
-                              per(now.resumed - host_mark_.resumed));
+                              per(now.resumed - host_mark_.resumed), per(now.mmio - host_mark_.mmio));
                 out += b;
                 const auto* cb = sys_->jit()->code_buffer();
                 std::snprintf(b, sizeof b,

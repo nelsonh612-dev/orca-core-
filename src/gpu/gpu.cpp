@@ -196,9 +196,12 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
         }
         if (!defer_rows(handle, dest, stride, row, lines, error)) return false;
         ++(xfb ? paths_.gpu_display : paths_.gpu_texture);
-        // the bus's epoch belongs to the CPU thread: with a GPU thread the records get
-        // it from restamp (posted back by defer_rows), 0 until then
-        const u64 epoch_now = thread_ != nullptr ? 0U : bus_.write_epoch();
+        // the bus's epoch belongs to the CPU thread: with a GPU thread, the epoch the CPU
+        // handed this FIFO block over at (its writes before it are before this copy), so
+        // the copy is usable on the GPU at once -- a texture drawn right after its copy
+        // (RE0: ~120 copies/s, none used from the GPU, each read back, hashed, decoded
+        // and uploaded again); restamp moves it past the read-back's own writes
+        const u64 epoch_now = thread_ != nullptr ? thread_->fifo_epoch() : bus_.write_epoch();
         if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch_now);
         res.copied = true;
         res.xfb = xfb;
@@ -450,7 +453,7 @@ bool Gpu::on_primitive(Primitive prim, u8 vat, u16 count, u32 vertex_size, std::
             if (!v.skip) in.push_back(v);
         }
         sink->hw_primitive(prim, in);
-        renderer_.mark_pending(bp_, xf_, tev_, sw::TexSource{&bus_, phys_mask_, tmem_});
+        renderer_.mark_pending(bp_, xf_, tev_, sw::TexSource{&bus_, phys_mask_, tmem_, thread_ != nullptr ? thread_->fifo_epoch() : 0U});
         return true;
     }
     sw::TexScale scale{};
@@ -470,7 +473,7 @@ bool Gpu::on_primitive(Primitive prim, u8 vat, u16 count, u32 vertex_size, std::
         out.emplace_back();
         sw::transform_vertex(xf_, in, scale, out.back());
     }
-    const sw::TexSource src{&bus_, phys_mask_, tmem_};
+    const sw::TexSource src{&bus_, phys_mask_, tmem_, thread_ != nullptr ? thread_->fifo_epoch() : 0U};
     return renderer_.draw(prim, out, bp_, xf_, tev_, src, error);
 }
 

@@ -176,7 +176,7 @@ void CommandProcessor::send_to_gpu_thread() {
         dist_ -= 32U;
         ++blocks_run_;
     }
-    thread_->push_fifo(blocks);
+    thread_->push_fifo(blocks, bus_.write_epoch());
     update_status_and_interrupt();
 }
 
