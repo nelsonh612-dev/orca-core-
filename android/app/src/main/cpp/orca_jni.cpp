@@ -62,9 +62,20 @@ std::atomic<pid_t> g_prof_tid{0};
 std::atomic<unsigned> g_prof_head{0};
 std::uintptr_t g_prof_pc[kProfRing];
 
+// the GPU thread's samples (its own ring)
+std::atomic<pid_t> g_prof_gpu_tid{0};
+std::atomic<unsigned> g_prof_gpu_head{0};
+std::uintptr_t g_prof_gpu_pc[kProfRing];
+
 void prof_handler(int, siginfo_t*, void* ctx) {
-    if (gettid() != g_prof_tid.load(std::memory_order_relaxed)) return;
+    const pid_t me = gettid();
     const auto* uc = static_cast<const ucontext_t*>(ctx);
+    if (me == g_prof_gpu_tid.load(std::memory_order_relaxed) && me != 0) {
+        const unsigned i = g_prof_gpu_head.fetch_add(1, std::memory_order_relaxed);
+        g_prof_gpu_pc[i % kProfRing] = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+        return;
+    }
+    if (me != g_prof_tid.load(std::memory_order_relaxed)) return;
     const unsigned i = g_prof_head.fetch_add(1, std::memory_order_relaxed);
     g_prof_pc[i % kProfRing] = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
 }
@@ -454,6 +465,56 @@ std::string op_name(orca::u32 key) {
     return b;
 }
 
+// "function" or "lib:function" or "lib+offset" for a host program counter
+std::string host_symbol(std::uintptr_t pc) {
+    const void* p = reinterpret_cast<const void*>(pc);
+    Dl_info info{};
+    char b[96];
+    if (dladdr(p, &info) != 0 && info.dli_fname != nullptr) {
+        const char* lib = std::strrchr(info.dli_fname, '/');
+        lib = lib != nullptr ? lib + 1 : info.dli_fname;
+        const bool ours = std::strstr(lib, "orca") != nullptr;
+        if (info.dli_sname != nullptr) {
+            int st = 0;
+            char* dm = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &st);
+            std::string name = st == 0 && dm != nullptr ? dm : info.dli_sname;
+            std::free(dm);
+            if (const auto paren = name.find('('); paren != std::string::npos) name.resize(paren);
+            if (name.size() > 48U) name = name.substr(name.size() - 48U);
+            std::snprintf(b, sizeof b, "%s%s", ours ? "" : (std::string(lib) + ":").c_str(), name.c_str());
+        } else {
+            std::snprintf(b, sizeof b, "%s+%lx", ours ? "orca" : lib,
+                          static_cast<unsigned long>(pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
+        }
+        return b;
+    }
+    return "unknown";
+}
+
+// Where the GPU thread's time goes (cumulative over the session: few samples a report)
+std::string gpu_profile_report() {
+    static unsigned tail = 0, total = 0;
+    static std::map<std::string, unsigned> where;
+    const unsigned head = g_prof_gpu_head.load(std::memory_order_relaxed);
+    unsigned n = head - tail;
+    if (n > kProfRing) { tail = head - kProfRing; n = kProfRing; }
+    for (unsigned k = 0; k < n; ++k) ++where[host_symbol(g_prof_gpu_pc[(tail + k) % kProfRing])];
+    tail = head;
+    total += n;
+    if (total == 0U) return "";
+    std::vector<std::pair<unsigned, std::string>> tw;
+    for (const auto& [name, c] : where) tw.emplace_back(c, name);
+    std::sort(tw.rbegin(), tw.rend());
+    char b[160];
+    std::snprintf(b, sizeof b, "\nGPU thread host functions (%u samples so far):", total);
+    std::string out = b;
+    for (std::size_t k = 0; k < tw.size() && k < 14U; ++k) {
+        std::snprintf(b, sizeof b, " %s %.1f%%", tw[k].second.c_str(), 100.0 * tw[k].first / total);
+        out += b;
+    }
+    return out;
+}
+
 std::string profile_report(Session& s) {
     static unsigned tail = 0;
     const unsigned head = g_prof_head.load(std::memory_order_relaxed);
@@ -478,29 +539,7 @@ std::string profile_report(Session& s) {
             jit_pcs.push_back(p);
             continue;
         }
-        Dl_info info{};
-        char b[96];
-        if (dladdr(p, &info) != 0 && info.dli_fname != nullptr) {
-            const char* lib = std::strrchr(info.dli_fname, '/');
-            lib = lib != nullptr ? lib + 1 : info.dli_fname;
-            const bool ours = std::strstr(lib, "orca") != nullptr;
-            if (info.dli_sname != nullptr) {
-                // the nearest exported symbol (functions with internal linkage show as the one before them)
-                int st = 0;
-                char* dm = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &st);
-                std::string name = st == 0 && dm != nullptr ? dm : info.dli_sname;
-                std::free(dm);
-                if (const auto paren = name.find('('); paren != std::string::npos) name.resize(paren);
-                if (name.size() > 48U) name = name.substr(name.size() - 48U);
-                std::snprintf(b, sizeof b, "%s%s", ours ? "" : (std::string(lib) + ":").c_str(), name.c_str());
-            } else {
-                std::snprintf(b, sizeof b, "%s+%lx", ours ? "orca" : lib,
-                              static_cast<unsigned long>(pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
-            }
-        } else {
-            std::snprintf(b, sizeof b, "unknown");
-        }
-        ++where[b];
+        ++where[host_symbol(pc)];
     }
     tail = head;
     if (n == 0U) return "\nhost profile: no samples yet";
@@ -658,6 +697,7 @@ void run(Session* s) {
                     [s] {
                         (void)pin_to_fastest_cores();
                         s->gpu_tid.store(gettid());
+                        g_prof_gpu_tid.store(gettid());
                         eglMakeCurrent(s->egl_display, s->egl_surface, s->egl_surface, s->egl_context);
                     },
                     [s] { eglMakeCurrent(s->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); });
@@ -839,6 +879,7 @@ void run_loop(Session* s) {
                                   fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()));
                     s->status += w;
                 }
+                s->status += gpu_profile_report(); // short, before the long CPU profile
                 s->status += profile_report(*s);
                 if (m.cycles != 0U && n.cycles > m.cycles) {
                     const double es = static_cast<double>(n.cycles - m.cycles) / hz;
