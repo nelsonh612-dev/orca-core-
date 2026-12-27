@@ -121,7 +121,8 @@ public:
         // optional: true once the copy's read-back finished on the GPU (read_xfb would not
         // wait); with a GPU thread the rows are written to RAM only then
         std::function<bool(u32)> ready_xfb;
-        // false: the copies stay on the GPU (nothing read back, RAM keeps its bytes)
+        // false: texture copies stay on the GPU (not read back, RAM keeps its bytes);
+        // display copies are read back either way
         bool to_ram{true};
     };
     void set_gpu_copies(GpuCopies copies);

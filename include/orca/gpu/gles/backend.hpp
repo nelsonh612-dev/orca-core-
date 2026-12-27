@@ -155,10 +155,10 @@ public:
     // clips, culls and interpolates (TriangleSink::hw_primitive). Not bit-exact; implies
     // fast attributes. Backends initialized from now on; off by default.
     static void set_default_hw_geometry(bool on) noexcept;
-    // EFB copies (display and texture) also read back into RAM (default on). Off: they
-    // stay on the GPU only, as Dolphin's default "store EFB/XFB copies to texture only"
-    // -- no read-back stalls; the CPU and textures that do not match a copy see the old
-    // RAM. Backends made after the call.
+    // Texture copies also read back into RAM (default on). Off: they stay on the GPU
+    // only, as Dolphin's default "store EFB copies to texture only" -- no read-back
+    // stalls; the CPU and textures that do not match a copy see the old RAM. Display
+    // copies are read back either way. Backends made after the call.
     static void set_default_copies_to_ram(bool on) noexcept;
     bool copies_to_ram() const noexcept;
     bool hw_geometry() const override;

@@ -480,7 +480,8 @@ struct Backend::Impl {
     GLuint vs_shader{0};
     bool fast{false};              // attributes as varyings (set_default_fast_attributes)
     bool hw{false};                // hardware geometry (set_default_hw_geometry; implies fast)
-    bool readback{true};           // EFB copies read back for RAM (set_default_copies_to_ram)
+    bool readback{true};           // texture copies read back for RAM (set_default_copies_to_ram)
+    bool readback_xfb{true};       // display copies: always (the VI falls back to RAM)
     GLuint xf_ubo{0};
     GLint ubo_align{256};
     std::string frag_prefix;
@@ -1977,7 +1978,7 @@ bool Backend::encode_xfb(const sw::XfbPlan& plan, u32& handle, std::string& erro
     glUniform3ui(g.u_xfb_w, plan.weights[0], plan.weights[1], plan.weights[2]);
     glUniform2i(g.u_xfb_flags, plan.wrap ? 1 : 0, plan.six ? 1 : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    if (!g.readback) { // copies stay on the GPU (no read-back, no flush)
+    if (!g.readback_xfb) { // display copies stay on the GPU (no read-back, no flush)
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE10);
         glBindTexture(GL_TEXTURE_2D, 0);

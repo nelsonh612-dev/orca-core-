@@ -194,7 +194,10 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
             const bool ok = xfb ? gpu_copies_.encode_xfb(xp, handle, why) : gpu_copies_.encode_texture(tp, handle, why);
             if (!ok) return fallback(why);
         }
-        if (gpu_copies_.to_ram && !defer_rows(handle, dest, stride, row, lines, error)) return false;
+        // display copies always reach RAM (the VI shows RAM when no copy fits: green with
+        // nothing there); texture copies only with to_ram (their read-backs, waited for
+        // before draw done, held up the whole frame on the Mali)
+        if ((xfb || gpu_copies_.to_ram) && !defer_rows(handle, dest, stride, row, lines, error)) return false;
         ++(xfb ? paths_.gpu_display : paths_.gpu_texture);
         // the bus's epoch belongs to the CPU thread: with a GPU thread, the epoch the CPU
         // handed this FIFO block over at (its writes before it are before this copy), so
