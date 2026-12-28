@@ -96,6 +96,10 @@ public:
     void set_cold_layout(bool on) noexcept { cold_layout_ = on; } // slow paths moved after the block (default on)
     void set_continue_after_bc(bool on) noexcept { continue_after_bc_ = on; } // side exits for forward bc (default on)
     void set_follow_branches(bool on) noexcept { follow_branches_ = on; }
+    // bl pushes (return address, host code after it) on the host stack with a host bl,
+    // and blr to that address returns with a host ret: predicted by the CPU's return
+    // stack, no dispatch-table lookup (default on)
+    void set_return_stack(bool on) noexcept { return_stack_ = on; }
     // Loads from hardware registers inside the block (default on): at the scheduler
     // time of the run() call, as a fallback resumed in place would see it
     void set_mmio_loads(bool on) noexcept { mmio_loads_ = on; } // forward b/bl in the page go on in the block (default on)
@@ -244,6 +248,10 @@ private:
     u64* bus_write_epoch_{nullptr};
     u64 fastmem_base_{0}; // view of the address space used by fastmem loads (see set_fastmem)
     JitExit exit_{};      // near x21: the blocks reach it with scaled offsets (exit_off)
+    // Return stack (Compiler::call_link / return_link): host sp at the C++ entry (the
+    // stack is empty there; the epilogue goes back to it) and the lowest sp a push may
+    // leave (kReturnStackBytes below)
+    u64 rs_base_{0}, rs_limit_{0};
     // fastmem stores: byte per physical page (EA & 0x1FFFFFFF) >> 12, 0 = RAM with no
     // translated code that a store may write directly (then it stamps the page's write
     // epoch at page_stamps_); store_slow_all_ while the bus wants to see CPU writes
@@ -315,6 +323,7 @@ private:
     bool cold_layout_{true}; // slow paths after the epilogue (Compiler::relayout)
     bool continue_after_bc_{true}; // blocks go on after a forward bc (Compiler::side_exit)
     bool follow_branches_{true};   // blocks go on at the target of a forward b/bl in the same page
+    bool return_stack_{true};
     bool mmio_loads_{true};        // helper_load reads hardware registers itself (no exit to the interpreter)
     std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
     std::vector<u16> insn_offsets_out_; // compile() -> lookup_or_compile

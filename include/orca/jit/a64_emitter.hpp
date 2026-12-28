@@ -164,6 +164,7 @@ public:
     // --- branches ------------------------------------------------------------
     // Forward branches are emitted with a zero offset and patched with bind().
     Label b() { emit(0x14000000U); return here() - 1U; }
+    Label bl() { emit(0x94000000U); return here() - 1U; }
     Label b_cond(Cond c) { emit(0x54000000U | static_cast<u8>(c)); return here() - 1U; }
     Label cbz(bool x, Reg t) { emit(0x34000000U | sf(x) | t); return here() - 1U; }
     Label cbnz(bool x, Reg t) { emit(0x35000000U | sf(x) | t); return here() - 1U; }
@@ -184,6 +185,7 @@ public:
     void br(Reg n) { emit(0xD61F0000U | u32{n} << 5); }
     void blr(Reg n) { emit(0xD63F0000U | u32{n} << 5); }
     void ret() { emit(0xD65F03C0U); }
+    void ret(Reg n) { emit(0xD65F0000U | u32{n} << 5); }
     void nop() { emit(0xD503201FU); }
 
 private:

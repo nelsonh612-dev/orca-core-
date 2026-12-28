@@ -215,6 +215,9 @@ struct Jit::Compiler {
     // Leave the block: guest PC (in register or constant), steps completed, kind.
     // JitExit::steps accumulates over linked blocks
     u32 exit_off = 0; // offset from x21 of Jit::exit_
+    u32 rs_off = 0;   // offset from x21 of Jit::rs_base_ (rs_limit_ follows)
+    bool return_stack = true;
+    static constexpr u32 kReturnStackBytes = 64U * 16U;
     void add_steps(u32 steps) {
         if (steps != 0U) e.sub_imm(false, kBudget, kBudget, steps);
     }
@@ -305,6 +308,51 @@ struct Jit::Compiler {
         to_epilogue.push_back(e.b());
         sites.push_back(static_cast<u32>(site));
     }
+    // The guest registers are all in CpuState and none is cached any more (the block
+    // ends; code after this point runs after other blocks used the host registers).
+    void flush_and_forget() {
+        flush_dirty();
+        for (unsigned c = 0; c < kCacheCount; ++c) { slot[c] = -1; dirty[c] = false; }
+    }
+    // bl to `target` (LR already set to pc + 4): with room on the return stack, a host
+    // bl to a stub that pushes (pc + 4, host return address) and takes the linked exit
+    // to the callee; a matching blr comes back with a host ret to the code after the bl,
+    // which takes the linked exit to pc + 4.
+    void call_link(u32 target, u32 pc, u32 steps) {
+        flush_and_forget();
+        e.ldr(8, 13, kSelf, rs_off + 8U);
+        e.add_imm(true, 14, jit::SP, 0);
+        e.cmp(true, 14, 13);
+        const auto full = e.b_cond(Cond::LS);
+        const auto call = e.bl();
+        exit_link(pc + 4U, 0U);            // back from the callee (its steps are counted)
+        cold_begin();
+        e.bind_here(call);
+        e.mov_imm(false, 13, pc + 4U);
+        e.stp_pre(13, 30, jit::SP, -16);
+        exit_link(target, steps);
+        e.bind_here(full);
+        exit_link(target, steps);
+        cold_end();
+    }
+    // blr to the address in `t` (low bits clear): when it is the one on top of the
+    // return stack, pop it and return there with a host ret; else the dispatch table.
+    void return_link(Reg t, u32 steps) {
+        flush_and_forget();
+        e.ldr(8, 13, kSelf, rs_off);
+        e.add_imm(true, 14, jit::SP, 0);
+        e.cmp(true, 14, 13);
+        const auto empty = e.b_cond(Cond::HS);
+        e.ldp(13, 15, jit::SP, 0);
+        e.cmp(false, 13, t);
+        const auto other = e.b_cond(Cond::NE);
+        e.add_imm(true, jit::SP, jit::SP, 16);
+        add_steps(steps);
+        e.ret(15);
+        e.bind_here(empty);
+        e.bind_here(other);
+        exit_dispatch(t, steps);
+    }
     // Linked entry, right after the prologue (the normal entry jumps over it): the
     // block runs only if its length still fits in JitExit::limit.
     Emitter::Label body_jump = 0, refuse = 0;
@@ -388,6 +436,10 @@ struct Jit::Compiler {
         e.ldr(4, kBudget, 1, 8);           // JitExit::limit (steps start at 0)
         e.mov(true, kSelf, 2);
         e.ldr(8, kFastmemBase, kSelf, fastmem_off);
+        e.add_imm(true, 13, jit::SP, 0);   // the return stack starts empty here
+        e.str(8, 13, kSelf, rs_off);
+        e.sub_imm(true, 13, 13, kReturnStackBytes);
+        e.str(8, 13, kSelf, rs_off + 8U);
     }
     void epilogue() {
         const auto at = e.here();
@@ -395,6 +447,8 @@ struct Jit::Compiler {
         e.ldr(4, 15, kSelf, exit_off + 8U);   // JitExit::steps = limit - budget left
         e.sub(false, 15, 15, kBudget);
         e.str(4, 15, kSelf, exit_off);
+        e.ldr(8, 13, kSelf, rs_off);       // drop what is left on the return stack
+        e.add_imm(true, jit::SP, 13, 0);
         e.ldp(19, 20, jit::SP, 16);
         e.ldp(21, 22, jit::SP, 32);
         e.ldp(23, 24, jit::SP, 48);
@@ -861,7 +915,8 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
             ends = false;
             return true;
         }
-        exit_link(target, i + 1U);
+        if (lk && return_stack) call_link(target, pc, i + 1U);
+        else exit_link(target, i + 1U);
         return true;
     }
     const unsigned bo = F_RT(ins), bi = F_RA(ins);
@@ -870,6 +925,10 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
     if (kind != 0U) {
         ld(T1, kind == 1U ? o.lr : o.ctr);
         e.and_imm(false, T1, T1, 0xFFFFFFFCU);
+    }
+    if (kind == 1U && (bo & 0x14U) == 0x14U && !lk && return_stack) { // blr
+        return_link(T1, i + 1U);
+        return true;
     }
     // bc on one CR bit, CTR untouched, constant target: a test of the bit in the cached
     // CR register (no condition built in a register)
@@ -2424,8 +2483,10 @@ bool Jit::Compiler::insn(u32 ins, u32 pc, u32 i, bool& ends) {
     case 10: case 11: { // cmpli / cmpi
         if ((ins & (1U << 21)) != 0U) return false;
         const Reg s = get(ra);
-        e.mov_imm(false, T1, op == 10U ? uimm : static_cast<u32>(simm));
-        e.cmp(false, s, T1);
+        const u32 v = op == 10U ? uimm : static_cast<u32>(simm);
+        if (v < 4096U) e.cmp_imm(false, s, v);                          // immediate forms: no move
+        else if (op == 11U && simm < 0 && simm > -4096) e.adds_imm(false, jit::ZR, s, static_cast<u32>(-simm)); // cmn
+        else { e.mov_imm(false, T1, v); e.cmp(false, s, T1); }
         cr_from_flags(rt >> 2, op == 11U);
         return true;
     }
@@ -2928,12 +2989,14 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     if (time_.cycles_per_tick != 0U)
         c.time_off = static_cast<u32>(reinterpret_cast<const char*>(&time_) - reinterpret_cast<const char*>(this));
     c.exit_off = static_cast<u32>(reinterpret_cast<const char*>(&exit_) - reinterpret_cast<const char*>(this));
+    c.rs_off = static_cast<u32>(reinterpret_cast<const char*>(&rs_base_) - reinterpret_cast<const char*>(this));
+    c.return_stack = return_stack_;
     // both must be reachable with scaled LDR offsets from x21 (they are the first members)
     if (c.fastmem_off >= 32768U || (c.fastmem_off & 7U) != 0U || c.store_map_off >= 32768U || (c.store_map_off & 7U) != 0U ||
         c.stamps_off >= 32768U || (c.stamps_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
         c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off >= (1U << 24) ||
         (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U ||
-        c.exit_off + 16U >= 16384U || (c.exit_off & 7U) != 0U) {
+        c.exit_off + 16U >= 16384U || (c.exit_off & 7U) != 0U || c.rs_off + 8U >= 32768U || (c.rs_off & 7U) != 0U) {
         error = "Jit layout: translation cache out of reach";
         return false;
     }

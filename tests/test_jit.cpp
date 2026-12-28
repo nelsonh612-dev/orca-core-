@@ -1661,6 +1661,48 @@ TEST_CASE(jit_returns_before_a_busy_wait_loop) {
 // read-modify-write and compares -- through fastmem, nanoseconds per guest
 // instruction and host instructions in the translated blocks. Prints only (the
 // number to compare between versions); checks it still matches the interpreter.
+// bl / blr through the return stack: a recursive function 100 calls deep (past
+// the 64 entries, so the deepest returns take the dispatch table), a blr to an LR
+// the code changed (mtlr) and a call loop; the same as the interpreter.
+TEST_CASE(jit_directed_calls_and_returns_through_the_return_stack) {
+    if (!jit::host_can_execute()) return;
+    constexpr u32 F = kCode + 0x100;
+    auto program = [&](Machine& m) {
+        m.code(kCode, {D(14, 3, 0, 100),                 // li r3, 100
+                       B(static_cast<s32>(F - (kCode + 4)), true), // bl F
+                       D(14, 4, 4, 1),                   // addi r4, r4, 1
+                       D(14, 5, 0, static_cast<u32>(kCode + 0x40)), // li r5, kCode + 0x40
+                       31U << 26 | 5U << 21 | SPR(8) << 11 | 467U << 1, // mtlr r5
+                       XL(16, 20, 0, 0),                 // blr (to kCode + 0x40, nothing pushed)
+                       B(0)});
+        m.code(kCode + 0x40, {D(14, 6, 6, 1),           // addi r6, r6, 1
+                              B(-0x44)});                // b kCode (loop)
+        // F: if (r3 == 0) return; r3--; push LR; bl F; pop LR; r7++; return
+        m.code(F, {D(11, 0, 3, 0),                       // cmpwi r3, 0
+                   BC(4, 2, 8),                          // bne +8
+                   XL(16, 20, 0, 0),                     // blr
+                   D(14, 3, 3, static_cast<u32>(-1)),    // addi r3, r3, -1
+                   31U << 26 | 0U << 21 | SPR(8) << 11 | 339U << 1, // mflr r0
+                   D(37, 0, 1, static_cast<u32>(-16)),   // stwu r0, -16(r1)
+                   B(-24, true),                         // bl F
+                   D(32, 0, 1, 0),                       // lwz r0, 0(r1)
+                   D(14, 1, 1, 16),                      // addi r1, r1, 16
+                   31U << 26 | 0U << 21 | SPR(8) << 11 | 467U << 1, // mtlr r0
+                   D(14, 7, 7, 1),                       // addi r7, r7, 1
+                   XL(16, 20, 0, 0)});                   // blr
+        m.s().pc = kCode;
+        m.s().gpr[1] = kData + kDataSize - 16U;
+    };
+    Jit::Stats st{};
+    CHECK(lockstep_same(program, 20000, 1500, nothing, &st));
+    Machine m(kCode);
+    program(m);
+    Jit j(*m.cpu, m.bus);
+    (void)run_jit(j, 50000);
+    CHECK(m.s().gpr[6] > 0U);    // went round the loop
+    CHECK_EQ(m.s().gpr[7] % 100U, 0U);
+}
+
 TEST_CASE(jit_speed_on_a_game_like_mix) {
     if (!jit::host_can_execute()) return;
     auto PSQ = [](u32 op, u32 fd, u32 ra, u32 w, u32 q, s32 d) {
