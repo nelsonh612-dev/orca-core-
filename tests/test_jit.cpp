@@ -2396,12 +2396,12 @@ TEST_CASE(jit_game_bench_program) {
         if (const ppc::Jit* j = sys.jit()) {
             const auto& s = j->stats();
             const double steps = static_cast<double>(s.block_steps + s.interpreter_steps);
-            std::printf("      blocks %llu, in blocks %.1f %%, helper %.1f %%, interpreted %.1f %%, fallback exits %llu, invalidations %llu, mmio loads %llu\n",
+            std::printf("      blocks %llu, in blocks %.1f %%, helper %.1f %%, interpreted %.1f %%, fallback exits %llu, invalidations %llu, mmio loads %llu, event exits %llu\n",
                         static_cast<unsigned long long>(s.blocks_compiled), steps > 0 ? 100.0 * static_cast<double>(s.block_steps) / steps : 0.0,
                         steps > 0 ? 100.0 * static_cast<double>(s.helper_steps) / steps : 0.0,
                         steps > 0 ? 100.0 * static_cast<double>(s.interpreter_steps) / steps : 0.0,
                         static_cast<unsigned long long>(s.fallback_exits), static_cast<unsigned long long>(s.invalidations),
-                        static_cast<unsigned long long>(s.mmio_loads));
+                        static_cast<unsigned long long>(s.mmio_loads), static_cast<unsigned long long>(s.event_exits));
         }
     }
     CHECK(out[0].log.size() >= 3U);

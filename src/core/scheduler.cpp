@@ -6,6 +6,7 @@ namespace orca::core {
 Scheduler::EventId Scheduler::schedule_at(u64 time, std::string name, Callback callback) {
     const EventId id = next_seq_++;
     const Key key{time, id};
+    if (watch_flag_ != nullptr && time < watch_deadline_) *watch_flag_ = true;
     queue_.emplace(key, Event{std::move(name), std::move(callback)});
     index_.emplace(id, key);
     return id;

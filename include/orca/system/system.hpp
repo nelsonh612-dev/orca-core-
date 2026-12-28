@@ -289,6 +289,7 @@ private:
     std::unique_ptr<gpu::EfbAccess> efb_access_;
     std::unique_ptr<hw::CommandProcessor> cp_;
     std::unique_ptr<gpu::GpuThread> gpu_thread_;
+    bool jit_event_due_{false}; // see core::Scheduler::watch_deadline
     u64 run_slices_{0};
     std::unique_ptr<hw::MmioSplitter> page_0c006_;
     std::unique_ptr<hw::DiscInterface> di_;

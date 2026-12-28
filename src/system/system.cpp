@@ -37,6 +37,7 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
         if (jit_) jit_->set_overshoot(config_.jit_overshoot);
         if (jit_) jit_->set_fast_fp(config_.jit_fast_fp);
         if (jit_ && config_.jit_fastmem) (void)jit_->set_fastmem(true);
+        if (jit_) jit_->set_stop_flag(&jit_event_due_);
     }
     bus_.map_mmio("EFB", gpu::kEfbPhysicalBase, gpu::kEfbPhysicalSize, *efb_access_);
     pi_->set_burst_listener([this](u32) { cp_->on_gather_burst(); });
@@ -524,7 +525,13 @@ RunResult System::run(u64 max_cycles) {
             if (cpu_->state().pc != pc_before || scheduler_.now() != now_before) continue;
         }
         if (jit_ && !stop_pc_) {
-            const ppc::Jit::Result jr = jit_->run(steps_until_next_event(end), timebase_remainder_);
+            const u64 max_steps = steps_until_next_event(end);
+            // an event scheduled inside the run (by a store to a hardware register) for a
+            // time before its end stops it early, as the interpreter would reach it
+            jit_event_due_ = false;
+            scheduler_.watch_deadline(scheduler_.now() + max_steps * cpi, &jit_event_due_);
+            const ppc::Jit::Result jr = jit_->run(max_steps, timebase_remainder_);
+            scheduler_.watch_deadline(0, nullptr);
             s = jr.result;
             steps = jr.steps;
         } else {

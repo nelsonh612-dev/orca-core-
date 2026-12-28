@@ -2784,6 +2784,9 @@ u32 Jit::helper_store(Jit* self, u32 ea, u32 size, u32 value, u32 pc) {
     if (self->running_invalidated_) return 2U;
     if (!pipe) self->tlb_fill(ea, true);
     else ++self->stats_.pipe_stores;
+    // the store scheduled an event before the end of this run (the GPU's command
+    // processor after a FIFO burst): leave the block after it, so that it fires on time
+    if (self->stop_flag_ != nullptr && *self->stop_flag_) { ++self->stats_.event_exits; return 2U; }
     return 1U;
 }
 
@@ -3312,6 +3315,7 @@ Jit::Result Jit::run(u64 max_steps, u64 timebase_remainder) {
     if ((s.msr & MSR_POW) != 0U && (s.hid0 & 0x00E00000U) != 0U) return interpret();
     using Fn = u32 (*)(CpuState*, JitExit*, Jit*);
     while (total < max_steps) {
+        if (stop_flag_ != nullptr && *stop_flag_) break; // an event is due before max_steps
         const u32 pc = s.pc;
         if ((pc & 3U) != 0U) break;
         const Translation t = translate(s, bus_, pc, AccessType::Fetch, cpu_.config_.extended_bats);

@@ -52,6 +52,12 @@ public:
     // Moves time forward to `time` (never backwards) and fires every event due.
     void advance_to(u64 time);
 
+    // While a batch of CPU work runs up to `deadline` without firing events (the JIT),
+    // an event scheduled before the deadline sets *flag: the batch should stop early so
+    // that the event fires on time (Dolphin: CoreTiming::ForceExceptionCheck). nullptr
+    // clears the watch.
+    void watch_deadline(u64 deadline, bool* flag) noexcept { watch_deadline_ = deadline; watch_flag_ = flag; }
+
 private:
     struct Event {
         std::string name;
@@ -61,6 +67,8 @@ private:
     std::map<Key, Event> queue_;
     std::unordered_map<EventId, Key> index_;
     u64 now_{0};
+    u64 watch_deadline_{0};
+    bool* watch_flag_{nullptr};
     u64 next_seq_{1};
     u64 fired_{0};
     u64 host_ns_{0};

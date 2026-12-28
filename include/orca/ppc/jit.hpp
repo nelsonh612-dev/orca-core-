@@ -102,6 +102,10 @@ public:
     void set_return_stack(bool on) noexcept { return_stack_ = on; }
     // Loads from hardware registers inside the block (default on): at the scheduler
     // time of the run() call, as a fallback resumed in place would see it
+    // A flag that something outside the CPU set (an event scheduled by a store to a
+    // hardware register, see core::Scheduler::watch_deadline): run() stops at the next
+    // block boundary, and a hardware store leaves its block right after it.
+    void set_stop_flag(const bool* flag) noexcept { stop_flag_ = flag; }
     void set_mmio_loads(bool on) noexcept { mmio_loads_ = on; } // forward b/bl in the page go on in the block (default on)
     // Fastmem, as Dolphin's JIT: integer loads of blocks compiled afterwards read the
     // guest address straight from a view of the address space (RAM mapped again at
@@ -122,6 +126,7 @@ public:
     struct Stats {
         u64 blocks_compiled{0}, block_runs{0}, block_steps{0}, interpreter_steps{0}, invalidations{0},
             fallback_exits{0};
+        u64 event_exits{0};  // blocks left after a hardware store scheduled an event within the run
         u64 mmio_loads{0};   // loads from outside RAM (hardware registers) done by helper_load, in the block
         u64 helper_steps{0}; // block instructions executed by the in-block interpreter call (FP, PS, lmw/stmw, ...)
         u64 chained{0};      // blocks entered directly after another one inside the same run()
@@ -324,6 +329,7 @@ private:
     bool continue_after_bc_{true}; // blocks go on after a forward bc (Compiler::side_exit)
     bool follow_branches_{true};   // blocks go on at the target of a forward b/bl in the same page
     bool return_stack_{true};
+    const bool* stop_flag_{nullptr};
     bool mmio_loads_{true};        // helper_load reads hardware registers itself (no exit to the interpreter)
     std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
     std::vector<u16> insn_offsets_out_; // compile() -> lookup_or_compile
