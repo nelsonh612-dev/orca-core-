@@ -1,0 +1,24 @@
+# Orca Core 0.1 — the game-like bench (tests/programs/game_bench.c) with the JIT on
+# native ARM64, alone: a quick run for each JIT change (the full validation runs on push).
+name: orca-core-0.1 JIT bench
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    name: Game bench with the JIT on native ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build clang lld
+      - name: Build
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DORCA_WERROR=ON -DORCA_GLES=OFF
+          ninja -C build orca_test_jit
+      - name: JIT tests and bench
+        run: ./build/orca_test_jit

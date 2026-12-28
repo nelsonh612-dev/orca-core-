@@ -2320,6 +2320,10 @@ TEST_CASE(jit_game_bench_program) {
             const auto& st = sys.cpu().state();
             std::printf("    %s did not finish: %s (%s) pc=%08X lr=%08X, last progress mark %08X\n", names[mode], ppc::to_string(r.stop),
                         sys.cpu().last_stop().reason.c_str(), st.pc, st.lr, port.log.empty() ? 0U : port.log.back());
+            for (unsigned g = 0; g < 32; g += 8)
+                std::printf("      r%-2u %08X %08X %08X %08X %08X %08X %08X %08X\n", g, st.gpr[g], st.gpr[g + 1], st.gpr[g + 2], st.gpr[g + 3],
+                            st.gpr[g + 4], st.gpr[g + 5], st.gpr[g + 6], st.gpr[g + 7]);
+            std::printf("      cr %08X ctr %08X msr %08X\n", st.cr, st.ctr, st.msr);
             std::array<u8, 4> w{};
             for (u32 a = st.pc - 16U; a < st.pc + 16U; a += 4U)
                 if (sys.bus().dma_read(a & 0x01FFFFFFU, w) == mem::BusStatus::Ok)
