@@ -1,8 +1,10 @@
 # Orca Core 0.1 — the game-like bench (tests/programs/game_bench.c) with the JIT on
-# native ARM64, alone: a quick run for each JIT change (the full validation runs on push).
+# native ARM64, alone: a quick first answer for each push (the full validation runs too).
 name: orca-core-0.1 JIT bench
 
 on:
+  push:
+    branches: [orca-core-0.1]
   workflow_dispatch:
 
 jobs:
