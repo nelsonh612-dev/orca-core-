@@ -1476,6 +1476,59 @@ struct PipeRecorder : mem::MmioDevice {
     const char* mmio_name() const noexcept override { return "pipe recorder"; }
 };
 
+// A hardware register that never changes (a VI beam counter with the VI not set up)
+struct ConstRegister : mem::MmioDevice {
+    u64 reads{0};
+    bool mmio_read(u32, unsigned, u64& v) override { v = 1; ++reads; return true; }
+    bool mmio_write(u32, unsigned, u64) override { return true; }
+    const char* mmio_name() const noexcept override { return "constant register"; }
+};
+
+TEST_CASE(jit_poll_loop_with_a_spin_limit_counts_every_iteration) {
+    if (!jit::host_can_execute()) return;
+    // tests/programs/game_bench.c waits for the VI like this (clang's code):
+    //   li r4,0; lhz r3,REG; loop: lhz r5,REG; cmplw r5,r3; blt out; cmplw r4,r20;
+    //   addi r4,r4,1; blt loop; out: b out
+    // REG never changes, so only the spin limit (r20) ends it. Same r4 and pc as the
+    // interpreter after each slice, with and without fastmem, the System's slices
+    // (one step, a few, many)
+    for (const bool fastmem : {false, true})
+        for (const u64 slice : {1ULL, 7ULL, 1000ULL, 100000ULL}) {
+            Machine a(kCode), b(kCode);
+            ConstRegister ra, rb;
+            for (Machine* m : {&a, &b}) {
+                m->bus.map_mmio("const", 0x0C002000U, 0x1000, m == &a ? ra : rb);
+                m->code(kCode, {D(14, 4, 0, 0),                       // li r4, 0
+                                D(40, 3, 28, 0x2C),                   // lhz r3, 0x2C(r28)
+                                D(40, 5, 28, 0x2C),                   // lhz r5, 0x2C(r28)
+                                X31(32, 0, 5, 3),                     // cmplw r5, r3
+                                BC(12, 0, 0x10),                      // blt out
+                                X31(32, 0, 4, 20),                    // cmplw r4, r20
+                                D(14, 4, 4, 1),                       // addi r4, r4, 1
+                                BC(12, 0, -0x14),                     // blt loop
+                                B(0)});                               // out: b out
+                m->s().pc = kCode;
+                m->s().gpr[28] = 0x0C002000U;
+                m->s().gpr[20] = 5000;
+            }
+            Jit j(*b.cpu, b.bus);
+            if (fastmem) (void)j.set_fastmem(true);
+            bool same = true;
+            for (u64 done = 0; done < 40000ULL && same; done += slice) {
+                (void)run_interp(a, slice);
+                (void)run_jit(j, slice);
+                same = a.s().gpr[4] == b.s().gpr[4] && a.s().pc == b.s().pc && a.s().cr == b.s().cr;
+                if (!same)
+                    std::printf("    fastmem %d slice %llu after %llu steps: r4 %u/%u pc %08X/%08X cr %08X/%08X\n", fastmem ? 1 : 0,
+                                static_cast<unsigned long long>(slice), static_cast<unsigned long long>(done + slice), a.s().gpr[4],
+                                b.s().gpr[4], a.s().pc, b.s().pc, a.s().cr, b.s().cr);
+            }
+            CHECK(same);
+            CHECK_EQ(a.s().pc, kCode + 0x20U); // left through the spin limit
+            CHECK_EQ(b.s().gpr[4], 5001U);
+        }
+}
+
 TEST_CASE(jit_gather_pipe_stores_stay_in_the_block) {
     if (!jit::host_can_execute()) return;
     // stb / sth / stw / stfs / stfd / psq_st to 0x0C008000 in a loop: the block writes
