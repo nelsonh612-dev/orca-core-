@@ -171,6 +171,7 @@ int program_main(void) {
     for (uint32_t i = 0; i < 64u * 64u; ++i) pattern[i] = 0xFF00FF00u ^ (i * 0x01030507u);
     flush_range((uint32_t)pattern, sizeof pattern);
     DSP_CSR = 0x0004u;
+    orca_emit(0xE0000000u); /* progress: before the first DMA */
     aram_dma(0, (uint32_t)pattern & 0x03FFFFFFu, 0x00100000u, sizeof pattern);
 
     static const float ident[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -248,6 +249,7 @@ int program_main(void) {
         texture_state(TEX2_ADDR, 4u);
         w8(0x80); w16(4);
         tvtx(420, 40, 0, 0); tvtx(548, 40, 1, 0); tvtx(548, 168, 1, 1); tvtx(420, 168, 0, 1);
+        orca_emit(0xE1000000u | frame); /* progress: drawn, before the XFB copy */
         /* the frame to the XFB, clearing to dark blue */
         const uint32_t xfb = (frame & 1u) ? XFB1 : XFB0;
         bp(0x4F, 0x0000u);
@@ -270,6 +272,7 @@ int program_main(void) {
         spins = 0;
         while (VI_VCOUNT >= line && spins < 2000000u) ++spins;
         ++frames;
+        orca_emit(0xF0000000u | frame); /* progress: where a run stopped */
     }
     uint32_t sum = 0;
     for (uint32_t i = 0; i < 512u; ++i) {

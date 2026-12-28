@@ -12,6 +12,7 @@
 #include <iterator>
 #include <span>
 
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -2315,9 +2316,15 @@ TEST_CASE(jit_game_bench_program) {
         const auto t0 = std::chrono::steady_clock::now();
         const auto r = sys.run(3000000000ULL);
         const auto t1 = std::chrono::steady_clock::now();
-        if (r.stop != ppc::StepResult::Halted)
-            std::printf("    %s stopped: %s (%s) pc=%08X\n", names[mode], ppc::to_string(r.stop), sys.cpu().last_stop().reason.c_str(),
-                        sys.cpu().last_stop().pc);
+        if (r.stop != ppc::StepResult::Halted) {
+            const auto& st = sys.cpu().state();
+            std::printf("    %s did not finish: %s (%s) pc=%08X lr=%08X, last progress mark %08X\n", names[mode], ppc::to_string(r.stop),
+                        sys.cpu().last_stop().reason.c_str(), st.pc, st.lr, port.log.empty() ? 0U : port.log.back());
+            std::array<u8, 4> w{};
+            for (u32 a = st.pc - 16U; a < st.pc + 16U; a += 4U)
+                if (sys.bus().dma_read(a & 0x01FFFFFFU, w) == mem::BusStatus::Ok)
+                    std::printf("      %08X: %02X%02X%02X%02X\n", a, w[0], w[1], w[2], w[3]);
+        }
         CHECK(r.stop == ppc::StepResult::Halted);
         Out& o = out[mode];
         o.log = port.log;
@@ -2327,7 +2334,7 @@ TEST_CASE(jit_game_bench_program) {
         CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(o.xfb).last(1280U * 480U)) == mem::BusStatus::Ok);
         const double emulated_s = static_cast<double>(r.cycles) / 486000000.0;
         std::printf("    game_bench %-15s %u frames in %.3f emulated s, %.0f ms host = %.0f ms per emulated s (%.1f M instr/s)\n",
-                    names[mode], o.log.empty() ? 0U : o.log[0], emulated_s, o.ms, emulated_s > 0 ? o.ms / emulated_s : 0.0,
+                    names[mode], o.log.size() >= 3U && o.log.back() == 0x600DU ? o.log[o.log.size() - 3U] : 0U, emulated_s, o.ms, emulated_s > 0 ? o.ms / emulated_s : 0.0,
                     static_cast<double>(r.instructions) / (o.ms * 1000.0));
         if (const ppc::Jit* j = sys.jit()) {
             const auto& s = j->stats();
@@ -2340,8 +2347,8 @@ TEST_CASE(jit_game_bench_program) {
                         static_cast<unsigned long long>(s.mmio_loads));
         }
     }
-    CHECK_EQ(out[0].log.size(), 3U);
-    if (out[0].log.size() == 3U) { CHECK_EQ(out[0].log[2], 0x600DU); CHECK(out[0].log[0] >= 1U); }
+    CHECK(out[0].log.size() >= 3U);
+    if (out[0].log.size() >= 3U) { CHECK_EQ(out[0].log.back(), 0x600DU); CHECK(out[0].log[out[0].log.size() - 3U] >= 1U); }
     for (int mode = 1; mode < 3; ++mode) {
         CHECK(out[mode].log == out[0].log);
         unsigned diffs = 0;

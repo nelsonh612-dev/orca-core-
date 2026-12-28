@@ -1784,7 +1784,7 @@ TEST_CASE(gles_game_bench_program) {
         xfb[side].resize(2U * 1280U * 480U);
         CHECK(sys.bus().dma_read(0x00400000, std::span<u8>(xfb[side]).first(1280U * 480U)) == mem::BusStatus::Ok);
         CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(xfb[side]).last(1280U * 480U)) == mem::BusStatus::Ok);
-        std::printf("    game_bench %-38s %u frames, %.0f ms host for %.3f emulated s", names[side], port.log.empty() ? 0U : port.log[0],
+        std::printf("    game_bench %-38s %u frames, %.0f ms host for %.3f emulated s", names[side], port.log.size() >= 3U && port.log.back() == 0x600DU ? port.log[port.log.size() - 3U] : 0U,
                     std::chrono::duration<double, std::milli>(t1 - t0).count(), static_cast<double>(r.cycles) / 486000000.0);
         if (side >= 1) std::printf(", %llu draws, %llu textures from copies", static_cast<unsigned long long>(be.draws()),
                                    static_cast<unsigned long long>(be.textures_from_copies()));
@@ -1799,7 +1799,7 @@ TEST_CASE(gles_game_bench_program) {
         }
         if (side >= 1) sys.gpu().set_backend(nullptr, nullptr, nullptr);
     }
-    CHECK_EQ(logs[0].size(), 3U);
+    CHECK(logs[0].size() >= 3U && logs[0].back() == 0x600DU);
     for (int side = 1; side < 5; ++side) {
         CHECK(logs[side] == logs[0]);
         unsigned diffs = 0;
