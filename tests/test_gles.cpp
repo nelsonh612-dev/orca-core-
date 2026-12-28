@@ -25,7 +25,10 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <span>
 #include <string>
+#include <condition_variable>
+#include <mutex>
 
 using namespace orca;
 using namespace orca::gpu;
@@ -1659,6 +1662,190 @@ TEST_CASE(gles_gpu_draw_program) {
         std::printf("    gpu_draw XFB bytes that differ (%s): %u of %zu\n", side == 1 ? "CPU copies" : "GPU copies", diffs,
                     xfb[0].size());
         CHECK_EQ(diffs, 0U);
+    }
+}
+
+TEST_CASE(gles_game_bench_program) {
+    // the game-like program (tests/programs/game_bench.c) on the whole System: each
+    // frame draws, copies an EFB corner to a texture and draws with it right away,
+    // then copies the frame to one of two XFBs. Software reference vs GLES with CPU
+    // copies, GPU copies, and GPU copies with texture copies kept on the GPU only
+    // (as the APK runs): both XFBs must be the same bytes (a stale or missing
+    // texture, or a display copy not in RAM, would show here)
+    std::ifstream in(ORCA_PROGRAMS_DIR "/game_bench.dol", std::ios::binary);
+    const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(!file.empty());
+    const char* names[5] = {"software", "GLES, CPU copies", "GLES, GPU copies", "GLES, texture copies on the GPU only",
+                            "GLES on a GPU thread as the APK runs it"};
+    std::vector<u8> xfb[5];
+    std::vector<u32> logs[5];
+    std::vector<std::vector<u8>> frames[5];
+    // side 4: what was shown (RGBA, as the APK presents it on the GPU thread), and how
+    std::vector<std::vector<u8>> shown;
+    unsigned from_gpu = 0, from_ram = 0;
+    for (int side = 0; side < 5; ++side) {
+        system::System sys({});
+        test::TestPort port;
+        port.cpu = &sys.cpu();
+        sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
+        gles::Backend be;
+        if (side >= 1) {
+            std::string e;
+            if (side >= 3) gles::Backend::set_default_copies_to_ram(false); // read by init
+            CHECK(be.init(e));
+            gles::Backend::set_default_copies_to_ram(true);
+            CHECK_EQ(be.copies_to_ram(), side < 3);
+            sys.gpu().set_backend(&be, [&be](sw::Efb& f, const sw::EfbRect& r, bool c, bool d) { be.download(f, r, c, d); }, [&be](const sw::Efb& f, const sw::EfbRect& r) { be.upload(f, r); });
+            if (side >= 2) sys.gpu().set_gpu_copies(gles::gpu_copies(be));
+        }
+        std::string err;
+        CHECK(sys.load_executable(file, err));
+        // as the APK: the GPU and the context on a second thread; each field shown there
+        // (from the GPU copy when it is valid, else decoded from RAM); the CPU at most one
+        // frame ahead of what was shown
+        std::mutex shown_mutex;
+        std::condition_variable shown_cv;
+        u64 posted = 0, done = 0;
+        GLuint fbo = 0, fbo_tex = 0;
+        if (side == 4) {
+            g_ctx->release();
+            sys.start_gpu_thread([] { CHECK(g_ctx->make_current()); }, [] { g_ctx->release(); });
+        }
+        auto present = [&](const hw::XfbField f) {
+            Gpu& g = sys.gpu();
+            std::string e;
+            (void)g.flush_draws(e);
+            if (fbo == 0U) {
+                glGenTextures(1, &fbo_tex);
+                glBindTexture(GL_TEXTURE_2D, fbo_tex);
+                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 640, 480);
+                glGenFramebuffers(1, &fbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fbo_tex, 0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+            std::vector<u8> px;
+            const Gpu::GpuField gf = g.gpu_field(f.address, f.width, f.height, f.stride);
+            if (gf.valid && be.xfb_on_gpu(gf.handle) && be.present_xfb(gf.handle, gf.first_line, gf.line_step, f.width, f.height, fbo, false, e)) {
+                px.resize(static_cast<std::size_t>(f.width) * f.height * 4U);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+                glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                glReadPixels(0, 0, static_cast<GLsizei>(f.width), static_cast<GLsizei>(f.height), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                ++from_gpu;
+            } else {
+                std::vector<u8> raw(static_cast<std::size_t>(f.stride) * f.height);
+                if (sys.bus().dma_read(f.address, raw) != mem::BusStatus::Ok || !video::decode_xfb(raw, f.width, f.height, f.stride, px)) px.clear();
+                ++from_ram;
+            }
+            std::lock_guard<std::mutex> lock(shown_mutex);
+            shown.push_back(std::move(px));
+            ++done;
+            shown_cv.notify_all();
+        };
+        // every frame shown: the XFB the VI was just pointed at, read when the change is seen
+        const auto t0 = std::chrono::steady_clock::now();
+        u64 cycles = 0;
+        u32 shown_addr = 0;
+        ppc::StepResult stop = ppc::StepResult::Executed;
+        while (cycles < 3000000000ULL) {
+            const auto r = sys.run(1000000ULL);
+            cycles += r.cycles;
+            stop = r.stop;
+            const u32 a = sys.vi().xfb_field(false).address;
+            if (a != shown_addr && a != 0U) {
+                shown_addr = a;
+                if (side == 4) {
+                    const hw::XfbField f = sys.vi().xfb_field(false);
+                    const u64 n = ++posted;
+                    sys.gpu_thread()->post([&present, f] { present(f); });
+                    std::unique_lock<std::mutex> lock(shown_mutex);
+                    shown_cv.wait(lock, [&] { return done + 1U >= n; });
+                } else {
+                    std::vector<u8> f(1280U * 480U);
+                    CHECK(sys.bus().dma_read(a & 0x03FFFFFFU, f) == mem::BusStatus::Ok);
+                    frames[side].push_back(std::move(f));
+                }
+            }
+            if (stop != ppc::StepResult::Executed) break;
+        }
+        if (side == 4) {
+            sys.gpu_thread()->wait_idle();
+            sys.gpu_thread()->call([&] {
+                if (fbo != 0U) { glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &fbo_tex); }
+            });
+            sys.stop_gpu_thread();
+            CHECK(g_ctx->make_current());
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        struct { u64 cycles; } r{cycles};
+        CHECK(stop == ppc::StepResult::Halted);
+        logs[side] = port.log;
+        xfb[side].resize(2U * 1280U * 480U);
+        CHECK(sys.bus().dma_read(0x00400000, std::span<u8>(xfb[side]).first(1280U * 480U)) == mem::BusStatus::Ok);
+        CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(xfb[side]).last(1280U * 480U)) == mem::BusStatus::Ok);
+        std::printf("    game_bench %-38s %u frames, %.0f ms host for %.3f emulated s", names[side], port.log.empty() ? 0U : port.log[0],
+                    std::chrono::duration<double, std::milli>(t1 - t0).count(), static_cast<double>(r.cycles) / 486000000.0);
+        if (side >= 1) std::printf(", %llu draws, %llu textures from copies", static_cast<unsigned long long>(be.draws()),
+                                   static_cast<unsigned long long>(be.textures_from_copies()));
+        std::printf("\n");
+        if (side >= 2) {
+            const Gpu::CopyPaths& cp = sys.gpu().copy_paths();
+            std::printf("      copies on the GPU: %llu display, %llu texture; CPU path %llu (no encoder %llu); texture copy misses: %s; field misses: %s\n",
+                        static_cast<unsigned long long>(cp.gpu_display), static_cast<unsigned long long>(cp.gpu_texture),
+                        static_cast<unsigned long long>(cp.cpu_with_gpu), static_cast<unsigned long long>(cp.no_encoder),
+                        be.copy_texture_misses().empty() ? "none" : be.copy_texture_misses().c_str(),
+                        sys.gpu().field_misses().empty() ? "none" : sys.gpu().field_misses().c_str());
+        }
+        if (side >= 1) sys.gpu().set_backend(nullptr, nullptr, nullptr);
+    }
+    CHECK_EQ(logs[0].size(), 3U);
+    for (int side = 1; side < 5; ++side) {
+        CHECK(logs[side] == logs[0]);
+        unsigned diffs = 0;
+        std::size_t first = 0;
+        for (std::size_t i = 0; i < xfb[0].size(); ++i)
+            if (xfb[0][i] != xfb[side][i]) { if (diffs++ == 0U) first = i; }
+        std::printf("    game_bench XFB bytes that differ (%s): %u of %zu", names[side], diffs, xfb[0].size());
+        if (diffs != 0U) {
+            const std::size_t f = first % (1280U * 480U);
+            std::printf(", first in XFB %zu at (%zu, %zu)", first / (1280U * 480U), (f % 1280U) / 2U, f / 1280U);
+        }
+        std::printf("\n");
+        CHECK_EQ(diffs, 0U);
+        unsigned bad = 0;
+        if (side == 4) {
+            // what the APK would have shown, against the software frames decoded the same way
+            CHECK_EQ(shown.size(), frames[0].size());
+            for (std::size_t k = 0; k < std::min(shown.size(), frames[0].size()); ++k) {
+                std::vector<u8> want;
+                CHECK(video::decode_xfb(frames[0][k], 640, 480, 1280, want));
+                if (shown[k] != want) {
+                    unsigned n = 0; std::size_t first = 0;
+                    for (std::size_t i = 0; i < std::min(want.size(), shown[k].size()); ++i)
+                        if (want[i] != shown[k][i]) { if (n++ == 0U) first = i; }
+                    if (bad++ < 4U)
+                        std::printf("    frame %zu shown wrong (%s): %u bytes of %zu, first at (%zu, %zu)\n", k, names[side], n, shown[k].size(),
+                                    (first / 4U) % 640U, first / 2560U);
+                }
+            }
+            std::printf("    game_bench frames shown that differ (%s): %u of %zu (%u from GPU copies, %u from RAM)\n", names[side], bad,
+                        shown.size(), from_gpu, from_ram);
+            CHECK_EQ(bad, 0U);
+            continue;
+        }
+        CHECK_EQ(frames[side].size(), frames[0].size());
+        for (std::size_t k = 0; k < std::min(frames[0].size(), frames[side].size()); ++k)
+            if (frames[0][k] != frames[side][k]) {
+                if (bad++ < 4U) {
+                    unsigned n = 0; std::size_t first = 0;
+                    for (std::size_t i = 0; i < frames[0][k].size(); ++i)
+                        if (frames[0][k][i] != frames[side][k][i]) { if (n++ == 0U) first = i; }
+                    std::printf("    frame %zu differs (%s): %u bytes, first at (%zu, %zu)\n", k, names[side], n, (first % 1280U) / 2U, first / 1280U);
+                }
+            }
+        std::printf("    game_bench frames shown that differ (%s): %u of %zu\n", names[side], bad, frames[0].size());
+        CHECK_EQ(bad, 0U);
     }
 }
 #endif

@@ -228,6 +228,14 @@ bool HeadlessContext::create(std::string& error) {
     return true;
 }
 
+bool HeadlessContext::make_current() {
+    return display_ != nullptr && eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, context_) != EGL_FALSE;
+}
+
+void HeadlessContext::release() {
+    if (display_ != nullptr) eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+
 std::string HeadlessContext::renderer_name() const {
     const auto* v = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     const auto* r = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
@@ -1246,6 +1254,7 @@ void main() {
     // texture lookups over a copy not taken from it: partly outside, not dense, format
     // (CI / Z), mipmaps, not placed, changed since
     std::array<u64, 6> tfc_miss{};
+    u64 tc_superseded{0}; // texture copies dropped because a newer copy wrote the same rows
     u32 tfc_last_fmt{0}, tfc_last_mip{0};
 
     // Starts the asynchronous read-back of a w x h RGBA8 area of the bound
@@ -2140,6 +2149,17 @@ bool Backend::encode_texture_copy(const sw::TexCopyPlan& plan, u32& handle, std:
         g.tc_slot[static_cast<std::size_t>(slot)] = {};
         return false;
     }
+    // older copies into these rows are superseded: without a read-back nothing writes
+    // RAM between them, so they would all still look unchanged, and a texture lookup
+    // could take an older one (a stale texture, frames behind)
+    {
+        const u64 lo = plan.dest, hi = lo + static_cast<u64>(plan.blocks_y - 1U) * plan.stride + row;
+        for (auto& u : g.tc_slot) {
+            if (u.handle == 0U) continue;
+            const u64 ulo = u.dest, uhi = ulo + static_cast<u64>(u.lines - 1U) * u.stride + u.row;
+            if (ulo < hi && lo < uhi) { u = {}; ++g.tc_superseded; }
+        }
+    }
     g.tc_slot[static_cast<std::size_t>(slot)] = Impl::TexSlotUse{handle, plan.dest, plan.stride, row, plan.blocks_y, 0, false};
     // a sampler's texture in the copy's rows is out of date now, even with no RAM write
     // yet (the rows reach RAM later, or never): look it up again (the copy, usually)
@@ -2194,11 +2214,12 @@ std::string Backend::copy_texture_misses() const {
     if (!impl_) return "";
     const auto& m = impl_->tfc_miss;
     if (m[0] + m[1] + m[2] + m[3] + m[4] + m[5] == 0U) return "";
-    char b[200];
-    std::snprintf(b, sizeof b, "copy textures from RAM: %llu partly outside, %llu not dense, %llu format %u, %llu mipmaps %u, %llu not placed, %llu changed",
+    char b[240];
+    std::snprintf(b, sizeof b, "copy textures from RAM: %llu partly outside, %llu not dense, %llu format %u, %llu mipmaps %u, %llu not placed, %llu changed (%llu copies replaced by newer ones)",
                   static_cast<unsigned long long>(m[0]), static_cast<unsigned long long>(m[1]), static_cast<unsigned long long>(m[2]),
                   impl_->tfc_last_fmt, static_cast<unsigned long long>(m[3]), impl_->tfc_last_mip,
-                  static_cast<unsigned long long>(m[4]), static_cast<unsigned long long>(m[5]));
+                  static_cast<unsigned long long>(m[4]), static_cast<unsigned long long>(m[5]),
+                  static_cast<unsigned long long>(impl_->tc_superseded));
     return b;
 }
 

@@ -41,8 +41,12 @@ jobs:
         run: ./build/orca_test_crypto | grep -E "^\[crypto\]"
       - name: JIT report (native AArch64 execution)
         run: |
-          ./build/orca_test_jit | grep -E "^\[jit\]"
+          ./build/orca_test_jit | grep -E "^\[jit\]|game_bench|blocks .* in blocks|differ"
           ./build/orca_test_programs | grep -E "JIT|identical|MISMATCH|time"
+      - name: Game bench report (GLES as the APK runs it vs the software reference)
+        env:
+          EGL_PLATFORM: surfaceless
+        run: ./build/orca_test_gles | grep -E "game_bench|copies on the GPU|frame [0-9]+ "
 
   arm64-sanitizers:
     name: Core tests on native ARM64 with ASan+UBSan

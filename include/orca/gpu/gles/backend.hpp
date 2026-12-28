@@ -56,6 +56,9 @@ public:
     HeadlessContext& operator=(const HeadlessContext&) = delete;
     ~HeadlessContext();
     bool create(std::string& error);
+    // current on the calling thread / on none (to hand the context to another thread)
+    bool make_current();
+    void release();
     std::string renderer_name() const;
 
 private:

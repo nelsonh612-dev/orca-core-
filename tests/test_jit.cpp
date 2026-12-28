@@ -7,6 +7,10 @@
 #include "test_framework.hpp"
 
 #include "orca/ppc/fpu.hpp"
+#include "orca/system/system.hpp"
+#include "test_port.hpp"
+#include <iterator>
+#include <span>
 
 #include <cmath>
 #include <chrono>
@@ -2283,3 +2287,67 @@ TEST_CASE(jit_profile_samples_name_the_guest_instruction) {
     CHECK_EQ(other, 0U);
     (void)past_block;
 }
+
+#ifdef ORCA_PROGRAMS_DIR
+// A game-like program (tests/programs/game_bench.c: object physics, a script
+// interpreter, FIFO drawing, an EFB texture copy drawn right away, XFB copies,
+// VI waits) on the whole System: interpreter, JIT, and JIT as the APK runs it
+// (overshoot, fast FP, fastmem). Same results (frame count, state checksum,
+// both XFBs), and the host time per emulated second of each, printed for CI.
+TEST_CASE(jit_game_bench_program) {
+    if (!jit::host_can_execute()) return;
+    std::ifstream in(ORCA_PROGRAMS_DIR "/game_bench.dol", std::ios::binary);
+    const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(!file.empty());
+    struct Out { std::vector<u32> log; std::vector<u8> xfb; double ms{0}; };
+    Out out[3];
+    const char* names[3] = {"interpreter", "JIT", "JIT as the APK"};
+    for (int mode = 0; mode < 3; ++mode) {
+        system::SystemConfig cfg;
+        cfg.use_jit = mode >= 1;
+        cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = mode == 2;
+        system::System sys(cfg);
+        test::TestPort port;
+        port.cpu = &sys.cpu();
+        sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
+        std::string err;
+        CHECK(sys.load_executable(file, err));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = sys.run(3000000000ULL);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (r.stop != ppc::StepResult::Halted)
+            std::printf("    %s stopped: %s (%s) pc=%08X\n", names[mode], ppc::to_string(r.stop), sys.cpu().last_stop().reason.c_str(),
+                        sys.cpu().last_stop().pc);
+        CHECK(r.stop == ppc::StepResult::Halted);
+        Out& o = out[mode];
+        o.log = port.log;
+        o.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        o.xfb.resize(2U * 1280U * 480U);
+        CHECK(sys.bus().dma_read(0x00400000, std::span<u8>(o.xfb).first(1280U * 480U)) == mem::BusStatus::Ok);
+        CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(o.xfb).last(1280U * 480U)) == mem::BusStatus::Ok);
+        const double emulated_s = static_cast<double>(r.cycles) / 486000000.0;
+        std::printf("    game_bench %-15s %u frames in %.3f emulated s, %.0f ms host = %.0f ms per emulated s (%.1f M instr/s)\n",
+                    names[mode], o.log.empty() ? 0U : o.log[0], emulated_s, o.ms, emulated_s > 0 ? o.ms / emulated_s : 0.0,
+                    static_cast<double>(r.instructions) / (o.ms * 1000.0));
+        if (const ppc::Jit* j = sys.jit()) {
+            const auto& s = j->stats();
+            const double steps = static_cast<double>(s.block_steps + s.interpreter_steps);
+            std::printf("      blocks %llu, in blocks %.1f %%, helper %.1f %%, interpreted %.1f %%, fallback exits %llu, invalidations %llu, mmio loads %llu\n",
+                        static_cast<unsigned long long>(s.blocks_compiled), steps > 0 ? 100.0 * static_cast<double>(s.block_steps) / steps : 0.0,
+                        steps > 0 ? 100.0 * static_cast<double>(s.helper_steps) / steps : 0.0,
+                        steps > 0 ? 100.0 * static_cast<double>(s.interpreter_steps) / steps : 0.0,
+                        static_cast<unsigned long long>(s.fallback_exits), static_cast<unsigned long long>(s.invalidations),
+                        static_cast<unsigned long long>(s.mmio_loads));
+        }
+    }
+    CHECK_EQ(out[0].log.size(), 3U);
+    if (out[0].log.size() == 3U) { CHECK_EQ(out[0].log[2], 0x600DU); CHECK(out[0].log[0] >= 1U); }
+    for (int mode = 1; mode < 3; ++mode) {
+        CHECK(out[mode].log == out[0].log);
+        unsigned diffs = 0;
+        for (std::size_t i = 0; i < out[0].xfb.size(); ++i) diffs += out[0].xfb[i] != out[mode].xfb[i] ? 1U : 0U;
+        if (diffs != 0U) std::printf("    %s: %u XFB bytes differ from the interpreter\n", names[mode], diffs);
+        CHECK_EQ(diffs, 0U);
+    }
+}
+#endif
