@@ -9,6 +9,7 @@
 #include "orca/ppc/fpu.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1653,6 +1654,58 @@ TEST_CASE(jit_returns_before_a_busy_wait_loop) {
     };
     auto poke = [](Machine& x) { x.bus.write32(kData, x.r32(kData) ^ 1U); };
     CHECK(lockstep_same(wait, 3000, 37, poke));
+}
+
+// Speed on this host (ARM64 CI): a game-like mix -- a loop that loads, calls a
+// function (bl/blr) doing paired-single loads, math and stores, integer
+// read-modify-write and compares -- through fastmem, nanoseconds per guest
+// instruction and host instructions in the translated blocks. Prints only (the
+// number to compare between versions); checks it still matches the interpreter.
+TEST_CASE(jit_speed_on_a_game_like_mix) {
+    if (!jit::host_can_execute()) return;
+    auto PSQ = [](u32 op, u32 fd, u32 ra, u32 w, u32 q, s32 d) {
+        return op << 26 | fd << 21 | ra << 16 | w << 15 | q << 12 | (static_cast<u32>(d) & 0xFFFU);
+    };
+    auto program = [&](Machine& m) {
+        for (u32 k = 0; k < 64U; ++k) m.bus.write32(kData + 4U * k, 0x3F800000U + k);
+        m.code(kCode, {D(32, 5, 28, 0),                  // lwz r5, 0(r28)
+                       D(14, 3, 3, 1),                   // addi r3, r3, 1
+                       B(0x100 - 8, true),               // bl kCode + 0x100
+                       X31(0, 0, 3, 4),                  // cmpw r3, r4
+                       BC(4, 2, -16),                    // bne kCode
+                       D(14, 3, 0, 0),                   // li r3, 0
+                       B(-24)});                         // b kCode
+        m.code(kCode + 0x100, {PSQ(56, 1, 28, 0, 0, 0),  // psq_l f1, 0(r28)
+                               4U << 26 | 2U << 21 | 1U << 16 | 2U << 11 | 1U << 6 | 29U << 1, // ps_madd f2, f1, f1, f2
+                               PSQ(60, 2, 28, 0, 0, 8),  // psq_st f2, 8(r28)
+                               D(32, 6, 28, 16),         // lwz r6, 16(r28)
+                               XO(266, 6, 6, 3, false, false), // add r6, r6, r3
+                               D(36, 6, 28, 16),         // stw r6, 16(r28)
+                               M(21, 6, 7, 3, 0, 28, false),   // rlwinm r7, r6, 3, 0, 28
+                               D(11, 1U << 2, 7, 0),     // cmpwi cr1, r7, 0
+                               59U << 26 | 3U << 21 | 1U << 16 | 1U << 6 | 25U << 1, // fmuls f3, f1, f1
+                               XL(16, 20, 0, 0)});       // blr
+        m.s().pc = kCode;
+        m.s().msr = MSR_FP;
+        m.s().hid2 = HID2_PSE | HID2_LSQE;
+        m.s().gpr[28] = kData;
+        m.s().gpr[4] = 1000;
+    };
+    CHECK(lockstep_same(program, 20000, 2000, nothing));
+    for (bool fm : {false, true}) {
+        Machine m(kCode);
+        program(m);
+        Jit j(*m.cpu, m.bus);
+        if (fm) CHECK(j.set_fastmem(true));
+        (void)run_jit(j, 100000); // compile and warm up
+        constexpr u64 kSteps = 20000000;
+        const auto t0 = std::chrono::steady_clock::now();
+        const RunEnd e = run_jit(j, kSteps);
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        CHECK_EQ(e.steps, kSteps);
+        std::printf("[jit] speed, game-like mix%s: %.2f ns per guest instruction (%llu instructions)\n",
+                    fm ? " (fastmem)" : "", ns / static_cast<double>(kSteps), static_cast<unsigned long long>(kSteps));
+    }
 }
 
 TEST_CASE(jit_directed_quantized_float_loads_and_stores) {
