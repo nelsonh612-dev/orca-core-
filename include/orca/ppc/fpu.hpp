@@ -87,6 +87,11 @@ struct Result {
 // `rn` is FPSCR[RN]: 0 nearest-even, 1 toward zero, 2 toward +inf, 3 toward -inf.
 Result arith(Op op, u64 a, u64 b, u64 c, bool single, unsigned rn);
 
+// FPSCR[NI] = 1 (non-IEEE mode, Dolphin's hardware tests cputest/frsp and ni): a result
+// that is tiny before rounding becomes a zero of its sign, even when rounding would make it
+// the smallest normal; UX and XX are raised, FI set. NaN, infinite and other results unchanged.
+Result flush_non_ieee(const Result& r, bool single);
+
 // arith() plus the enabled overflow/underflow rules (PEM 3.3.6.2.1-2,
 // tables 3-14 and 3-16): with `oe` an overflowing result, and with `ue` a
 // tiny one, is replaced by the correctly rounded exact result with its

@@ -171,7 +171,9 @@ TEST_CASE(gather_pipe_bursts_into_fifo_and_wraps) {
     for (u32 i = 0; i < 7; ++i) gp.mmio_write(0, 4, 0xAAAAAAAAU);  // second burst, written at END -> wraps
     CHECK_EQ(bursts.size(), 2U);
     bus.read32(0x1020, w); CHECK_EQ(w, 0x05060708U);
-    CHECK_EQ(pi.fifo_write_pointer(), 0x1000U | hw::pi::FIFO_WRAP);
+    CHECK_EQ(pi.fifo_write_pointer(), 0x1000U); // back at the base: exactly full, not wrapped
+    for (u32 i = 0; i < 8; ++i) gp.mmio_write(0, 4, 0xBBBBBBBBU);  // a burst over the base
+    CHECK_EQ(pi.fifo_write_pointer(), 0x1020U | hw::pi::FIFO_WRAP);
     u64 v = 0;
     CHECK(!gp.mmio_read(0, 4, v));                     // write-only
     // FIFO pointing outside RAM: the completing store fails and changes nothing

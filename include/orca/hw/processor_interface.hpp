@@ -84,6 +84,7 @@ public:
         fifo_base_ = base & addr_mask();
         fifo_end_ = end & addr_mask();
         fifo_wp_ = (write_pointer & addr_mask()) | (wrapped ? pi::FIFO_WRAP : (fifo_wp_ & pi::FIFO_WRAP));
+        wrap_pending_ = false;
     }
     // Called after each burst has been written (command processor hook).
     void set_burst_listener(std::function<void(u32 physical)> f) { burst_listener_ = std::move(f); }
@@ -116,6 +117,7 @@ private:
     u32 causes_{pi::CAUSE_RST_BUTTON | pi::CAUSE_VI}; // Dolphin Init: button released, VI
     u32 mask_{0};
     u32 fifo_base_{0}, fifo_end_{0}, fifo_wp_{0};
+    bool wrap_pending_{false}; // back at the base: the next burst there sets FIFO_WRAP
     bool line_level_{false};
     bool gamecube_{true};
     // Dolphin's power-on values: cold reset, PI_UNKNOWN 0x1FF, bus drive strength

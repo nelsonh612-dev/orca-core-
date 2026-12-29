@@ -77,6 +77,7 @@ Cpu::Outcome Cpu::fp_arith(F::Op op, u64 a, u64 b, u64 c, bool single, F::Result
     bool unrepresentable = false;
     r = F::arith_enabled(op, a, b, c, single, f & F::RN_MASK, (f & F::OE) != 0U,
                          (f & F::UE) != 0U, adjusted, unrepresentable);
+    if (!adjusted && (f & F::NI) != 0U) r = F::flush_non_ieee(r, single);
     if (unrepresentable)
         return Outcome::unsupported("OE/UE exponent-adjusted result outside the target format (undefined in the PEM)");
     return Outcome::done();
@@ -348,7 +349,9 @@ Cpu::Outcome Cpu::op_paired(u32 ins) {
     const unsigned rn = state_.fpscr & F::RN_MASK;
 
     // Commits two single-precision slot results; FR/FI/FPRF come from slot `primary`.
-    auto commit2 = [&](const F::Result& r0, const F::Result& r1, int primary) -> Outcome {
+    const bool ni = (state_.fpscr & F::NI) != 0U;
+    auto commit2 = [&](const F::Result& q0, const F::Result& q1, int primary) -> Outcome {
+        const F::Result r0 = ni ? F::flush_non_ieee(q0, true) : q0, r1 = ni ? F::flush_non_ieee(q1, true) : q1;
         const F::Result& p = primary == 0 ? r0 : r1;
         bool write = false;
         Outcome s = fp_status(r0.exceptions | r1.exceptions, p.fr, p.fi, p.fprf, true, r0.tiny || r1.tiny, write);
@@ -365,14 +368,16 @@ Cpu::Outcome Cpu::op_paired(u32 ins) {
     bool handled = true;
     switch (xo5) {
     case 10: { // ps_sum0: ps0 = A0 + B1, ps1 = C1
-        const F::Result r = F::arith(F::Op::Add, A.ps0, B.ps1, 0, true, rn);
+        F::Result r = F::arith(F::Op::Add, A.ps0, B.ps1, 0, true, rn);
+        if (ni) r = F::flush_non_ieee(r, true);
         bool write = false;
         o = fp_status(r.exceptions, r.fr, r.fi, r.fprf, true, r.tiny, write);
         if (o.ok() && write) { D.ps0 = r.bits; D.ps1 = C.ps1; }
         break;
     }
     case 11: { // ps_sum1: ps0 = C0, ps1 = A0 + B1
-        const F::Result r = F::arith(F::Op::Add, A.ps0, B.ps1, 0, true, rn);
+        F::Result r = F::arith(F::Op::Add, A.ps0, B.ps1, 0, true, rn);
+        if (ni) r = F::flush_non_ieee(r, true);
         bool write = false;
         o = fp_status(r.exceptions, r.fr, r.fi, r.fprf, true, r.tiny, write);
         if (o.ok() && write) { D.ps0 = C.ps0; D.ps1 = r.bits; }

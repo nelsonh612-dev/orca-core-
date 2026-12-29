@@ -1575,7 +1575,9 @@ void Jit::Compiler::fp_guard(u32 pc, u32 i, bool pse, bool lsqe, bool fpscr) {
     }
     if (fpscr && !g_fpscr) {
         ld(T0, o.fpscr);
-        e.mov_imm(false, T1, kFpEnables | fpu::RN_MASK);
+        // FPSCR[NI] (non-IEEE: tiny results flushed to zero) is the interpreter's too, except
+        // with fast floating point (which ignores it, as it ignores the flags)
+        e.mov_imm(false, T1, kFpEnables | fpu::RN_MASK | (fast_fp ? 0U : fpu::NI));
         e.tst(false, T0, T1);
         const auto ok = e.b_cond(Cond::EQ);
         exit_const(pc, i, kExitFallback);

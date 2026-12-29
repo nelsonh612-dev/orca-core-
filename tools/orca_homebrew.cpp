@@ -11,7 +11,9 @@
 // output: +0 a word (printed), +4 exit (stops the run), +8 one character.
 //
 // Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--interpreter] [--precise] [--dsp-lle] file
-// --precise: the JIT without the APK's speed options (exact FPSCR flags; hardware tests).
+// --precise: the JIT without the APK's speed options (exact FPSCR flags; hardware tests), and
+// GLES texture copies read back to RAM (the APK keeps them on the GPU only, as Dolphin's
+// "store EFB copies to texture only": a program reading a copy with the CPU sees old RAM).
 // The DSP is high-level (HLE) as in the APK unless --dsp-lle.
 // Prints one report; exit code 0 = ran and matched, 1 = a check failed, 2 = usage/load.
 #include "orca/gpu/gles/backend.hpp"
@@ -153,7 +155,7 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
     const bool gles = mode != "sw";
     if (gles) {
         if (!g_ctx->make_current()) { error = "EGL context"; return false; }
-        gpu::gles::Backend::set_default_copies_to_ram(false); // texture copies on the GPU only (APK)
+        gpu::gles::Backend::set_default_copies_to_ram(g_precise); // GPU only as the APK, unless --precise
         std::string e;
         const bool ok = be.init(e);
         gpu::gles::Backend::set_default_copies_to_ram(true);
@@ -352,7 +354,7 @@ int main(int argc, char** argv) {
         }
     }
     std::string name = path.substr(path.find_last_of('/') + 1);
-    std::printf("== %s (%s, %s, %.1f emulated s)\n", name.c_str(), wii ? "Wii" : "GameCube", use_jit ? (g_precise ? "JIT, precise" : "JIT as the APK") : "interpreter", seconds);
+    std::printf("== %s (%s, %s, %.1f emulated s)\n", name.c_str(), wii ? "Wii" : "GameCube", use_jit ? (g_precise ? "JIT, precise, copies to RAM" : "JIT as the APK") : "interpreter", seconds);
 
     gpu::gles::HeadlessContext ctx;
     std::string e;

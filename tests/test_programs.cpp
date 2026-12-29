@@ -114,7 +114,8 @@ TEST_CASE(hardware_suite_exceptions_timers_and_fifo) {
         5, 1, 1, 1,               // five decrementer interrupts (one already pending at boot + four
                                   // full periods), timing within [4, 5) periods, rfi restored IR|DR
         0xF0000000U, 0xF000000FU, // gather pipe data in the FIFO
-        0x00100000U | 0x20000000U,// write pointer wrapped to base, wrap flag set
+        0x00100000U,              // write pointer back at the base, no wrap flag (exactly full)
+        0x00100020U | 0x20000000U,// a burst written over the base: wrap flag set
         0x00000100U,              // INTMR round trip
     };
     for (const char* f : {ORCA_PROGRAMS_DIR "/hardware_suite.elf", ORCA_PROGRAMS_DIR "/hardware_suite.dol"}) {

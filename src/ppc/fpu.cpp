@@ -1,6 +1,8 @@
 // Orca Core — PowerPC floating-point engine. See fpu.hpp for the design.
 // This file must be compiled with -frounding-math (set in CMakeLists.txt) so
 // the compiler does not fold or reorder arithmetic across rounding-mode changes.
+#include <limits>
+#include <bit>
 #include "orca/ppc/fpu.hpp"
 
 #include <algorithm>
@@ -63,6 +65,67 @@ Result special(u64 bits, u32 exceptions, bool single) {
     return r;
 }
 
+// The hardware estimate tables (Dolphin, Source/Core/Common/FloatUtils.cpp, GPL-2.0-or-later).
+struct BaseAndDec { s32 base, dec; };
+constexpr BaseAndDec kRsqrteTable[32] = {
+    {0x1a7e800, -0x568}, {0x17cb800, -0x4f3}, {0x1552800, -0x48d}, {0x130c000, -0x435},
+    {0x10f2000, -0x3e7}, {0x0eff000, -0x3a2}, {0x0d2e000, -0x365}, {0x0b7c000, -0x32e},
+    {0x09e5000, -0x2fc}, {0x0867000, -0x2d0}, {0x06ff000, -0x2a8}, {0x05ab800, -0x283},
+    {0x046a000, -0x261}, {0x0339800, -0x243}, {0x0218800, -0x226}, {0x0105800, -0x20b},
+    {0x3ffa000, -0x7a4}, {0x3c29000, -0x700}, {0x38aa000, -0x670}, {0x3572000, -0x5f2},
+    {0x3279000, -0x584}, {0x2fb7000, -0x524}, {0x2d26000, -0x4cc}, {0x2ac0000, -0x47e},
+    {0x2881000, -0x43a}, {0x2665000, -0x3fa}, {0x2468000, -0x3c2}, {0x2287000, -0x38e},
+    {0x20c1000, -0x35e}, {0x1f12000, -0x332}, {0x1d79000, -0x30a}, {0x1bf4000, -0x2e6},
+};
+constexpr BaseAndDec kFresTable[32] = {
+    {0x7ff800, 0x3e1}, {0x783800, 0x3a7}, {0x70ea00, 0x371}, {0x6a0800, 0x340}, {0x638800, 0x313},
+    {0x5d6200, 0x2ea}, {0x579000, 0x2c4}, {0x520800, 0x2a0}, {0x4cc800, 0x27f}, {0x47ca00, 0x261},
+    {0x430800, 0x245}, {0x3e8000, 0x22a}, {0x3a2c00, 0x212}, {0x360800, 0x1fb}, {0x321400, 0x1e5},
+    {0x2e4a00, 0x1d1}, {0x2aa800, 0x1be}, {0x272c00, 0x1ac}, {0x23d600, 0x19b}, {0x209e00, 0x18b},
+    {0x1d8800, 0x17c}, {0x1a9000, 0x16e}, {0x17ae00, 0x15b}, {0x14f800, 0x15b}, {0x124400, 0x143},
+    {0x0fbe00, 0x143}, {0x0d3800, 0x12d}, {0x0ade00, 0x12d}, {0x088400, 0x11a}, {0x065000, 0x11a},
+    {0x041c00, 0x108}, {0x020c00, 0x106},
+};
+
+// finite, positive, nonzero (the callers handle the rest)
+double rsqrt_estimate(double val) {
+    s64 integral = static_cast<s64>(std::bit_cast<u64>(val));
+    s64 mantissa = integral & ((1LL << 52) - 1);
+    const s64 sign = integral & static_cast<s64>(1ULL << 63);
+    s64 exponent = integral & (0x7FFLL << 52);
+    if (exponent == 0) { // normalise a denormal
+        do {
+            exponent -= 1LL << 52;
+            mantissa <<= 1;
+        } while ((mantissa & (1LL << 52)) == 0);
+        mantissa &= (1LL << 52) - 1;
+        exponent += 1LL << 52;
+    }
+    const s64 exponent_lsb = exponent & (1LL << 52);
+    exponent = ((0x3FFLL << 52) - ((exponent - (0x3FELL << 52)) / 2)) & (0x7FFLL << 52);
+    integral = sign | exponent;
+    const int i = static_cast<int>((exponent_lsb | mantissa) >> 37);
+    const BaseAndDec& e = kRsqrteTable[i / 2048];
+    integral |= static_cast<s64>(e.base + e.dec * (i % 2048)) << 26;
+    return std::bit_cast<double>(static_cast<u64>(integral));
+}
+
+// finite, nonzero (zero, infinity and NaN are handled by the caller)
+double reciprocal_estimate(double val) {
+    s64 integral = static_cast<s64>(std::bit_cast<u64>(val));
+    const s64 mantissa = integral & ((1LL << 52) - 1);
+    const s64 sign = integral & static_cast<s64>(1ULL << 63);
+    s64 exponent = integral & (0x7FFLL << 52);
+    if (exponent < (895LL << 52)) return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), val);
+    if (exponent >= (1149LL << 52)) return std::copysign(0.0, val);
+    exponent = (0x7FDLL << 52) - exponent;
+    const int i = static_cast<int>(mantissa >> 37);
+    const BaseAndDec& e = kFresTable[i / 1024];
+    integral = sign | exponent;
+    integral |= static_cast<s64>(e.base - (e.dec * (i % 1024) + 1) / 2) << 29;
+    return std::bit_cast<double>(static_cast<u64>(integral));
+}
+
 } // namespace
 
 u32 classify(u64 bits, bool single) noexcept {
@@ -73,6 +136,17 @@ u32 classify(u64 bits, bool single) noexcept {
     const bool denormal = single ? std::fabs(to_double(bits)) < 0x1p-126 : (bits & kExpMask) == 0U;
     if (denormal) return neg ? CLASS_NEG_DENORM : CLASS_POS_DENORM;
     return neg ? CLASS_NEG_NORM : CLASS_POS_NORM;
+}
+
+Result flush_non_ieee(const Result& r, bool single) {
+    if (!r.tiny || is_nan(r.bits) || is_inf(r.bits)) return r;
+    Result f = r;
+    f.bits = r.bits & kSignBit;
+    f.exceptions |= UX | XX;
+    f.fi = true;
+    f.fr = false;
+    f.fprf = classify(f.bits, single);
+    return f;
 }
 
 Result arith(Op op, u64 a, u64 b, u64 c, bool single, unsigned rn) {
@@ -130,18 +204,17 @@ Result arith(Op op, u64 a, u64 b, u64 c, bool single, unsigned rn) {
         return special(kExpMask | (b & kSignBit), ZX, single);
 
     if (op == Op::RsqrtEstimate) {
-        // Estimate. Architecturally the result only needs 1/32 relative
-        // accuracy; this returns the correctly rounded 1/sqrt in double, which
-        // is NOT bit-identical to Gekko's hardware estimate table (see README).
+        // Gekko's estimate table (as Dolphin's Common::ApproximateReciprocalSquareRoot,
+        // checked by Dolphin's hardware test cputest/reciprocal); ps_rsqrte rounds it to single.
         if (bi) return special(0, 0, single);
-        double est = 1.0 / std::sqrt(to_double(b));
-        if (single) est = static_cast<double>(static_cast<float>(est)); // ps_rsqrte: single result
+        double est = rsqrt_estimate(to_double(b));
+        if (single) est = static_cast<double>(static_cast<float>(est));
         return special(from_double(est), 0, single);
     }
     if (op == Op::ReciprocalEstimate) {
-        // Architecturally an estimate (1/4096 accuracy); correctly rounded 1/B
-        // in single precision is returned (not Gekko's hardware table).
-        return arith(Op::Div, 0x3FF0000000000000ULL, b, 0, true, rn);
+        // Gekko's estimate table (Dolphin's Common::ApproximateReciprocal): a single value,
+        // no overflow or underflow (tiny inputs give the largest float, huge ones 0).
+        return special(from_double(reciprocal_estimate(to_double(b))), 0, true);
     }
 
     const double fa = to_double(a), fb = to_double(b), fc = to_double(c);

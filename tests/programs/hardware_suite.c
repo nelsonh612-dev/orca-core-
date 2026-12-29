@@ -58,7 +58,9 @@ int program_main(void) {
     for (uint32_t i = 0; i < 16; ++i) REG32(0xCC008000u) = 0xF0000000u | i;
     orca_emit(REG32(0xC0100000u));
     orca_emit(REG32(0xC010003Cu));
-    orca_emit(REG32(0xCC003014u)); /* wrapped back to base */
+    orca_emit(REG32(0xCC003014u)); /* back at the base, exactly full: no wrap flag yet */
+    for (uint32_t i = 0; i < 8; ++i) REG32(0xCC008000u) = 0xE0000000u | i;
+    orca_emit(REG32(0xCC003014u)); /* a burst over the base: wrapped */
 
     /* 4. PI interrupt mask register round trip */
     REG32(0xCC003004u) = 0x00000100u;

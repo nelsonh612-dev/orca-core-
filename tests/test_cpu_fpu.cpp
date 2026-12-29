@@ -425,8 +425,9 @@ TEST_CASE(paired_single_estimates) {
     m.s().fpr[1].ps0 = sgl(4.0f); m.s().fpr[1].ps1 = sgl(0.25f);
     m.code(0x1000, {A::ps_res(2, 1), A::ps_rsqrte(3, 1)});
     CHECK(m.cpu->run(2) == StepResult::Executed);
-    CHECK_EQ(m.s().fpr[2].ps0, sgl(0.25f)); CHECK_EQ(m.s().fpr[2].ps1, sgl(4.0f));
-    CHECK_EQ(m.s().fpr[3].ps0, sgl(0.5f)); CHECK_EQ(m.s().fpr[3].ps1, sgl(2.0f));
+    // Gekko's estimate tables (Dolphin's hardware tests cputest/pairedmove and reciprocal)
+    CHECK_EQ(m.s().fpr[2].ps0, 0x3FCFFF0000000000ULL); CHECK_EQ(m.s().fpr[2].ps1, 0x400FFF0000000000ULL);
+    CHECK_EQ(m.s().fpr[3].ps0, 0x3FDFFE8000000000ULL); CHECK_EQ(m.s().fpr[3].ps1, 0x3FFFFE8000000000ULL);
 }
 
 // ------------------------------------------------------------ quantized load/store
@@ -693,3 +694,29 @@ TEST_CASE(end_to_end_fp_vs_exact_reference) {
 }
 
 TEST_MAIN("cpu_fpu")
+
+// FPSCR[NI] = 1: results tiny before rounding are flushed to a zero of their sign,
+// even when rounding would give the smallest normal (Dolphin's hardware tests
+// cputest/frsp subtests 7-13 and cputest/ni subtests 8-10 give these vectors).
+TEST_CASE(non_ieee_mode_flushes_tiny_results) {
+    FpMachine m;
+    m.s().fpscr = F::NI | 2U; // NI, round toward +inf
+    m.s().fpr[2].ps0 = 0x380FFFFFE0000001ULL;
+    CHECK(m.exec(A::frsp(1, 2)) == StepResult::Executed);
+    CHECK_EQ(m.s().fpr[1].ps0, 0ULL);
+    FpMachine n;
+    n.s().fpscr = F::NI;
+    n.s().fpr[2].ps0 = 0xB80FFFFFFFFFFFFFULL;
+    CHECK(n.exec(A::frsp(1, 2)) == StepResult::Executed);
+    CHECK_EQ(n.s().fpr[1].ps0, 0x8000000000000000ULL);
+    CHECK((n.s().fpscr & (F::UX | F::XX)) == (F::UX | F::XX));
+    FpMachine p; // smallest normal * (1 - ulp)
+    p.s().fpscr = F::NI;
+    p.s().fpr[2].ps0 = 0x0010000000000000ULL; p.s().fpr[3].ps0 = 0x3FEFFFFFFFFFFFFFULL;
+    CHECK(p.exec(A::fmul(1, 2, 3)) == StepResult::Executed);
+    CHECK_EQ(p.s().fpr[1].ps0, 0ULL);
+    FpMachine q; // the same without NI: rounds to the smallest normal
+    q.s().fpr[2].ps0 = 0x0010000000000000ULL; q.s().fpr[3].ps0 = 0x3FEFFFFFFFFFFFFFULL;
+    CHECK(q.exec(A::fmul(1, 2, 3)) == StepResult::Executed);
+    CHECK_EQ(q.s().fpr[1].ps0, 0x0010000000000000ULL);
+}

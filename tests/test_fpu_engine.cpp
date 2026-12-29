@@ -307,13 +307,21 @@ TEST_CASE(divide_by_zero_and_estimates) {
     CHECK_EQ(r.exceptions, F::ZX);
     r = F::arith(F::Op::Div, 0x7FF0000000000000ULL, 0, 0, false, 0); // inf/0: exact, no ZX
     CHECK_EQ(r.exceptions, 0U);
+    // Gekko's tables (Dolphin's hardware test cputest/reciprocal): 1/4 -> 0.24999237..., 1/sqrt(4) -> 0.49998474...
     r = F::arith(F::Op::ReciprocalEstimate, 0, four, 0, true, 0);
-    CHECK_EQ(r.bits, dbits(0.25));
+    CHECK_EQ(r.bits, 0x3FCFFF0000000000ULL);
     r = F::arith(F::Op::ReciprocalEstimate, 0, nzero, 0, true, 0);
     CHECK_EQ(r.bits, 0xFFF0000000000000ULL);
     CHECK_EQ(r.exceptions, F::ZX);
     r = F::arith(F::Op::RsqrtEstimate, 0, four, 0, false, 0);
-    CHECK_EQ(r.bits, dbits(0.5));
+    CHECK_EQ(r.bits, 0x3FDFFE8000000000ULL);
+    // vectors from the hardware tests: frsqrte of a denormal (bits 1 << 32), fres 1, ps_rsqrte 0.5
+    r = F::arith(F::Op::RsqrtEstimate, 0, 1ULL << 32, 0, false, 0);
+    CHECK_EQ(r.bits, 6953556175392604160ULL);
+    r = F::arith(F::Op::ReciprocalEstimate, 0, dbits(1.0), 0, true, 0);
+    CHECK_EQ(r.bits, 0x3FEFFF0000000000ULL);
+    r = F::arith(F::Op::RsqrtEstimate, 0, dbits(0.5), 0, true, 0);
+    CHECK_EQ(r.bits, 0x3FF69FA000000000ULL);
     r = F::arith(F::Op::RsqrtEstimate, 0, 0x7FF0000000000000ULL, 0, false, 0);
     CHECK_EQ(r.bits, 0U);
 }

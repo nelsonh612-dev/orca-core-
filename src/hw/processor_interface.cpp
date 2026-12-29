@@ -72,7 +72,7 @@ bool ProcessorInterface::mmio_write(u32 offset, unsigned size, u64 value) {
     case 0x04: mask_ = v; update_line(); return true;
     case 0x0C: fifo_base_ = v & addr_mask(); return true;
     case 0x10: fifo_end_ = v & addr_mask(); return true;
-    case 0x14: fifo_wp_ = v & (addr_mask() | pi::FIFO_WRAP); return true;
+    case 0x14: fifo_wp_ = v & (addr_mask() | pi::FIFO_WRAP); wrap_pending_ = false; return true;
     case 0x18:
         if ((v & 1U) != 0U && fifo_reset_) fifo_reset_();
         return true;
@@ -97,9 +97,14 @@ bool ProcessorInterface::write_fifo_burst(const std::array<u8, 32>& burst) {
     // (Dolphin GPFifo::UpdateGatherPipe). Wrapping one burst early made libogc's
     // GX_EndDispList report its display lists as overflowed (devkitPro's neheGX
     // lesson12 exited at once).
-    u32 next = addr + 32U;
+    // The wrap flag: set once a burst is written at the base after the pointer came
+    // back there, not by the return itself. A FIFO filled exactly to its end is not
+    // overflowed (libogc's GX_EndDispList reads the flag as "the list overflowed";
+    // neheGX lesson12 fills its 896-byte lists exactly). Dolphin has no flag at all.
     u32 wrap = fifo_wp_ & pi::FIFO_WRAP;
-    if (addr == fifo_end_ || next > fifo_end_) { next = fifo_base_; wrap = pi::FIFO_WRAP; }
+    if (wrap_pending_) { wrap = pi::FIFO_WRAP; wrap_pending_ = false; }
+    u32 next = addr + 32U;
+    if (addr == fifo_end_ || next > fifo_end_) { next = fifo_base_; wrap_pending_ = true; }
     fifo_wp_ = next | wrap;
     if (burst_listener_) burst_listener_(addr);
     return true;
