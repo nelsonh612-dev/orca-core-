@@ -235,7 +235,9 @@ private:
     // false once the GpuCopies that encoded a pending range is replaced
     std::shared_ptr<bool> gpu_copies_alive_ = std::make_shared<bool>(true);
     u64 gpu_xfb_copies_{0}, gpu_texture_copies_{0}, cpu_fallback_copies_{0};
-    struct GpuXfbRecord { u32 dest{0}, stride{0}, width{0}, lines{0}, handle{0}; u64 epoch{0}; };
+    // landing: its read-back is in RAM, and the CPU thread has yet to stamp those
+    // writes and restamp the record (two hops): its own writes, not a change
+    struct GpuXfbRecord { u32 dest{0}, stride{0}, width{0}, lines{0}, handle{0}; u64 epoch{0}; bool landing{false}; };
     std::array<GpuXfbRecord, 8> gpu_xfbs_{};
     std::size_t gpu_xfb_next_{0};
     std::string last_fallback_;

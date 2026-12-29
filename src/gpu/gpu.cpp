@@ -17,7 +17,7 @@ void Gpu::run_on_gpu(const std::function<void()>& fn) {
 
 void Gpu::restamp(u32 handle, u64 epoch) {
     for (auto& r : gpu_xfbs_)
-        if (r.handle == handle) r.epoch = epoch;
+        if (r.handle == handle) { r.epoch = epoch; r.landing = false; }
     if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch);
 }
 
@@ -114,7 +114,12 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
                 (void)bus_.dma_write(addr, std::span<const u8>(bytes).subspan(static_cast<std::size_t>(y) * stride, row));
             }
             // the CPU thread stamps these writes (posted by the bus); then the copy's
-            // records take that epoch, so that the copy is still recognised on the GPU
+            // records take that epoch, so that the copy is still recognised on the GPU.
+            // Until then the record is "landing": a field shown in between is still
+            // this copy (before, about half the fields of a 60 fps game fell back to
+            // decoding RAM on the CPU here)
+            for (auto& r : gpu_xfbs_)
+                if (r.handle == handle) r.landing = true;
             gt->to_cpu([this, gt, handle] {
                 const u64 e = bus_.write_epoch();
                 gt->post([this, handle, e] { restamp(handle, e); });
@@ -253,7 +258,7 @@ Gpu::GpuField Gpu::gpu_field(u32 address, u32 width, u32 height, u32 stride) con
         const u32 first = off / r.stride, step = stride / r.stride;
         if (first + static_cast<u64>(step) * (height - 1U) >= r.lines) { miss(3); continue; }
         const u64 span = static_cast<u64>(r.lines - 1U) * r.stride + r.width * 2U;
-        if (!bus_.unchanged_since(r.dest, static_cast<u32>(span), r.epoch)) { miss(4); continue; }
+        if (!r.landing && !bus_.unchanged_since(r.dest, static_cast<u32>(span), r.epoch)) { miss(4); continue; }
         f.valid = true;
         f.handle = r.handle;
         f.first_line = first;
