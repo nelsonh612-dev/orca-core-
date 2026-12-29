@@ -5,6 +5,7 @@
 #include "orca/ios/net_kd.hpp"
 #include "orca/ios/net_kd_time.hpp"
 #include "orca/ios/sdio.hpp"
+#include "orca/ios/usb_v5.hpp"
 #include "orca/ios/stm.hpp"
 #include "orca/ios/es.hpp"
 #include "orca/ios/fs_device.hpp"
@@ -429,6 +430,41 @@ TEST_CASE(wiiconnect24_clock_without_network) {
     r.ticks(600);
     CHECK(r.kernel.stopped());
     CHECK(r.kernel.stop_reason().find("misc.bin") != std::string::npos);
+}
+
+TEST_CASE(usb_v5_with_no_devices) {
+    Rig r;
+    r.set(PPC_IRQMASK, IRQ_IPC_BROADWAY);
+    r.set(PPCCTRL, CTRL_IY1 | CTRL_IY2);
+    r.kernel.set_version(58);
+    r.kernel.add_device(std::make_unique<ios::UsbV5NoDevices>("/dev/usb/ven"));
+    r.put_string(0x2000, "/dev/usb/ven");
+    r.block(0x1000, 1, 0, {0x2000, 0});
+    const s32 fd = r.call(0x1000);
+    CHECK(fd >= 0);
+    const auto ioctl = [&](u32 number, u32 in, u32 in_size, u32 out, u32 out_size) {
+        r.block(0x1000, 6, static_cast<u32>(fd), {number, in, in_size, out, out_size});
+        return r.call(0x1000);
+    };
+    CHECK_EQ(ioctl(0, 0, 0, 0x3000, 0x20), 0);        // GETVERSION
+    CHECK_EQ(r.mem32(0x3000), 0x00050001U);
+    CHECK_EQ(ioctl(0, 0, 0, 0x3000, 4), -4);          // wrong output size
+    CHECK_EQ(ioctl(1, 0, 0, 0x3200, 0x180), 0);       // first GETDEVICECHANGE: no devices
+    CHECK_EQ(ioctl(6, 0, 0, 0, 0), 0);                // ATTACHFINISH
+    // the next GETDEVICECHANGE waits (no device arrives) until SHUTDOWN
+    r.block(0x1100, 6, static_cast<u32>(fd), {1, 0, 0, 0x3200, 0x180});
+    r.send(0x1100);
+    CHECK(r.service(2000) == std::optional<u32>(0U));
+    CHECK(!r.service(100000).has_value());
+    r.block(0x1000, 6, static_cast<u32>(fd), {2, 0, 0, 0, 0});
+    r.send(0x1000);
+    std::vector<u32> replies;
+    for (int i = 0; i < 4; ++i) if (auto a = r.service(100000); a && *a != 0U) replies.push_back(*a);
+    CHECK(replies.size() == 2U);
+    CHECK_EQ(static_cast<s32>(r.mem32(0x1104)), 0);
+    CHECK_EQ(static_cast<s32>(r.mem32(0x1004)), 0);
+    CHECK_EQ(ioctl(3, 0x3400, 0x20, 0x3500, 0xC0), -4); // a device's parameters: no device
+    CHECK(!r.kernel.stopped());
 }
 
 TEST_CASE(sd_slot_is_empty) {

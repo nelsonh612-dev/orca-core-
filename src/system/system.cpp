@@ -88,6 +88,9 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
         stm_hook_ = hook.get();
         ios_->add_device(std::make_unique<ios::StmImmediate>(*hook));
         ios_->add_device(std::make_unique<ios::SdioSlot0>()); // empty SD slot
+        // USB v5 (IOS58 and later; IOS answers IPC_ENOENT where it has none): no devices
+        ios_->add_device(std::make_unique<ios::UsbV5NoDevices>("/dev/usb/ven"));
+        ios_->add_device(std::make_unique<ios::UsbV5NoDevices>("/dev/usb/hid"));
         ios_->add_device(std::make_unique<ios::NetKdRequest>()); // WiiConnect24 without network
         ios_->add_device(std::make_unique<ios::NetKdTime>([this] {
             // console date: RTC counter + SRAM counter bias (offset 0x0C), seconds since 2000

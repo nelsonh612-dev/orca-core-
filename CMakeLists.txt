@@ -67,6 +67,7 @@ add_library(orca_core
     src/ios/kernel.cpp
     src/ios/stm.cpp
     src/ios/sdio.cpp
+    src/ios/usb_v5.cpp
     src/ios/net_kd.cpp
     src/ios/net_kd_time.cpp
     src/ios/es.cpp
