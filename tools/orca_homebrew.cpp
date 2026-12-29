@@ -10,7 +10,8 @@
 // A debug port at physical 0x0E000000 (uncached 0xCE000000) takes the program's
 // output: +0 a word (printed), +4 exit (stops the run), +8 one character.
 //
-// Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--interpreter] [--dsp-lle] file
+// Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--interpreter] [--precise] [--dsp-lle] file
+// --precise: the JIT without the APK's speed options (exact FPSCR flags; hardware tests).
 // The DSP is high-level (HLE) as in the APK unless --dsp-lle.
 // Prints one report; exit code 0 = ran and matched, 1 = a check failed, 2 = usage/load.
 #include "orca/gpu/gles/backend.hpp"
@@ -127,13 +128,14 @@ struct RunOut {
 
 gpu::gles::HeadlessContext* g_ctx = nullptr;
 bool g_dsp_hle = true;
+bool g_precise = false; // the JIT without the APK's speed options (fast FP, overshoot, fastmem)
 std::string g_nand; // Wii: a NAND as a new console's (created once per run of the tool)
 
 bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double seconds, const std::string& mode, RunOut& o, std::string& error) {
     system::SystemConfig cfg;
     cfg.console = wii ? system::Console::Wii : system::Console::GameCube;
     cfg.use_jit = use_jit;
-    cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = use_jit; // as the APK
+    cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = use_jit && !g_precise; // as the APK, unless --precise
     cfg.dsp_hle = g_dsp_hle;
     if (wii) cfg.nand_root = g_nand;                                          // as the APK (no DSP ROM dumps here)
     system::System sys(cfg);
@@ -321,6 +323,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--wii") == 0) wii = true;
         else if (std::strcmp(argv[i], "--interpreter") == 0) interpreter = true;
         else if (std::strcmp(argv[i], "--dsp-lle") == 0) g_dsp_hle = false;
+        else if (std::strcmp(argv[i], "--precise") == 0) g_precise = true;
         else if (std::strncmp(argv[i], "--seconds=", 10) == 0) seconds = std::atof(argv[i] + 10);
         else if (std::strncmp(argv[i], "--modes=", 8) == 0) modes = argv[i] + 8;
         else if (std::strncmp(argv[i], "--out=", 6) == 0) out_dir = argv[i] + 6;
@@ -349,7 +352,7 @@ int main(int argc, char** argv) {
         }
     }
     std::string name = path.substr(path.find_last_of('/') + 1);
-    std::printf("== %s (%s, %s, %.1f emulated s)\n", name.c_str(), wii ? "Wii" : "GameCube", use_jit ? "JIT" : "interpreter", seconds);
+    std::printf("== %s (%s, %s, %.1f emulated s)\n", name.c_str(), wii ? "Wii" : "GameCube", use_jit ? (g_precise ? "JIT, precise" : "JIT as the APK") : "interpreter", seconds);
 
     gpu::gles::HeadlessContext ctx;
     std::string e;

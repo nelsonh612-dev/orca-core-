@@ -19,11 +19,14 @@ for console in gc wii; do
         if echo "$name" | grep -Eq "$skip"; then echo "| $name | $console | skipped | needs other hardware |" >> "$sum"; continue; fi
         flags=""; s=$seconds; modes="sw,gles,apk"
         [ "$console" = wii ] && flags="--wii"
-        case "$name" in hwtest_*) s=120; modes="sw,gles" ;; esac
+        # Dolphin's hardware tests: exact results, so the JIT without the speed options
+        case "$name" in hwtest_*) s=120; modes="sw,gles"; flags="$flags --precise" ;; esac
         log="$rep/$name.txt"
         timeout 1200 "$tool" $flags --seconds="$s" --modes="$modes" --out="$rep/pictures" "$f" > "$log" 2>&1
         code=$?
-        cat "$log"
+        # the whole report is in homebrew-report/; here its first lines and the totals
+        head -n 60 "$log"
+        [ "$(wc -l < "$log")" -gt 60 ] && { echo "   ... ($(wc -l < "$log") lines in all)"; grep -E "tests passed out of|All tests passed|result:" "$log" | tail -n 4; }
         notes=$(grep -E "stop:|gles vs sw|shown vs RAM|tests passed|All tests passed|could not start" "$log" | sed 's/^ *//' | tr '\n' ';' | sed 's/|/\//g' | cut -c1-400)
         if [ $code -eq 0 ]; then ok=$((ok+1)); r=ok; else bad=$((bad+1)); r="FAILED ($code)"; fi
         echo "| $name | $console | $r | $notes |" >> "$sum"
