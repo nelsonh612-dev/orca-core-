@@ -7,6 +7,11 @@ on:
   push:
     branches: [orca-core-0.1]
   workflow_dispatch:
+    inputs:
+      only:
+        description: "regular expression: run just the programs it matches (empty: all)"
+        required: false
+        default: ""
 
 concurrency:
   group: orca-core-0.1-homebrew-${{ github.ref }}
@@ -54,6 +59,7 @@ jobs:
       - name: Run
         env:
           EGL_PLATFORM: surfaceless
+          ONLY: ${{ github.event.inputs.only }}
         run: |
           cat homebrew-out/sources.txt
           bash tests/homebrew/run_homebrew.sh ./build/orca_homebrew homebrew-out 4

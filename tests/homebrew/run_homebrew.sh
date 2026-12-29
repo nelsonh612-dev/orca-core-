@@ -16,6 +16,8 @@ for console in gc wii; do
     for f in "$dir/$console"/*; do
         [ -f "$f" ] || continue
         name=$(basename "$f")
+        # ONLY (a regular expression): just those programs (a quicker run while debugging one)
+        if [ -n "${ONLY:-}" ] && ! echo "$name" | grep -Eq "$ONLY"; then continue; fi
         if echo "$name" | grep -Eq "$skip"; then echo "| $name | $console | skipped | needs other hardware (romfont: the IPL ROM, a dump of the console) |" >> "$sum"; continue; fi
         flags=""; s=$seconds; modes="sw,gles,apk"
         [ "$console" = wii ] && flags="--wii"

@@ -905,7 +905,10 @@ Cpu::Outcome Cpu::write_spr(unsigned n, u32 v) {
     case spr::L2CR: s.l2cr = v; return Outcome::done();
     case spr::ICTC: s.ictc = v; return Outcome::done();
     case spr::THRM1: case spr::THRM2: case spr::THRM3: s.thrm[n - spr::THRM1] = v; return Outcome::done();
-    case spr::WPAR: s.wpar = v; return Outcome::done();
+    case spr::WPAR:
+        s.wpar = v;
+        if (wpar_handler_) wpar_handler_(v);
+        return Outcome::done();
     case spr::DMAU: s.dmau = v; return Outcome::done();
     case spr::DMAL: return locked_cache_dma(v);
     case spr::MMCR0: s.mmcr0 = v; return Outcome::done();

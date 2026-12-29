@@ -42,6 +42,7 @@ System::System(SystemConfig config) : config_(config), clocks_(clocks_for(config
     bus_.map_mmio("EFB", gpu::kEfbPhysicalBase, gpu::kEfbPhysicalSize, *efb_access_);
     pi_->set_burst_listener([this](u32) { cp_->on_gather_burst(); });
     pi_->set_fifo_reset([this] { gather_pipe_->reset(); cp_->reset_fifo(); });
+    cpu_->set_wpar_handler([this](u32) { gather_pipe_->reset(); });
     di_ = std::make_unique<hw::DiscInterface>(bus_, scheduler_, *pi_);
     pi_->set_drive_reset([this] { di_->reset_drive(true); });
     di_->set_ticks_per_second(clocks_.cpu_hz); // Dolphin's drive timing

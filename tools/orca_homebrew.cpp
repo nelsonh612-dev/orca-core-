@@ -22,6 +22,9 @@
 #include "orca/memory/bus.hpp"
 #include "orca/jit/code_buffer.hpp"
 #include "orca/ppc/jit.hpp"
+#include "orca/hw/command_processor.hpp"
+#include "orca/hw/pixel_engine.hpp"
+#include "orca/hw/processor_interface.hpp"
 #include "orca/system/system.hpp"
 #include "orca/ios/kernel.hpp"
 #include "orca/ios/nand_setup.hpp"
@@ -277,6 +280,20 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
         for (std::size_t k = 0; k < top.size() && k < 4 && len < 440; ++k)
             len += std::snprintf(b + len, sizeof b - static_cast<std::size_t>(len), " %08X (%u)", top[k].second, top[k].first);
         o.where = b;
+        {
+            // the FIFO at the end (a program waiting for the GPU: what the CP had left)
+            const hw::CommandProcessor& cp = sys.command_processor();
+            const hw::ProcessorInterface& pi = sys.pi();
+            char f[320];
+            std::snprintf(f, sizeof f,
+                          "\n        FIFO at the end: CP base=%08X end=%08X wp=%08X rp=%08X distance=%u ctrl=%04X, %llu blocks run%s%s; "
+                          "PI base=%08X end=%08X wp=%08X causes=%08X mask=%08X; PE token %04X",
+                          cp.base(), cp.end(), cp.write_pointer(), cp.read_pointer(), cp.distance(), cp.ctrl(),
+                          static_cast<unsigned long long>(cp.blocks_run()), cp.stopped() ? ", stopped: " : "",
+                          cp.stopped() ? cp.stop_reason().c_str() : "", pi.fifo_base(), pi.fifo_end(), pi.fifo_write_pointer(),
+                          pi.causes(), pi.mask(), sys.pixel_engine().token());
+            o.where += f;
+        }
         if (ios::Kernel* k = sys.ios()) {
             o.where += "\n        IOS: " + std::to_string(k->requests_executed()) + " requests; " + k->activity();
             const std::string h = k->history();

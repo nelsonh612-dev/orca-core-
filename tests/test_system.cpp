@@ -411,3 +411,18 @@ TEST_CASE(cpu_reads_and_writes_the_efb) {
         CHECK_EQ(s.gpr[7], 0xABCDEFU);
     }
 }
+
+// mtspr WPAR drops the bytes waiting in the write-gather pipe (Dolphin
+// ResetGatherPipe; libogc's __GX_ResetWriteGatherPipe before a display list).
+TEST_CASE(wpar_write_resets_the_gather_pipe) {
+    system::System sys({});
+    auto& s = sys.cpu().state();
+    CHECK(sys.gather_pipe().mmio_write(0, 4, 0x12345678U));
+    CHECK(sys.gather_pipe().mmio_write(0, 1, 0x9AU));
+    CHECK_EQ(sys.gather_pipe().pending_bytes(), 5U);
+    code(sys, 0x3000, {A::mtspr(spr::WPAR, 5), A::b(0)});
+    s.pc = 0x3000; s.gpr[5] = 0x0C008000U;
+    sys.run(2);
+    CHECK_EQ(s.wpar, 0x0C008000U);
+    CHECK_EQ(sys.gather_pipe().pending_bytes(), 0U);
+}

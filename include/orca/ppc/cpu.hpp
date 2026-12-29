@@ -87,6 +87,10 @@ public:
     // Called with the physical 32-byte block address when icbi executes.
     using IcacheInvalidateHandler = std::function<void(u32 physical_block)>;
     void set_icache_invalidate_handler(IcacheInvalidateHandler h) { icbi_handler_ = std::move(h); }
+    // mtspr WPAR: the write-gather pipe's pending bytes are dropped (Dolphin
+    // ResetGatherPipe; libogc's __GX_ResetWriteGatherPipe, GX_BeginDispList)
+    using WparHandler = std::function<void(u32 value)>;
+    void set_wpar_handler(WparHandler h) { wpar_handler_ = std::move(h); }
 
     // Locked L1 data cache (HID2[LCE]): 32-byte lines indexed by physical address.
     static constexpr std::size_t kLockedCacheLines = 512; // 16 KiB
@@ -184,6 +188,7 @@ private:
     u64 retired_{0};
     std::size_t observer_id_{0};
     IcacheInvalidateHandler icbi_handler_;
+    WparHandler wpar_handler_;
     // line address -> its 32 bytes, which live in a 4 KiB store per physical page
     // (kept until the Cpu goes away, so the JIT's translation cache can point into a
     // page whose 128 lines are all locked)
