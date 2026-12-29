@@ -434,6 +434,9 @@ bool System::boot_wii_homebrew(std::span<const u8> file, std::string& error) {
     const auto values = ios::ios_memory_values(kIos);
     if (!values) { error = "boot_wii_homebrew: IOS58 is not in the table"; return false; }
     ios_->set_version(kIos);
+    // no title is started: Broadway's requests carry uid 0, gid 0 (Dolphin's kernel
+    // keeps those for a DOL/ELF; uid 0 is root for the file system)
+    ios_->set_ppc_credentials(0, 0);
     if (!ios::write_ios_memory_values(bus_, *values)) { error = "boot_wii_homebrew: cannot write low memory"; return false; }
     (void)bus_.write32(0x20, 0x0D15EA5EU);          // boot magic
     (void)bus_.write32(0x24, 1U);                   // version

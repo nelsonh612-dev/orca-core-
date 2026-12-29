@@ -268,8 +268,8 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
         for (const auto& [pc, n] : pcs) top.emplace_back(n, pc);
         std::sort(top.rbegin(), top.rend());
         char b[520];
-        int len = std::snprintf(b, sizeof b, "CPU at the end: pc=%08X lr=%08X msr=%08X srr0=%08X srr1=%08X dar=%08X dsisr=%08X; slices ended near:",
-                                st.pc, st.lr, st.msr, st.srr0, st.srr1, st.dar, st.dsisr);
+        int len = std::snprintf(b, sizeof b, "CPU at the end: pc=%08X lr=%08X msr=%08X; last exception %03X: srr0=%08X srr1=%08X dar=%08X dsisr=%08X; slices ended near:",
+                                st.pc, st.lr, st.msr, static_cast<unsigned>(sys.cpu().last_exception()), st.srr0, st.srr1, st.dar, st.dsisr);
         for (std::size_t k = 0; k < top.size() && k < 4 && len < 440; ++k)
             len += std::snprintf(b + len, sizeof b - static_cast<std::size_t>(len), " %08X (%u)", top[k].second, top[k].first);
         o.where = b;
