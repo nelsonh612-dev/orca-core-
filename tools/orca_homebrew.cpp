@@ -10,7 +10,8 @@
 // A debug port at physical 0x0E000000 (uncached 0xCE000000) takes the program's
 // output: +0 a word (printed), +4 exit (stops the run), +8 one character.
 //
-// Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--interpreter] file
+// Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--interpreter] [--dsp-lle] file
+// The DSP is high-level (HLE) as in the APK unless --dsp-lle.
 // Prints one report; exit code 0 = ran and matched, 1 = a check failed, 2 = usage/load.
 #include "orca/gpu/gles/backend.hpp"
 #include "orca/gpu/gpu.hpp"
@@ -120,12 +121,14 @@ struct RunOut {
 };
 
 gpu::gles::HeadlessContext* g_ctx = nullptr;
+bool g_dsp_hle = true;
 
 bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double seconds, const std::string& mode, RunOut& o, std::string& error) {
     system::SystemConfig cfg;
     cfg.console = wii ? system::Console::Wii : system::Console::GameCube;
     cfg.use_jit = use_jit;
     cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = use_jit; // as the APK
+    cfg.dsp_hle = g_dsp_hle;                                          // as the APK (no DSP ROM dumps here)
     system::System sys(cfg);
     DebugPort port;
     port.cpu = &sys.cpu();
@@ -290,6 +293,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--wii") == 0) wii = true;
         else if (std::strcmp(argv[i], "--interpreter") == 0) interpreter = true;
+        else if (std::strcmp(argv[i], "--dsp-lle") == 0) g_dsp_hle = false;
         else if (std::strncmp(argv[i], "--seconds=", 10) == 0) seconds = std::atof(argv[i] + 10);
         else if (std::strncmp(argv[i], "--modes=", 8) == 0) modes = argv[i] + 8;
         else if (std::strncmp(argv[i], "--out=", 6) == 0) out_dir = argv[i] + 6;
