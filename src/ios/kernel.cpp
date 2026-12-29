@@ -242,7 +242,9 @@ Result Kernel::dispatch(const Request& r) {
                                     path + "\": this IOS has the device, Orca does not emulate it yet");
             return Result::reply(err::kNotFound, kNoDeviceTicks);
         }
-        if (d == nullptr) return Result::stop("IOS open of \"" + path + "\": not an absolute path");
+        if (d == nullptr)
+            return Result::stop("IOS open of \"" + path + "\": " +
+                                (path.rfind('/', 0) == 0 ? "no NAND file system (/dev/fs) is set up" : "not an absolute path"));
         u32 fd = 0;
         while (fd < kMaxFds && fds_[fd] != nullptr) ++fd;
         if (fd == kMaxFds) return Result::reply(err::kMaxFds, kNoFreeFdTicks);

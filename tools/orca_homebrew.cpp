@@ -21,6 +21,7 @@
 #include "orca/ppc/jit.hpp"
 #include "orca/system/system.hpp"
 #include "orca/ios/kernel.hpp"
+#include "orca/ios/nand_setup.hpp"
 #include "orca/video/xfb.hpp"
 
 #include <map>
@@ -126,13 +127,15 @@ struct RunOut {
 
 gpu::gles::HeadlessContext* g_ctx = nullptr;
 bool g_dsp_hle = true;
+std::string g_nand; // Wii: a NAND as a new console's (created once per run of the tool)
 
 bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double seconds, const std::string& mode, RunOut& o, std::string& error) {
     system::SystemConfig cfg;
     cfg.console = wii ? system::Console::Wii : system::Console::GameCube;
     cfg.use_jit = use_jit;
     cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = use_jit; // as the APK
-    cfg.dsp_hle = g_dsp_hle;                                          // as the APK (no DSP ROM dumps here)
+    cfg.dsp_hle = g_dsp_hle;
+    if (wii) cfg.nand_root = g_nand;                                          // as the APK (no DSP ROM dumps here)
     system::System sys(cfg);
     DebugPort port;
     port.cpu = &sys.cpu();
@@ -264,9 +267,10 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
         std::vector<std::pair<unsigned, u32>> top;
         for (const auto& [pc, n] : pcs) top.emplace_back(n, pc);
         std::sort(top.rbegin(), top.rend());
-        char b[400];
-        int len = std::snprintf(b, sizeof b, "CPU at the end: pc=%08X lr=%08X msr=%08X; slices ended near:", st.pc, st.lr, st.msr);
-        for (std::size_t k = 0; k < top.size() && k < 4 && len < 330; ++k)
+        char b[520];
+        int len = std::snprintf(b, sizeof b, "CPU at the end: pc=%08X lr=%08X msr=%08X srr0=%08X srr1=%08X dar=%08X dsisr=%08X; slices ended near:",
+                                st.pc, st.lr, st.msr, st.srr0, st.srr1, st.dar, st.dsisr);
+        for (std::size_t k = 0; k < top.size() && k < 4 && len < 440; ++k)
             len += std::snprintf(b + len, sizeof b - static_cast<std::size_t>(len), " %08X (%u)", top[k].second, top[k].first);
         o.where = b;
         if (ios::Kernel* k = sys.ios()) {
@@ -330,6 +334,20 @@ int main(int argc, char** argv) {
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (file.empty()) { std::fprintf(stderr, "cannot read %s\n", path.c_str()); return 2; }
     const bool use_jit = !interpreter && jit::host_can_execute();
+    if (wii) {
+        // a NAND as a new console leaves it (system menu settings, SYSCONF), as Wii
+        // homebrew finds on a console; created fresh in a temporary folder
+        char tmpl[] = "/tmp/orca_homebrew_nand_XXXXXX";
+        const char* d = mkdtemp(tmpl);
+        if (d == nullptr) { std::fprintf(stderr, "cannot create a temporary NAND folder\n"); return 2; }
+        g_nand = d;
+        ios::NandFs nand(g_nand);
+        std::string nerr;
+        if (!nand.load(nerr) || !ios::create_nand(nand, ios::NandSetup{}, nerr)) {
+            std::fprintf(stderr, "NAND setup failed: %s\n", nerr.c_str());
+            return 2;
+        }
+    }
     std::string name = path.substr(path.find_last_of('/') + 1);
     std::printf("== %s (%s, %s, %.1f emulated s)\n", name.c_str(), wii ? "Wii" : "GameCube", use_jit ? "JIT" : "interpreter", seconds);
 
