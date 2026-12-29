@@ -20,7 +20,10 @@
 #include "orca/jit/code_buffer.hpp"
 #include "orca/ppc/jit.hpp"
 #include "orca/system/system.hpp"
+#include "orca/ios/kernel.hpp"
 #include "orca/video/xfb.hpp"
+
+#include <map>
 
 #include <GLES3/gl32.h>
 
@@ -118,6 +121,7 @@ struct RunOut {
     std::vector<std::string> warnings;
     std::string jit;
     std::string copies;
+    std::string where;          // the CPU at the end and where it spent its time
 };
 
 gpu::gles::HeadlessContext* g_ctx = nullptr;
@@ -213,6 +217,7 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
     const auto t0 = std::chrono::steady_clock::now();
     u64 cycles = 0;
     ppc::StepResult stop = ppc::StepResult::Executed;
+    std::map<u32, unsigned> pcs; // where each slice ended (16-byte lines)
     while (cycles < total) {
         const auto r = sys.run(slice);
         cycles += r.cycles;
@@ -230,6 +235,7 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
             (void)decode_ram(sys, f, p);
             o.pics.push_back(std::move(p));
         }
+        ++pcs[sys.cpu().state().pc & ~0xFU];
         if (r.device_stop) { o.stop = "device stop: " + r.device_error; o.crashed = true; break; }
         if (stop != ppc::StepResult::Executed) break;
         if (r.cycles == 0U) break;
@@ -251,6 +257,23 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
             std::snprintf(b, sizeof b, " (%s, pc=%08X ins=%08X addr=%08X)", ls.reason.c_str(), ls.pc, ls.instruction, ls.address);
             o.stop += b;
             o.crashed = true;
+        }
+    }
+    {
+        const auto& st = sys.cpu().state();
+        std::vector<std::pair<unsigned, u32>> top;
+        for (const auto& [pc, n] : pcs) top.emplace_back(n, pc);
+        std::sort(top.rbegin(), top.rend());
+        char b[400];
+        int len = std::snprintf(b, sizeof b, "CPU at the end: pc=%08X lr=%08X msr=%08X; slices ended near:", st.pc, st.lr, st.msr);
+        for (std::size_t k = 0; k < top.size() && k < 4 && len < 330; ++k)
+            len += std::snprintf(b + len, sizeof b - static_cast<std::size_t>(len), " %08X (%u)", top[k].second, top[k].first);
+        o.where = b;
+        if (ios::Kernel* k = sys.ios()) {
+            o.where += "\n        IOS: " + std::to_string(k->requests_executed()) + " requests; " + k->activity();
+            const std::string h = k->history();
+            if (!h.empty()) o.where += "\n        IOS last requests: " + h;
+            if (k->stopped()) o.where += "\n        IOS stopped: " + k->stop_reason();
         }
     }
     o.text = port.text;
@@ -344,6 +367,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(o.audio_frames), static_cast<double>(o.audio_frames) / 48000.0,
                     static_cast<unsigned long long>(o.dma_underruns), static_cast<unsigned long long>(o.stream_underruns));
         if (!o.jit.empty()) std::printf("        %s\n", o.jit.c_str());
+        if (std::string(mode) == "sw" || modes.find("sw") == std::string::npos) std::printf("        %s\n", o.where.c_str());
         if (!o.copies.empty()) std::printf("        %s\n", o.copies.c_str());
         for (std::size_t k = 0; k < o.warnings.size() && k < 5; ++k) std::printf("        warning: %s\n", o.warnings[k].c_str());
         if (o.crashed) failed = true;

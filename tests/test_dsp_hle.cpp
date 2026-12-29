@@ -400,3 +400,76 @@ TEST_CASE(axwii_wii_remote_speaker_and_unknown_layout) {
 }
 
 TEST_MAIN("dsp_hle")
+
+// libogc's mixers (homebrew), ported from Dolphin's HLE
+namespace {
+struct LibogcRig {
+    FakeHost host;
+    hle::Dsp dsp{host, false};
+    explicit LibogcRig(u32 hash) {
+        dsp.reset(false);
+        dsp.set_halted(false);
+        (void)read_mail();
+        dsp.switch_to(hash);
+    }
+    u32 read_mail() { const u32 hi = dsp.cpu_mailbox_high(); return hi << 16 | dsp.cpu_mailbox_low(); }
+    void send(u32 m) { dsp.cpu_write_high(static_cast<u16>(m >> 16)); dsp.cpu_write_low(static_cast<u16>(m)); }
+};
+} // namespace
+
+TEST_CASE(asnd_2024_mixes_a_mono16_voice_from_main_memory) {
+    LibogcRig r(0x5DBF8BF1U);
+    CHECK_EQ(r.read_mail(), hle::kMailInit);
+    // voice at 0x1000, 64 mono 16-bit samples of 0x1000 at 0x2000, 48 kHz, volume 256
+    constexpr u32 v = 0x1000, smp = 0x2000, out = 0x8000;
+    for (u32 i = 0; i < 64; ++i) r.host.w16(smp + 2 * i, 0x1000);
+    r.host.w32(v + 0, out);
+    r.host.w32(v + 4, 0);                        // no delay
+    r.host.w32(v + 8, (2U << 16) | 1U);          // step 2 bytes, mono 16-bit
+    r.host.w32(v + 12, smp);
+    r.host.w32(v + 16, smp + 128);
+    r.host.w32(v + 20, 48000);
+    r.host.w16(v + 32, 256); r.host.w16(v + 34, 256);
+    r.send(0x00000123U);                         // voice data next
+    r.send(v);
+    r.send(0x00000111U);                         // input samples
+    CHECK(!r.dsp.failed());
+    CHECK_EQ(r.read_mail(), hle::kMailSync);
+    r.send(0x00000666U);                         // send samples
+    CHECK_EQ(r.read_mail(), hle::kMailSync);
+    // after the first output sample (the previous one, 0), the voice's samples: 0x1000 * 256 >> 8
+    CHECK_EQ(r.host.r16(out + 0), 0U);
+    CHECK_EQ(r.host.r16(out + 4), 0x1000U);
+    CHECK_EQ(r.host.r16(out + 6), 0x1000U);
+    // 64 samples played, then no second buffer: silent and the voice stopped there
+    CHECK_EQ(r.host.r16(out + 4U * 100U), 0U);
+    CHECK_EQ(static_cast<u32>(r.host.r32s(v + 12)), 0U);
+    r.send(0x00000999U);                         // terminate
+    CHECK_EQ(r.read_mail(), hle::kMailDone);
+}
+
+TEST_CASE(aesnd_2023_mixes_a_voice_through_the_accelerator) {
+    LibogcRig r(0x002E5E41U);
+    CHECK_EQ(r.read_mail(), hle::kMailInit);
+    // a PCM16 voice in ARAM bytes 0x100.. (word addresses for the accelerator)
+    for (u32 i = 0; i < 256; ++i) { r.host.aram_[0x100 + 2 * i] = 0x08; r.host.aram_[0x101 + 2 * i] = 0x00; }
+    constexpr u32 pb = 0x3000, out = 0x9000;
+    r.host.w32(pb + 0, out);
+    r.host.w32(pb + 4, 0x100 / 2);               // buf_start
+    r.host.w32(pb + 8, 0x100 / 2 + 255);         // buf_end
+    r.host.w32(pb + 12, 0x100 / 2);              // buf_curr
+    r.host.w16(pb + 22, 0x0001); r.host.w16(pb + 24, 0x0000); // freq 1.0 (16.16)
+    r.host.w16(pb + 32, 256); r.host.w16(pb + 34, 256);
+    r.host.w32(pb + 40, 0x40000000U | 2U);       // running, mono 16-bit
+    r.send(0xFACE0080U);                         // PB address next
+    r.send(pb);
+    r.send(0xFACE0010U);                         // first voice
+    CHECK(!r.dsp.failed());
+    CHECK_EQ(r.read_mail(), hle::kMailSync);
+    r.send(0xFACE0100U);                         // send samples
+    CHECK_EQ(r.read_mail(), hle::kMailSync);
+    CHECK_EQ(r.host.r16(out + 4), 0x0800U);      // the second output sample: 0x0800 * 256 >> 8
+    CHECK((static_cast<u32>(r.host.r32s(pb + 40)) & 0x00100000U) != 0U); // VOICE_FINISHED
+    r.send(0xFACEDEADU);
+    CHECK_EQ(r.read_mail(), hle::kMailDone);
+}

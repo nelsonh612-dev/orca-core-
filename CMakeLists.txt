@@ -56,6 +56,7 @@ add_library(orca_core
     src/dsp/hle_ax.cpp
     src/dsp/hle_ax_common.cpp
     src/dsp/hle_axwii.cpp
+    src/dsp/hle_libogc.cpp
     src/hw/audio_interface.cpp
     src/hw/disc_interface.cpp
     src/hw/dsp_interface.cpp

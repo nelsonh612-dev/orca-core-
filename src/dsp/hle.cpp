@@ -171,9 +171,11 @@ void Dsp::warn(std::string w) {
 
 std::unique_ptr<Ucode> make_ax_ucode(Dsp& dsp, u32 hash);    // hle_ax.cpp (nullptr if not AX)
 std::unique_ptr<Ucode> make_axwii_ucode(Dsp& dsp, u32 hash); // hle_axwii.cpp
+std::unique_ptr<Ucode> make_libogc_ucode(Dsp& dsp, u32 hash); // hle_libogc.cpp (homebrew)
 
 std::unique_ptr<Ucode> make_ucode(Dsp& dsp, u32 hash) {
     if (auto u = make_ax_ucode(dsp, hash)) return u;
+    if (auto u = make_libogc_ucode(dsp, hash)) return u;
     return make_axwii_ucode(dsp, hash);
 }
 
