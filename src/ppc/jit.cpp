@@ -2272,6 +2272,13 @@ bool Jit::Compiler::fp_native(u32 ins, u32 pc, u32 i) {
         e.fcmp(1, 1);
         e.mov_imm(false, T1, 0x80000000U);
         e.csel(false, T0, T1, T0, Cond::VS);
+        // a zero result from a negative operand (-0, -0.4) sets bit 32 (hardware
+        // tests; Dolphin's interpreter does the same)
+        e.ldr(8, T1, kState, fpr_off(fb, 0));
+        e.lsr_imm(true, T1, T1, 63);
+        e.cmp_imm(false, T0, 0);
+        e.csel(true, T1, T1, ZR, Cond::EQ);
+        e.orr(true, T0, T0, T1, Shift::LSL, 32);
         e.mov_imm(true, T2, 0xFFF8000000000000ULL);
         e.orr(true, T0, T2, T0);
         e.str(8, T0, kState, fpr_off(fd, 0));

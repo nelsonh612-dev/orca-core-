@@ -279,7 +279,9 @@ Cpu::Outcome Cpu::op_fp63(u32 ins) {
         bool write = false;
         o = fp_status(r.exceptions, r.fr, r.fi, 0, false, false, write);
         if (!o.ok()) return o;
-        if (write) D.ps0 = kUndefinedHigh | r.value;
+        // the high word: 0xFFF80000, and bit 32 set for a zero result from a negative
+        // operand (-0, -0.4; Dolphin's hardware tests, cputest/fctiw and fctiwz)
+        if (write) D.ps0 = kUndefinedHigh | r.value | (r.value == 0U && (B.ps0 & F::kSignBit) != 0U ? 0x100000000ULL : 0U);
         break;
     }
     case 40: D.ps0 = B.ps0 ^ F::kSignBit; break;   // fneg
