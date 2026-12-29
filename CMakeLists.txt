@@ -311,13 +311,13 @@ if(ORCA_BUILD_TESTS)
         add_custom_command(OUTPUT ${ODIR}/runtime.o COMMAND ${ORCA_PPC_CLANG} ${PPC_FLAGS} -c ${PDIR}/runtime.c -o ${ODIR}/runtime.o
                            DEPENDS ${PDIR}/runtime.c)
         set(PPC_OUTPUTS)
-        foreach(prog integer_suite float_suite hardware_suite dvd_suite wii_dvd_suite av_suite exi_suite aram_suite dsp_suite gpu_suite gpu_draw game_bench)
+        foreach(prog integer_suite float_suite hardware_suite dvd_suite wii_dvd_suite av_suite exi_suite aram_suite dsp_suite gpu_suite gpu_draw game_bench game_bench_wii)
             add_custom_command(
                 OUTPUT ${ODIR}/${prog}.elf ${ODIR}/${prog}.dol
                 COMMAND ${ORCA_PPC_CLANG} ${PPC_FLAGS} -c ${PDIR}/${prog}.c -o ${ODIR}/${prog}.o
                 COMMAND ${ORCA_PPC_LLD} -T ${PDIR}/link.ld ${ODIR}/crt0.o ${ODIR}/runtime.o ${ODIR}/${prog}.o -o ${ODIR}/${prog}.elf
                 COMMAND orca_elf2dol ${ODIR}/${prog}.elf ${ODIR}/${prog}.dol
-                DEPENDS ${PDIR}/${prog}.c ${PDIR}/common.h ${PDIR}/link.ld ${ODIR}/crt0.o ${ODIR}/runtime.o orca_elf2dol
+                DEPENDS ${PDIR}/${prog}.c ${PDIR}/game_bench.c ${PDIR}/common.h ${PDIR}/link.ld ${ODIR}/crt0.o ${ODIR}/runtime.o orca_elf2dol
                 COMMENT "Building PowerPC test program ${prog}")
             list(APPEND PPC_OUTPUTS ${ODIR}/${prog}.elf ${ODIR}/${prog}.dol)
         endforeach()

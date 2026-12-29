@@ -9,6 +9,7 @@
 #include "orca/video/xfb.hpp"
 #include "test_framework.hpp"
 #include "test_port.hpp"
+#include "game_bench.hpp"
 
 #include <chrono>
 #include <thread>
@@ -1665,15 +1666,19 @@ TEST_CASE(gles_gpu_draw_program) {
     }
 }
 
-TEST_CASE(gles_game_bench_program) {
+// the software XFBs and log of the GameCube program: the Wii program (same work,
+// data and textures in MEM2) must give the same pictures and state
+static std::vector<u8> g_bench_gc_xfb;
+static std::vector<u32> g_bench_gc_log;
+
+static void game_bench_on(const test::bench::Program& prog) {
     // the game-like program (tests/programs/game_bench.c) on the whole System: each
     // frame draws, copies an EFB corner to a texture and draws with it right away,
     // then copies the frame to one of two XFBs. Software reference vs GLES with CPU
     // copies, GPU copies, and GPU copies with texture copies kept on the GPU only
     // (as the APK runs): both XFBs must be the same bytes (a stale or missing
     // texture, or a display copy not in RAM, would show here)
-    std::ifstream in(ORCA_PROGRAMS_DIR "/game_bench.dol", std::ios::binary);
-    const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::vector<u8> file = test::bench::read_program(ORCA_PROGRAMS_DIR, prog.file);
     CHECK(!file.empty());
     const char* names[5] = {"software", "GLES, CPU copies", "GLES, GPU copies", "GLES, texture copies on the GPU only",
                             "GLES on a GPU thread as the APK runs it"};
@@ -1684,7 +1689,9 @@ TEST_CASE(gles_game_bench_program) {
     std::vector<std::vector<u8>> shown;
     unsigned from_gpu = 0, from_ram = 0;
     for (int side = 0; side < 5; ++side) {
-        system::System sys({});
+        system::SystemConfig cfg;
+        cfg.console = prog.console;
+        system::System sys(cfg);
         test::TestPort port;
         port.cpu = &sys.cpu();
         sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
@@ -1692,14 +1699,17 @@ TEST_CASE(gles_game_bench_program) {
         if (side >= 1) {
             std::string e;
             if (side >= 3) gles::Backend::set_default_copies_to_ram(false); // read by init
-            CHECK(be.init(e));
+            CHECK(g_ctx->make_current()); // a GPU thread of an earlier run may have released it
+            const bool inited = be.init(e);
+            if (!inited) std::printf("    GLES init: %s (GL error %04X)\n", e.c_str(), static_cast<unsigned>(glGetError()));
+            CHECK(inited);
             gles::Backend::set_default_copies_to_ram(true);
             CHECK_EQ(be.copies_to_ram(), side < 3);
             sys.gpu().set_backend(&be, [&be](sw::Efb& f, const sw::EfbRect& r, bool c, bool d) { be.download(f, r, c, d); }, [&be](const sw::Efb& f, const sw::EfbRect& r) { be.upload(f, r); });
             if (side >= 2) sys.gpu().set_gpu_copies(gles::gpu_copies(be));
         }
         std::string err;
-        CHECK(sys.load_executable(file, err));
+        CHECK(test::bench::load(sys, file, err));
         // as the APK: the GPU and the context on a second thread; each field shown there
         // (from the GPU copy when it is valid, else decoded from RAM); the CPU at most one
         // frame ahead of what was shown
@@ -1743,49 +1753,34 @@ TEST_CASE(gles_game_bench_program) {
             ++done;
             shown_cv.notify_all();
         };
-        // every frame shown: the XFB the VI was just pointed at, read when the change is seen
-        const auto t0 = std::chrono::steady_clock::now();
-        u64 cycles = 0;
-        u32 shown_addr = 0;
-        ppc::StepResult stop = ppc::StepResult::Executed;
-        while (cycles < 3000000000ULL) {
-            const auto r = sys.run(1000000ULL);
-            cycles += r.cycles;
-            stop = r.stop;
-            const u32 a = sys.vi().xfb_field(false).address;
-            if (a != shown_addr && a != 0U) {
-                shown_addr = a;
-                if (side == 4) {
-                    const hw::XfbField f = sys.vi().xfb_field(false);
-                    const u64 n = ++posted;
-                    sys.gpu_thread()->post([&present, f] { present(f); });
-                    std::unique_lock<std::mutex> lock(shown_mutex);
-                    shown_cv.wait(lock, [&] { return done + 1U >= n; });
-                } else {
-                    std::vector<u8> f(1280U * 480U);
-                    CHECK(sys.bus().dma_read(a & 0x03FFFFFFU, f) == mem::BusStatus::Ok);
-                    frames[side].push_back(std::move(f));
-                }
+        // every frame shown: at the program's end-of-frame mark (0xF0000000 | frame, after
+        // it pointed the VI at the new XFB), the XFB the VI shows
+        port.on_emit = [&](u32 v) {
+            if ((v & 0xFFFF0000U) != 0xF0000000U) return;
+            if (side == 4) {
+                const hw::XfbField f = sys.vi().xfb_field(false);
+                const u64 n = ++posted;
+                sys.gpu_thread()->post([&present, f] { present(f); });
+                std::unique_lock<std::mutex> lock(shown_mutex);
+                shown_cv.wait(lock, [&] { return done + 1U >= n; }); // at most one frame ahead, as the APK
+            } else {
+                std::vector<u8> f(1280U * 480U);
+                CHECK(sys.bus().dma_read(sys.vi().xfb_field(false).address & 0x03FFFFFFU, f) == mem::BusStatus::Ok);
+                frames[side].push_back(std::move(f));
             }
-            if (stop != ppc::StepResult::Executed) break;
-        }
-        if (side == 4) {
-            sys.gpu_thread()->wait_idle();
-            sys.gpu_thread()->call([&] {
-                if (fbo != 0U) { glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &fbo_tex); }
-            });
-            sys.stop_gpu_thread();
-            CHECK(g_ctx->make_current());
-        }
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = sys.run(4000000000ULL);
+        const ppc::StepResult stop = r.stop;
+        port.on_emit = nullptr;
         const auto t1 = std::chrono::steady_clock::now();
-        struct { u64 cycles; } r{cycles};
         CHECK(stop == ppc::StepResult::Halted);
         logs[side] = port.log;
         xfb[side].resize(2U * 1280U * 480U);
         CHECK(sys.bus().dma_read(0x00400000, std::span<u8>(xfb[side]).first(1280U * 480U)) == mem::BusStatus::Ok);
         CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(xfb[side]).last(1280U * 480U)) == mem::BusStatus::Ok);
-        std::printf("    game_bench %-38s %u frames, %.0f ms host for %.3f emulated s", names[side], port.log.size() >= 3U && port.log.back() == 0x600DU ? port.log[port.log.size() - 3U] : 0U,
-                    std::chrono::duration<double, std::milli>(t1 - t0).count(), static_cast<double>(r.cycles) / 486000000.0);
+        std::printf("    game_bench %-8s %-38s %u frames, %.0f ms host for %.3f emulated s", prog.name, names[side], test::bench::frames_done(port.log),
+                    std::chrono::duration<double, std::milli>(t1 - t0).count(), static_cast<double>(r.cycles) / static_cast<double>(system::clocks_for(prog.console).cpu_hz));
         if (side >= 1) std::printf(", %llu draws, %llu textures from copies", static_cast<unsigned long long>(be.draws()),
                                    static_cast<unsigned long long>(be.textures_from_copies()));
         std::printf("\n");
@@ -1799,14 +1794,25 @@ TEST_CASE(gles_game_bench_program) {
         }
         if (side >= 1) sys.gpu().set_backend(nullptr, nullptr, nullptr);
     }
-    CHECK(logs[0].size() >= 3U && logs[0].back() == 0x600DU);
+    CHECK_EQ(test::bench::frames_done(logs[0]), test::bench::kFrames);
+    if (prog.console == system::Console::GameCube) {
+        g_bench_gc_xfb = xfb[0];
+        g_bench_gc_log = logs[0];
+        // the GameCube program marks its ARAM DMA (the Wii has no ARAM)
+        std::erase(g_bench_gc_log, 0xE0000000U);
+    } else if (!g_bench_gc_xfb.empty()) {
+        std::printf("    game_bench Wii software vs GameCube software: log %s, XFB %s\n", logs[0] == g_bench_gc_log ? "same" : "DIFFERENT",
+                    xfb[0] == g_bench_gc_xfb ? "same" : "DIFFERENT");
+        CHECK(logs[0] == g_bench_gc_log);
+        CHECK(xfb[0] == g_bench_gc_xfb);
+    }
     for (int side = 1; side < 5; ++side) {
         CHECK(logs[side] == logs[0]);
         unsigned diffs = 0;
         std::size_t first = 0;
         for (std::size_t i = 0; i < xfb[0].size(); ++i)
             if (xfb[0][i] != xfb[side][i]) { if (diffs++ == 0U) first = i; }
-        std::printf("    game_bench XFB bytes that differ (%s): %u of %zu", names[side], diffs, xfb[0].size());
+        std::printf("    game_bench %s XFB bytes that differ (%s): %u of %zu", prog.name, names[side], diffs, xfb[0].size());
         if (diffs != 0U) {
             const std::size_t f = first % (1280U * 480U);
             std::printf(", first in XFB %zu at (%zu, %zu)", first / (1280U * 480U), (f % 1280U) / 2U, f / 1280U);
@@ -1829,7 +1835,7 @@ TEST_CASE(gles_game_bench_program) {
                                     (first / 4U) % 640U, first / 2560U);
                 }
             }
-            std::printf("    game_bench frames shown that differ (%s): %u of %zu (%u from GPU copies, %u from RAM)\n", names[side], bad,
+            std::printf("    game_bench %s frames shown that differ (%s): %u of %zu (%u from GPU copies, %u from RAM)\n", prog.name, names[side], bad,
                         shown.size(), from_gpu, from_ram);
             CHECK_EQ(bad, 0U);
             continue;
@@ -1844,9 +1850,13 @@ TEST_CASE(gles_game_bench_program) {
                     std::printf("    frame %zu differs (%s): %u bytes, first at (%zu, %zu)\n", k, names[side], n, (first % 1280U) / 2U, first / 1280U);
                 }
             }
-        std::printf("    game_bench frames shown that differ (%s): %u of %zu\n", names[side], bad, frames[0].size());
+        std::printf("    game_bench %s frames shown that differ (%s): %u of %zu\n", prog.name, names[side], bad, frames[0].size());
         CHECK_EQ(bad, 0U);
     }
+}
+
+TEST_CASE(gles_game_bench_program) {
+    for (const auto& prog : test::bench::kPrograms) game_bench_on(prog);
 }
 #endif
 

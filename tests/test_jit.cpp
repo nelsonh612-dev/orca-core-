@@ -9,6 +9,7 @@
 #include "orca/ppc/fpu.hpp"
 #include "orca/system/system.hpp"
 #include "test_port.hpp"
+#include "game_bench.hpp"
 #include <iterator>
 #include <span>
 
@@ -2343,75 +2344,72 @@ TEST_CASE(jit_profile_samples_name_the_guest_instruction) {
 }
 
 #ifdef ORCA_PROGRAMS_DIR
-// A game-like program (tests/programs/game_bench.c: object physics, a script
-// interpreter, FIFO drawing, an EFB texture copy drawn right away, XFB copies,
-// VI waits) on the whole System: interpreter, JIT, and JIT as the APK runs it
-// (overshoot, fast FP, fastmem). Same results (frame count, state checksum,
-// both XFBs), and the host time per emulated second of each, printed for CI.
+// The game-like program (tests/programs/game_bench.c: object physics, a script
+// interpreter, FIFO drawing, EFB texture copies drawn right away, the copies' RAM
+// reused, XFB copies) on the whole System, as a GameCube and as a Wii program (data,
+// textures and copies in MEM2): interpreter, JIT, and JIT as the APK runs it
+// (overshoot, fast FP, fastmem). Same results (progress marks, frame count, state
+// checksum, both XFBs), and the host time per emulated second of each, printed for CI.
 TEST_CASE(jit_game_bench_program) {
     if (!jit::host_can_execute()) return;
-    std::ifstream in(ORCA_PROGRAMS_DIR "/game_bench.dol", std::ios::binary);
-    const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    CHECK(!file.empty());
-    struct Out { std::vector<u32> log; std::vector<u8> xfb; double ms{0}; };
-    Out out[3];
-    const char* names[3] = {"interpreter", "JIT", "JIT as the APK"};
-    for (int mode = 0; mode < 3; ++mode) {
-        system::SystemConfig cfg;
-        cfg.use_jit = mode >= 1;
-        cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = mode == 2;
-        system::System sys(cfg);
-        test::TestPort port;
-        port.cpu = &sys.cpu();
-        sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
-        std::string err;
-        CHECK(sys.load_executable(file, err));
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto r = sys.run(3000000000ULL);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (r.stop != ppc::StepResult::Halted) {
-            const auto& st = sys.cpu().state();
-            std::printf("    %s did not finish: %s (%s) pc=%08X lr=%08X, last progress mark %08X\n", names[mode], ppc::to_string(r.stop),
-                        sys.cpu().last_stop().reason.c_str(), st.pc, st.lr, port.log.empty() ? 0U : port.log.back());
-            for (unsigned g = 0; g < 32; g += 8)
-                std::printf("      r%-2u %08X %08X %08X %08X %08X %08X %08X %08X\n", g, st.gpr[g], st.gpr[g + 1], st.gpr[g + 2], st.gpr[g + 3],
-                            st.gpr[g + 4], st.gpr[g + 5], st.gpr[g + 6], st.gpr[g + 7]);
-            std::printf("      cr %08X ctr %08X msr %08X\n", st.cr, st.ctr, st.msr);
-            std::array<u8, 4> w{};
-            for (u32 a = st.pc - 16U; a < st.pc + 16U; a += 4U)
-                if (sys.bus().dma_read(a & 0x01FFFFFFU, w) == mem::BusStatus::Ok)
-                    std::printf("      %08X: %02X%02X%02X%02X\n", a, w[0], w[1], w[2], w[3]);
+    for (const auto& prog : test::bench::kPrograms) {
+        const std::vector<u8> file = test::bench::read_program(ORCA_PROGRAMS_DIR, prog.file);
+        CHECK(!file.empty());
+        struct Out { std::vector<u32> log; std::vector<u8> xfb; };
+        Out out[3];
+        const char* names[3] = {"interpreter", "JIT", "JIT as the APK"};
+        for (int mode = 0; mode < 3; ++mode) {
+            system::SystemConfig cfg;
+            cfg.console = prog.console;
+            cfg.use_jit = mode >= 1;
+            cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = mode == 2;
+            system::System sys(cfg);
+            test::TestPort port;
+            port.cpu = &sys.cpu();
+            sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
+            std::string err;
+            CHECK(test::bench::load(sys, file, err));
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r = sys.run(4000000000ULL);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (r.stop != ppc::StepResult::Halted) {
+                const auto& st = sys.cpu().state();
+                std::printf("    %s %s did not finish: %s pc=%08X lr=%08X, last progress mark %08X\n", prog.name, names[mode],
+                            ppc::to_string(r.stop), st.pc, st.lr, port.log.empty() ? 0U : port.log.back());
+                for (unsigned g = 0; g < 32; g += 8)
+                    std::printf("      r%-2u %08X %08X %08X %08X %08X %08X %08X %08X\n", g, st.gpr[g], st.gpr[g + 1], st.gpr[g + 2],
+                                st.gpr[g + 3], st.gpr[g + 4], st.gpr[g + 5], st.gpr[g + 6], st.gpr[g + 7]);
+            }
+            CHECK(r.stop == ppc::StepResult::Halted);
+            Out& o = out[mode];
+            o.log = port.log;
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            o.xfb.resize(2U * 1280U * 480U);
+            CHECK(sys.bus().dma_read(0x00400000, std::span<u8>(o.xfb).first(1280U * 480U)) == mem::BusStatus::Ok);
+            CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(o.xfb).last(1280U * 480U)) == mem::BusStatus::Ok);
+            const double emulated_s = static_cast<double>(r.cycles) / static_cast<double>(system::clocks_for(prog.console).cpu_hz);
+            std::printf("    game_bench %-8s %-15s %u frames in %.3f emulated s, %.0f ms host = %.0f ms per emulated s (%.1f M instr/s)\n",
+                        prog.name, names[mode], test::bench::frames_done(o.log), emulated_s, ms, emulated_s > 0 ? ms / emulated_s : 0.0,
+                        static_cast<double>(r.instructions) / (ms * 1000.0));
+            if (const ppc::Jit* j = sys.jit()) {
+                const auto& st = j->stats();
+                const double steps = static_cast<double>(st.block_steps + st.interpreter_steps);
+                std::printf("      blocks %llu, in blocks %.1f %%, helper %.1f %%, interpreted %.1f %%, fallback exits %llu, invalidations %llu, mmio loads %llu, event exits %llu\n",
+                            static_cast<unsigned long long>(st.blocks_compiled), steps > 0 ? 100.0 * static_cast<double>(st.block_steps) / steps : 0.0,
+                            steps > 0 ? 100.0 * static_cast<double>(st.helper_steps) / steps : 0.0,
+                            steps > 0 ? 100.0 * static_cast<double>(st.interpreter_steps) / steps : 0.0,
+                            static_cast<unsigned long long>(st.fallback_exits), static_cast<unsigned long long>(st.invalidations),
+                            static_cast<unsigned long long>(st.mmio_loads), static_cast<unsigned long long>(st.event_exits));
+            }
         }
-        CHECK(r.stop == ppc::StepResult::Halted);
-        Out& o = out[mode];
-        o.log = port.log;
-        o.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        o.xfb.resize(2U * 1280U * 480U);
-        CHECK(sys.bus().dma_read(0x00400000, std::span<u8>(o.xfb).first(1280U * 480U)) == mem::BusStatus::Ok);
-        CHECK(sys.bus().dma_read(0x00500000, std::span<u8>(o.xfb).last(1280U * 480U)) == mem::BusStatus::Ok);
-        const double emulated_s = static_cast<double>(r.cycles) / 486000000.0;
-        std::printf("    game_bench %-15s %u frames in %.3f emulated s, %.0f ms host = %.0f ms per emulated s (%.1f M instr/s)\n",
-                    names[mode], o.log.size() >= 3U && o.log.back() == 0x600DU ? o.log[o.log.size() - 3U] : 0U, emulated_s, o.ms, emulated_s > 0 ? o.ms / emulated_s : 0.0,
-                    static_cast<double>(r.instructions) / (o.ms * 1000.0));
-        if (const ppc::Jit* j = sys.jit()) {
-            const auto& s = j->stats();
-            const double steps = static_cast<double>(s.block_steps + s.interpreter_steps);
-            std::printf("      blocks %llu, in blocks %.1f %%, helper %.1f %%, interpreted %.1f %%, fallback exits %llu, invalidations %llu, mmio loads %llu, event exits %llu\n",
-                        static_cast<unsigned long long>(s.blocks_compiled), steps > 0 ? 100.0 * static_cast<double>(s.block_steps) / steps : 0.0,
-                        steps > 0 ? 100.0 * static_cast<double>(s.helper_steps) / steps : 0.0,
-                        steps > 0 ? 100.0 * static_cast<double>(s.interpreter_steps) / steps : 0.0,
-                        static_cast<unsigned long long>(s.fallback_exits), static_cast<unsigned long long>(s.invalidations),
-                        static_cast<unsigned long long>(s.mmio_loads), static_cast<unsigned long long>(s.event_exits));
+        CHECK_EQ(test::bench::frames_done(out[0].log), test::bench::kFrames);
+        for (int mode = 1; mode < 3; ++mode) {
+            CHECK(out[mode].log == out[0].log);
+            unsigned diffs = 0;
+            for (std::size_t i = 0; i < out[0].xfb.size(); ++i) diffs += out[0].xfb[i] != out[mode].xfb[i] ? 1U : 0U;
+            if (diffs != 0U) std::printf("    %s %s: %u XFB bytes differ from the interpreter\n", prog.name, names[mode], diffs);
+            CHECK_EQ(diffs, 0U);
         }
-    }
-    CHECK(out[0].log.size() >= 3U);
-    if (out[0].log.size() >= 3U) { CHECK_EQ(out[0].log.back(), 0x600DU); CHECK(out[0].log[out[0].log.size() - 3U] >= 1U); }
-    for (int mode = 1; mode < 3; ++mode) {
-        CHECK(out[mode].log == out[0].log);
-        unsigned diffs = 0;
-        for (std::size_t i = 0; i < out[0].xfb.size(); ++i) diffs += out[0].xfb[i] != out[mode].xfb[i] ? 1U : 0U;
-        if (diffs != 0U) std::printf("    %s: %u XFB bytes differ from the interpreter\n", names[mode], diffs);
-        CHECK_EQ(diffs, 0U);
     }
 }
 #endif

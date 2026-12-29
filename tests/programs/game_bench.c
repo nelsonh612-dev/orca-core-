@@ -23,15 +23,27 @@
 #define CAUSE_PE_FINISH 0x400u
 #define XFB0 0x00400000u
 #define XFB1 0x00500000u
+#ifdef ORCA_WII
+/* Wii (game_bench_wii.c): textures, copies and game data in MEM2, as Wii games keep
+ * them; no ARAM, so textures come in by CPU copies flushed from the cache */
+#define TEX_ADDR 0x10600000u
+#define TEX2_ADDR 0x10610000u
+#else
 #define TEX_ADDR 0x00600000u
 #define TEX2_ADDR 0x00610000u
-#define DSP_CSR REG16(0xCC00500Au)
-#ifndef FRAMES
-#define FRAMES 32u
 #endif
+#define DSP_CSR REG16(0xCC00500Au)
+/* frames to run: the word at 0x80002F00 when the harness put one there, else 32 */
+#define FRAMES_WORD (*(volatile uint32_t *)0x80002F00u)
 
 static uint8_t fifo[16384] __attribute__((aligned(32)));
+#ifdef ORCA_WII
+#define pattern ((uint32_t *)0x90200000u) /* MEM2, cached */
+#define PATTERN_BYTES (64u * 64u * 4u)
+#else
 static uint32_t pattern[64 * 64] __attribute__((aligned(32))); /* a 64x64 RGBA8 texture in tile order */
+#define PATTERN_BYTES ((uint32_t)sizeof pattern)
+#endif
 static uint32_t gp_count;
 
 static void cp_reg32(uint32_t off, uint32_t v) {
@@ -49,6 +61,7 @@ static void xff(uint32_t addr, const float *v, uint32_t n) {
     w8(0x10); w32(((n - 1u) << 16) | addr);
     for (uint32_t i = 0; i < n; ++i) wf(v[i]);
 }
+#ifndef ORCA_WII
 static void aram_dma(uint32_t to_main, uint32_t mm, uint32_t ar, uint32_t len) {
     REG16(0xCC005020u) = (uint16_t)(mm >> 16);
     REG16(0xCC005022u) = (uint16_t)mm;
@@ -59,6 +72,7 @@ static void aram_dma(uint32_t to_main, uint32_t mm, uint32_t ar, uint32_t len) {
     while (DSP_CSR & 0x0200u) { }
     DSP_CSR = (uint16_t)(DSP_CSR & (uint16_t)~(0x0002u | 0x0008u | 0x0080u));
 }
+#endif
 static void flush_range(uint32_t a, uint32_t len) {
     for (uint32_t p = a; p < a + len; p += 32u) __asm__ volatile("dcbf 0,%0" ::"r"(p) : "memory");
     __asm__ volatile("sync" ::: "memory");
@@ -67,7 +81,11 @@ static void flush_gp(void) { while (gp_count & 31u) w8(0); }
 
 /* ---- game state ---- */
 struct object { float x, y, vx, vy; int32_t hp; uint32_t state; uint32_t colour; };
+#ifdef ORCA_WII
+#define objs ((struct object *)0x90100000u) /* MEM2, cached */
+#else
 static struct object objs[512];
+#endif
 static uint8_t script[256];
 static int32_t vm_regs[8];
 
@@ -140,6 +158,11 @@ static void texture_state(uint32_t addr, uint32_t fmt) {
 }
 
 int program_main(void) {
+#ifdef ORCA_WII
+    /* MEM2 as the Wii boot leaves it: cached at 0x90000000, uncached at 0xD0000000 */
+    __asm__ volatile("mtspr 541,%0\n mtspr 540,%1\n mtspr 543,%2\n mtspr 542,%3\n isync"
+                     ::"r"(0x10000002u), "r"(0x90001FFFu), "r"(0x1000002Au), "r"(0xD0001FFFu) : "memory");
+#endif
     const uint32_t base = (uint32_t)fifo & 0x03FFFFFFu;
     const uint32_t end = base + sizeof fifo - 32u;
     for (uint32_t a = (uint32_t)fifo; a < (uint32_t)fifo + sizeof fifo; a += 32u) __asm__ volatile("dcbi 0,%0" ::"r"(a));
@@ -169,10 +192,12 @@ int program_main(void) {
     for (uint32_t i = 0; i < 256u; ++i) script[i] = (uint8_t)(i * 37u + 11u);
     /* a texture as a game would load it: staged in ARAM, brought back by DMA later */
     for (uint32_t i = 0; i < 64u * 64u; ++i) pattern[i] = 0xFF00FF00u ^ (i * 0x01030507u);
-    flush_range((uint32_t)pattern, sizeof pattern);
+    flush_range((uint32_t)pattern, PATTERN_BYTES);
+#ifndef ORCA_WII
     DSP_CSR = 0x0004u;
     orca_emit(0xE0000000u); /* progress: before the first DMA */
-    aram_dma(0, (uint32_t)pattern & 0x03FFFFFFu, 0x00100000u, sizeof pattern);
+    aram_dma(0, (uint32_t)pattern & 0x03FFFFFFu, 0x00100000u, PATTERN_BYTES);
+#endif
 
     static const float ident[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     static const float proj[6] = {1.0f / 320.0f, -1.0f, 1.0f / 264.0f, -1.0f, 1.0f, 0.0f};
@@ -196,7 +221,8 @@ int program_main(void) {
     REG16(0xCC002000u) = (uint16_t)((480u << 4) | 6u);
 
     uint32_t frames = 0;
-    for (uint32_t frame = 0; frame < FRAMES; ++frame) {
+    const uint32_t frame_count = FRAMES_WORD != 0u ? FRAMES_WORD : 32u;
+    for (uint32_t frame = 0; frame < frame_count; ++frame) {
         update_objects(frame);
         run_script();
 
@@ -239,7 +265,13 @@ int program_main(void) {
                 volatile uint32_t *t = (volatile uint32_t *)(0xC0000000u | TEX_ADDR);
                 for (uint32_t i = 0; i < 64u * 64u; ++i) t[i] = 0xFFFF0000u ^ (i * frame);
             } else {
-                aram_dma(1, TEX_ADDR, 0x00100000u, sizeof pattern);
+#ifdef ORCA_WII
+                uint32_t *t = (uint32_t *)(0x80000000u | TEX_ADDR); /* cached: written, then flushed */
+                for (uint32_t i = 0; i < 64u * 64u; ++i) t[i] = pattern[i];
+                flush_range((uint32_t)t, PATTERN_BYTES);
+#else
+                aram_dma(1, TEX_ADDR, 0x00100000u, PATTERN_BYTES);
+#endif
             }
         }
         /* draw both right away, scaled up */
@@ -267,10 +299,11 @@ int program_main(void) {
         while ((PI_INTSR & CAUSE_PE_FINISH) == 0 && spins < 10000000u) ++spins;
         PE_CTRL = 0x0002 | 0x0008;
         REG32(0xCC00201Cu) = 0x10000000u | (xfb >> 5);
-        /* wait for the next field: poll the beam until it wraps */
+        /* wait for the next field: poll the beam until it wraps (the VI timing is not
+         * set up here, so a short limit ends it: the frame's cost is the game work) */
         const uint16_t line = VI_VCOUNT;
         spins = 0;
-        while (VI_VCOUNT >= line && spins < 2000000u) ++spins;
+        while (VI_VCOUNT >= line && spins < 20000u) ++spins;
         ++frames;
         orca_emit(0xF0000000u | frame); /* progress: where a run stopped */
     }
