@@ -428,6 +428,29 @@ bool System::boot_wii_disc(std::string& error) {
     return true;
 }
 
+bool System::boot_wii_homebrew(std::span<const u8> file, std::string& error) {
+    if (config_.console != Console::Wii || ios_ == nullptr) { error = "boot_wii_homebrew: not a Wii system"; return false; }
+    constexpr u32 kIos = 58; // the Homebrew Channel runs programs under IOS58
+    const auto values = ios::ios_memory_values(kIos);
+    if (!values) { error = "boot_wii_homebrew: IOS58 is not in the table"; return false; }
+    ios_->set_version(kIos);
+    if (!ios::write_ios_memory_values(bus_, *values)) { error = "boot_wii_homebrew: cannot write low memory"; return false; }
+    (void)bus_.write32(0x20, 0x0D15EA5EU);          // boot magic
+    (void)bus_.write32(0x24, 1U);                   // version
+    (void)bus_.write32(0x2C, 0x00000023U);          // board model: retail
+    (void)bus_.write32(0xF8, 243000000U);           // bus clock
+    (void)bus_.write32(0xFC, static_cast<u32>(clocks_.cpu_hz));
+    (void)bus_.write32(0xCC, 0U);                   // NTSC
+    vi_->preset(false);
+    write_default_exception_handlers();
+    const auto image = loader::parse_executable(file, error);
+    if (!image) return false;
+    if (!loader::load_into(bus_, *image, error)) return false;
+    hle_boot(image->entry);
+    wii_boot_state();
+    return true;
+}
+
 // SYSCONF IPL.E60 (EuRGB60, "60 Hz" for PAL); on when the NAND has no SYSCONF,
 // as on a new console (ios::NandSetup).
 bool System::sysconf_eurgb60() {

@@ -1,0 +1,65 @@
+# Orca Core 0.1 — open-source homebrew (devkitPro's GameCube/Wii examples and Dolphin's
+# hardware tests), built from source here, run on native ARM64 with the JIT: software
+# renderer vs GLES vs the APK's GPU-thread path (tools/orca_homebrew.cpp).
+name: orca-core-0.1 homebrew
+
+on:
+  push:
+    branches: [orca-core-0.1]
+  workflow_dispatch:
+
+concurrency:
+  group: orca-core-0.1-homebrew-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the homebrew (devkitPPC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: devkitpro/devkitppc:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          apt-get update -q || true
+          apt-get install -y -q git python3 cmake ninja-build || true
+      - name: Build
+        run: bash tests/homebrew/build_homebrew.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew
+          path: homebrew-out
+          retention-days: 7
+
+  run:
+    name: Run the homebrew on native ARM64
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build clang lld libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri
+      - name: Build Orca
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DORCA_WERROR=ON
+          ninja -C build orca_homebrew
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew
+          path: homebrew-out
+      - name: Run
+        env:
+          EGL_PLATFORM: surfaceless
+        run: |
+          cat homebrew-out/sources.txt
+          bash tests/homebrew/run_homebrew.sh ./build/orca_homebrew homebrew-out 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: homebrew-report
+          path: homebrew-report
+          retention-days: 7
