@@ -876,7 +876,9 @@ Cpu::Outcome Cpu::write_spr(unsigned n, u32 v) {
     if (n >= spr::GQR0 && n < spr::GQR0 + 8U) { s.gqr[n - spr::GQR0] = v; return Outcome::done(); }
     if (n >= spr::SPRG0 && n <= spr::SPRG3) { s.sprg[n - spr::SPRG0] = v; return Outcome::done(); }
     switch (n) {
-    case spr::XER: s.xer = v & (XER_SO | XER_OV | XER_CA | XER_BYTE_COUNT); return Outcome::done(); // bits 3-24 reserved
+    // SO OV CA, the byte count and bits 16-23 (the lscbx compare byte of the 750): all
+    // kept by Broadway (Dolphin's hardware test cputest/mtspr: -1 reads 0xE000FF7F)
+    case spr::XER: s.xer = v & (XER_SO | XER_OV | XER_CA | 0x0000FF00U | XER_BYTE_COUNT); return Outcome::done();
     case spr::LR: s.lr = v; return Outcome::done();
     case spr::CTR: s.ctr = v; return Outcome::done();
     case spr::DSISR: s.dsisr = v; return Outcome::done();

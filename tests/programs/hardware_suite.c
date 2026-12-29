@@ -53,7 +53,7 @@ int program_main(void) {
 
     /* 3. PI FIFO + gather pipe: 64 bytes written to 0xCC008000 land in RAM */
     REG32(0xCC00300Cu) = 0x00100000u; /* FIFO base */
-    REG32(0xCC003010u) = 0x00100040u; /* FIFO end (64 bytes) */
+    REG32(0xCC003010u) = 0x00100020u; /* FIFO end: its last 32-byte block (64 bytes) */
     REG32(0xCC003014u) = 0x00100000u; /* write pointer */
     for (uint32_t i = 0; i < 16; ++i) REG32(0xCC008000u) = 0xF0000000u | i;
     orca_emit(REG32(0xC0100000u));

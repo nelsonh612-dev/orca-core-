@@ -156,7 +156,8 @@ TEST_CASE(gather_pipe_bursts_into_fifo_and_wraps) {
     hw::GatherPipe gp(pi);
     std::vector<u32> bursts;
     pi.set_burst_listener([&](u32 a) { bursts.push_back(a); });
-    pi.mmio_write(0x0C, 4, 0x1000); pi.mmio_write(0x10, 4, 0x1040); pi.mmio_write(0x14, 4, 0x1000);
+    // END is the FIFO's last 32-byte block: 0x1000 and 0x1020 here
+    pi.mmio_write(0x0C, 4, 0x1000); pi.mmio_write(0x10, 4, 0x1020); pi.mmio_write(0x14, 4, 0x1000);
     for (u32 i = 0; i < 7; ++i) CHECK(gp.mmio_write(0, 4, 0x11111111U * (i + 1)));
     CHECK_EQ(gp.pending_bytes(), 28U);
     CHECK(bursts.empty());
@@ -167,7 +168,7 @@ TEST_CASE(gather_pipe_bursts_into_fifo_and_wraps) {
     bus.read32(0x1000, w); CHECK_EQ(w, 0x11111111U);
     bus.read32(0x101C, w); CHECK_EQ(w, 0x01020304U);
     CHECK_EQ(pi.fifo_write_pointer(), 0x1020U);
-    for (u32 i = 0; i < 7; ++i) gp.mmio_write(0, 4, 0xAAAAAAAAU);  // second burst -> reaches END, wraps
+    for (u32 i = 0; i < 7; ++i) gp.mmio_write(0, 4, 0xAAAAAAAAU);  // second burst, written at END -> wraps
     CHECK_EQ(bursts.size(), 2U);
     bus.read32(0x1020, w); CHECK_EQ(w, 0x05060708U);
     CHECK_EQ(pi.fifo_write_pointer(), 0x1000U | hw::pi::FIFO_WRAP);

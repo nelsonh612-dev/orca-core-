@@ -139,7 +139,7 @@ TEST_CASE(xer_reserved_bits_and_pvr) {
     m.s().gpr[3] = 0xFFFFFFFFU;
     m.code(0x1000, {A::mtspr(spr::XER, 3), A::mfspr(4, spr::XER), A::mfspr(5, spr::PVR)});
     CHECK(m.cpu->run(3) == StepResult::Executed);
-    CHECK_EQ(m.s().gpr[4], 0xE000007FU);
+    CHECK_EQ(m.s().gpr[4], 0xE000FF7FU); // as Broadway (Dolphin hwtest cputest/mtspr)
     CHECK_EQ(m.s().gpr[5], 0xABCD1234U);
     m.s().pc = 0x1000;
     CHECK(m.exec(A::mtspr(spr::PVR, 3)) == StepResult::UnsupportedInstruction);

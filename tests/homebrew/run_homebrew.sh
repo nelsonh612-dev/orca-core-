@@ -11,12 +11,12 @@ echo "| program | console | result | notes |" > "$sum"
 echo "|---|---|---|---|" >> "$sum"
 ok=0; bad=0
 # programs that need a network, a USB Gecko, a keyboard or a debugger to do anything
-skip='network|usbgecko|gdbstub|usbkeyboard|templates'
+skip='network|usbgecko|gdbstub|usbkeyboard|templates|romfont'
 for console in gc wii; do
     for f in "$dir/$console"/*; do
         [ -f "$f" ] || continue
         name=$(basename "$f")
-        if echo "$name" | grep -Eq "$skip"; then echo "| $name | $console | skipped | needs other hardware |" >> "$sum"; continue; fi
+        if echo "$name" | grep -Eq "$skip"; then echo "| $name | $console | skipped | needs other hardware (romfont: the IPL ROM, a dump of the console) |" >> "$sum"; continue; fi
         flags=""; s=$seconds; modes="sw,gles,apk"
         [ "$console" = wii ] && flags="--wii"
         # Dolphin's hardware tests: exact results, so the JIT without the speed options
@@ -26,7 +26,7 @@ for console in gc wii; do
         code=$?
         # the whole report is in homebrew-report/; here its first lines and the totals
         head -n 60 "$log"
-        [ "$(wc -l < "$log")" -gt 60 ] && { echo "   ... ($(wc -l < "$log") lines in all)"; grep -E "tests passed out of|All tests passed|result:" "$log" | tail -n 4; }
+        [ "$(wc -l < "$log")" -gt 60 ] && { echo "   ... ($(wc -l < "$log") lines in all)"; grep -E "program output|tests passed out of|All tests passed|result:" "$log" | tail -n 8; }
         notes=$(grep -E "stop:|gles vs sw|shown vs RAM|tests passed|All tests passed|could not start" "$log" | sed 's/^ *//' | tr '\n' ';' | sed 's/|/\//g' | cut -c1-400)
         if [ $code -eq 0 ]; then ok=$((ok+1)); r=ok; else bad=$((bad+1)); r="FAILED ($code)"; fi
         echo "| $name | $console | $r | $notes |" >> "$sum"

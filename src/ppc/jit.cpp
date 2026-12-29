@@ -1133,7 +1133,7 @@ bool Jit::Compiler::op31(u32 ins, u32 pc, u32 i, bool& ends) {
             e.mov(false, def(rt), T0);
         } else {
             const Reg s = get(rt);
-            if (n == 1U) { e.mov_imm(false, T1, XER_SO | XER_OV | XER_CA | XER_BYTE_COUNT); e.and_(false, T0, s, T1); swrite(kXER, T0); }
+            if (n == 1U) { e.mov_imm(false, T1, XER_SO | XER_OV | XER_CA | 0x0000FF00U | XER_BYTE_COUNT); e.and_(false, T0, s, T1); swrite(kXER, T0); } // as Cpu (bits 16-23 kept)
             else st(s, off);
         }
         return true;

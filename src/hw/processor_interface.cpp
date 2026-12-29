@@ -92,9 +92,14 @@ bool ProcessorInterface::mmio_write(u32 offset, unsigned size, u64 value) {
 bool ProcessorInterface::write_fifo_burst(const std::array<u8, 32>& burst) {
     const u32 addr = fifo_wp_ & addr_mask();
     if (bus_.dma_write(addr, burst) != mem::BusStatus::Ok) return false;
+    // the end address is the last burst written (FIFO_END holds the last 32-byte
+    // block, as the CP's own FIFO end): the pointer wraps after writing there
+    // (Dolphin GPFifo::UpdateGatherPipe). Wrapping one burst early made libogc's
+    // GX_EndDispList report its display lists as overflowed (devkitPro's neheGX
+    // lesson12 exited at once).
     u32 next = addr + 32U;
     u32 wrap = fifo_wp_ & pi::FIFO_WRAP;
-    if (next >= fifo_end_) { next = fifo_base_; wrap = pi::FIFO_WRAP; }
+    if (addr == fifo_end_ || next > fifo_end_) { next = fifo_base_; wrap = pi::FIFO_WRAP; }
     fifo_wp_ = next | wrap;
     if (burst_listener_) burst_listener_(addr);
     return true;

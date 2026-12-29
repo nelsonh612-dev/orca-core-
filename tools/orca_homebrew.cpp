@@ -424,17 +424,20 @@ int main(int argc, char** argv) {
             write_ppm(out_dir + "/" + name + ".gles.ppm", gl.pics[worst_k], gl.width, gl.height);
         }
     }
-    const RunOut& t = have_sw ? sw : gl;
-    if (!t.text.empty()) {
-        std::printf("   program output:\n");
+    const auto print_text = [](const char* title, const std::string& text) {
+        std::printf("   %s:\n", title);
         std::size_t start = 0;
-        while (start < t.text.size()) {
-            std::size_t end = t.text.find('\n', start);
-            if (end == std::string::npos) end = t.text.size();
-            std::printf("     | %s\n", t.text.substr(start, end - start).c_str());
+        while (start < text.size()) {
+            std::size_t end = text.find('\n', start);
+            if (end == std::string::npos) end = text.size();
+            std::printf("     | %s\n", text.substr(start, end - start).c_str());
             start = end + 1;
         }
-    }
+    };
+    const RunOut& t = have_sw ? sw : gl;
+    if (!t.text.empty()) print_text(have_sw ? "program output (software renderer)" : "program output (GLES)", t.text);
+    // a program that reads its pictures back (Dolphin's GX tests) can see a difference
+    if (have_sw && have_gl && gl.text != sw.text) print_text("program output with GLES (differs)", gl.text);
     std::printf("   result: %s\n", failed ? "FAILED" : "ok");
     return failed ? 1 : 0;
 }
