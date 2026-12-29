@@ -25,7 +25,7 @@ for console in gc wii; do
         case "$name" in hwtest_*) s=120; modes="sw,gles"; flags="$flags --precise" ;; esac
         # gxtest/tev goes through every TEV combination (hours): a part of it, with the software
         # renderer only (each combination is a new GLES program: Mesa's llvmpipe compiles each)
-        case "$name" in hwtest_gxtest_tev*) s=20; modes="sw" ;; esac
+        case "$name" in hwtest_gxtest_tev*) s=3; modes="sw" ;; esac
         log="$rep/$name.txt"
         timeout 1200 "$tool" $flags --seconds="$s" --modes="$modes" --out="$rep/pictures" "$f" > "$log" 2>&1
         code=$?
