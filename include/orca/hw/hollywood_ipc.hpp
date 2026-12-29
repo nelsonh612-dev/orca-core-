@@ -101,6 +101,10 @@ public:
     void clear_execute() noexcept { ctrl_ &= ~hollywood::CTRL_X1; }
     void acknowledge();               // Y2
     void reply(u32 address);          // ARMMSG = address, Y1
+    // Broadway's interrupt mask as IOS leaves it after a boot: the IPC interrupt
+    // enabled (Dolphin's WiiIPC::InitState). libogc never writes the mask: it only
+    // sets IY1/IY2 and waits for the interrupt.
+    void enable_ipc_interrupt_as_ios_leaves_it() { mask_ |= hollywood::IRQ_IPC_BROADWAY; update_interrupt(); }
 
     // Disc presence for the slot sensor pin.
     void set_disc_present(std::function<bool()> f) { disc_present_ = std::move(f); }

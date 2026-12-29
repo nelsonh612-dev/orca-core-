@@ -246,8 +246,9 @@ public:
 
     // Boots a Wii homebrew program (DOL/ELF) as the Homebrew Channel leaves things
     // (Dolphin does the same for a DOL/ELF in Wii mode): IOS58 and its low-memory
-    // values, boot magic, clocks, NTSC video mode, the boot BATs plus MEM2 and
-    // HID4[SBE], the default exception handlers; then the program's entry point.
+    // values, boot magic, clocks, NTSC video mode, the IPC interrupt enabled in
+    // Hollywood's mask, the boot BATs plus MEM2 and HID4[SBE], the default exception
+    // handlers; then the program's entry point.
     bool boot_wii_homebrew(std::span<const u8> file, std::string& error);
     ios::DiDevice* di_device() noexcept { return di_dev_; }
     // Wii Bluetooth module and its remotes (one per active remote in the NAND's

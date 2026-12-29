@@ -258,7 +258,15 @@ Gpu::GpuField Gpu::gpu_field(u32 address, u32 width, u32 height, u32 stride) con
         const u32 first = off / r.stride, step = stride / r.stride;
         if (first + static_cast<u64>(step) * (height - 1U) >= r.lines) { miss(3); continue; }
         const u64 span = static_cast<u64>(r.lines - 1U) * r.stride + r.width * 2U;
-        if (!r.landing && !bus_.unchanged_since(r.dest, static_cast<u32>(span), r.epoch)) { miss(4); continue; }
+        // The pages wholly inside the copy: a page it only shares at either end can
+        // hold other data the game writes every frame (libogc puts the XFB next to
+        // its other allocations; devkitPro's neheGX lessons 6-11 then showed half of
+        // their fields from RAM). A game that draws into its XFB with the CPU (a movie)
+        // writes the pages in between too.
+        u32 lo = r.dest, len = static_cast<u32>(span);
+        const u32 inner_lo = (r.dest + 0xFFFU) & ~0xFFFU, inner_hi = static_cast<u32>((r.dest + span) & ~0xFFFULL);
+        if (inner_hi > inner_lo) { lo = inner_lo; len = inner_hi - inner_lo; }
+        if (!r.landing && !bus_.unchanged_since(lo, len, r.epoch)) { miss(4); continue; }
         f.valid = true;
         f.handle = r.handle;
         f.first_line = first;

@@ -996,14 +996,24 @@ Cpu::Outcome Cpu::op_cache_x(u32 ins, unsigned xo, bool& handled) {
     const u32 ea = (ra == 0U ? 0U : state_.gpr[ra]) + state_.gpr[rb];
     handled = true;
     u32 lo = 0, hi = 0, split = 0; u8 wimg = 0;
+    // Cache operations on a direct-store segment (SR[T] = 1) do nothing, as on the
+    // console and in the PEM (Dolphin's MMU likewise: dcbz there is ignored, which
+    // Advance Game Port needs). libogc's start-up leaves SR0-SR15 = 0x80000000, so a
+    // cache call on an address no BAT covers lands here (devkitPro's neheGX lesson12).
+    const auto direct_store = [&] {
+        return (state_.msr & MSR_DR) != 0U &&
+               translate(state_, bus_, ea & ~31U, AccessType::Write, config_.extended_bats).status == TranslateStatus::DirectStore;
+    };
     switch (xo) {
     case 278: case 246: // dcbt / dcbtst: hints, never cause exceptions
         return Outcome::done();
     case 54: case 86: { // dcbst / dcbf: no data cache modelled; memory is always up to date
+        if (direct_store()) return Outcome::done();
         return translate_data(ea & ~31U, 32, false, lo, hi, split, wimg);
     }
     case 470: { // dcbi (supervisor; treated as a store for protection)
         if (problem_state()) return Outcome::privileged();
+        if (direct_store()) return Outcome::done();
         // Without a data-cache model there are no modified lines to discard. An
         // address with no translation (no BAT, no page) is not reported: there is
         // no line to invalidate. Retail games rely on it (DCInvalidateRange over the
@@ -1016,12 +1026,14 @@ Cpu::Outcome Cpu::op_cache_x(u32 ins, unsigned xo, bool& handled) {
         return o;
     }
     case 982: { // icbi
+        if (direct_store()) return Outcome::done();
         Outcome o = translate_data(ea & ~31U, 32, false, lo, hi, split, wimg);
         if (!o.ok()) return o;
         if (icbi_handler_) icbi_handler_(lo);
         return o;
     }
     case 1014: { // dcbz
+        if (direct_store()) return Outcome::done();
         Outcome o = translate_data(ea & ~31U, 32, true, lo, hi, split, wimg);
         if (!o.ok()) return o;
         if ((wimg & (WIMG_W | WIMG_I)) != 0U) return Outcome::alignment(ea); // 750CL: write-through / cache-inhibited

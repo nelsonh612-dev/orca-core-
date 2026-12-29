@@ -192,6 +192,15 @@ TEST_CASE(no_execute_and_direct_store_segments) {
     d.s().msr = MSR_DR;
     d.s().gpr[4] = 0x10000000U;
     CHECK(d.exec(A::lwz(3, 0, 4)) == StepResult::UnsupportedInstruction);
+    // cache operations there do nothing (console, PEM; Dolphin's MMU): dcbst, dcbf,
+    // dcbi, icbi, dcbz
+    for (const u32 xo : {54U, 86U, 470U, 982U, 1014U}) {
+        Machine c;
+        c.s().sr[1] = 0x80000000U;
+        c.s().msr = MSR_DR;
+        c.s().gpr[4] = 0x10000000U;
+        CHECK(c.exec((31U << 26) | (4U << 11) | (xo << 1)) == StepResult::Executed);
+    }
 }
 
 TEST_CASE(page_table_outside_ram_is_bus_error) {

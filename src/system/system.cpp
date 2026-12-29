@@ -442,6 +442,7 @@ bool System::boot_wii_homebrew(std::span<const u8> file, std::string& error) {
     (void)bus_.write32(0xFC, static_cast<u32>(clocks_.cpu_hz));
     (void)bus_.write32(0xCC, 0U);                   // NTSC
     vi_->preset(false);
+    if (hollywood_) hollywood_->enable_ipc_interrupt_as_ios_leaves_it();
     write_default_exception_handlers();
     const auto image = loader::parse_executable(file, error);
     if (!image) return false;
