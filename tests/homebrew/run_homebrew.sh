@@ -23,9 +23,12 @@ for console in gc wii; do
         [ "$console" = wii ] && flags="--wii"
         # Dolphin's hardware tests: exact results, so the JIT without the speed options
         case "$name" in hwtest_*) s=120; modes="sw,gles"; flags="$flags --precise" ;; esac
+        # gxtest/tev goes through every TEV combination (hours): a part of it
+        case "$name" in hwtest_gxtest_tev*) s=20 ;; esac
         log="$rep/$name.txt"
         timeout 1200 "$tool" $flags --seconds="$s" --modes="$modes" --out="$rep/pictures" "$f" > "$log" 2>&1
         code=$?
+        [ $code -eq 124 ] && echo "   (stopped by the 1200 s time limit)" >> "$log"
         # the whole report is in homebrew-report/; here its first lines and the totals
         head -n 60 "$log"
         [ "$(wc -l < "$log")" -gt 60 ] && { echo "   ... ($(wc -l < "$log") lines in all)"; grep -E "program output|tests passed out of|All tests passed|result:" "$log" | tail -n 8; }

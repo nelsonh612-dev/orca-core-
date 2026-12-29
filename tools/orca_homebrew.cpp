@@ -335,6 +335,7 @@ bool run_mode(const std::vector<u8>& file, bool wii, bool use_jit, double second
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0); // a run stopped by a time limit keeps what it printed
     bool wii = false, interpreter = false;
     double seconds = 5.0;
     std::string modes = "sw,gles,apk", out_dir, path;
