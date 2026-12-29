@@ -536,6 +536,14 @@ struct Backend::Impl {
         u32 handle{0}, dest{0}, stride{0}, row{0}, lines{0};
         u64 epoch{0};
         bool placed{false}; // epoch known: the rows were registered in RAM then
+        // With copies kept on the GPU only, RAM under the copy keeps its old bytes. A
+        // write to the same 4 KiB pages (other data next to the copy, a display copy
+        // read back into a neighbouring page) made the copy look changed, and the
+        // texture was then decoded from those old bytes: noise in RE GC's films and
+        // effects since copies stopped going to RAM. The hash of the copy's rows in RAM
+        // (taken while the pages were still unchanged) tells a real CPU write apart.
+        bool hashed{false};
+        u64 ram_hash{0};
     };
     // RGBA6 clears of only the colour or only the alpha bits (fetch shader)
     GLuint mclear_prog{0};
@@ -1175,6 +1183,35 @@ void main() {
     }
     u64 spec_draws{0}, spec_builds{0};
 
+    // The RAM rows of texture copy slot k as they were when the copy was placed: the
+    // pages unchanged since then, or (when something else wrote those pages) the same
+    // bytes as then. Moves the slot's epoch forward after a successful comparison.
+    bool copy_rows_unchanged(std::size_t k, const TexRange& range, const mem::Bus* bus) {
+        TexSlotUse& u = tc_slot[k];
+        const u32 size = u.row * u.lines; // dense rows (checked by the caller)
+        auto* b = const_cast<mem::Bus*>(bus);
+        if (bus->unchanged_since(range.lo, range.size, u.epoch)) {
+            if (!u.hashed && !readback && bus->unchanged_since(u.dest, size, u.epoch)) {
+                if (const u8* p = b->ram_pointer(u.dest, size); p != nullptr) {
+                    u.ram_hash = fnv(0, p, size);
+                    u.hashed = true;
+                }
+            }
+            return true;
+        }
+        if (!u.hashed) return false;
+        const u64 now = bus->write_epoch(); // before reading: a later write stamps past it
+        const u8* p = b->ram_pointer(u.dest, size);
+        if (p == nullptr || fnv(0, p, size) != u.ram_hash || !bus->unchanged_since(u.dest, size, now)) {
+            u.hashed = false; // the CPU wrote the rows: RAM has the texture now
+            return false;
+        }
+        ++tc_rehashed;
+        u.epoch = now;
+        return true;
+    }
+    u64 tc_rehashed{0}; // copies kept after a write next to them (same RAM bytes)
+
     // A texture map whose texels are all inside a texture copy still on the GPU
     // (its RAM unchanged since the copy): decoded there into the map's texture,
     // without reading the copy back. False: use RAM.
@@ -1196,7 +1233,7 @@ void main() {
             if (fmt > 6U) { miss(2); continue; }          // I4..RGBA8
             if (bits(m0, 5, 2) != 0U) { miss(3); continue; } // one level (no mipmaps)
             if (!u.placed) { miss(4); continue; }
-            if (!bus->unchanged_since(range.lo, range.size, u.epoch)) { miss(5); continue; }
+            if (!copy_rows_unchanged(k, range, bus)) { miss(5); continue; }
             if (dec_state == 0) {
                 std::string e;
                 dec_state = setup_decode(e) ? 1 : -1;
@@ -2213,13 +2250,13 @@ void Backend::copy_placed(u32 handle, u64 epoch) noexcept {
 std::string Backend::copy_texture_misses() const {
     if (!impl_) return "";
     const auto& m = impl_->tfc_miss;
-    if (m[0] + m[1] + m[2] + m[3] + m[4] + m[5] == 0U) return "";
-    char b[240];
-    std::snprintf(b, sizeof b, "copy textures from RAM: %llu partly outside, %llu not dense, %llu format %u, %llu mipmaps %u, %llu not placed, %llu changed (%llu copies replaced by newer ones)",
+    if (m[0] + m[1] + m[2] + m[3] + m[4] + m[5] + impl_->tc_rehashed == 0U) return "";
+    char b[300];
+    std::snprintf(b, sizeof b, "copy textures from RAM: %llu partly outside, %llu not dense, %llu format %u, %llu mipmaps %u, %llu not placed, %llu changed (%llu copies replaced by newer ones; %llu kept: pages written, rows the same)",
                   static_cast<unsigned long long>(m[0]), static_cast<unsigned long long>(m[1]), static_cast<unsigned long long>(m[2]),
                   impl_->tfc_last_fmt, static_cast<unsigned long long>(m[3]), impl_->tfc_last_mip,
                   static_cast<unsigned long long>(m[4]), static_cast<unsigned long long>(m[5]),
-                  static_cast<unsigned long long>(impl_->tc_superseded));
+                  static_cast<unsigned long long>(impl_->tc_superseded), static_cast<unsigned long long>(impl_->tc_rehashed));
     return b;
 }
 

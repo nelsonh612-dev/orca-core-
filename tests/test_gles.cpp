@@ -1272,6 +1272,19 @@ TEST_CASE(gles_texture_copies_kept_on_the_gpu_only) {
     const Diff d = t.diff();
     report("texture from a copy kept on the GPU", d);
     CHECK_EQ(d.color, 0U);
+    // a write to the copy's pages that leaves its bytes as they were (other data in the
+    // same pages; here the same zeros): the copy is still used, not RAM's old bytes
+    const std::array<u8, 4> zeros{};
+    CHECK(t.gl.bus.dma_write(addr + 0x100U, zeros) == mem::BusStatus::Ok);
+    t.tprim(0x80, {{300, 140, -0.5f, 0xFFFFFFFFU, 0, 0}, {364, 140, -0.5f, 0xFFFFFFFFU, 1, 0},
+                   {364, 172, -0.5f, 0xFFFFFFFFU, 1, 1}, {300, 172, -0.5f, 0xFFFFFFFFU, 0, 1}});
+    CHECK(t.run());
+    std::printf("    %s\n", t.gl.be->copy_texture_misses().c_str());
+    CHECK_EQ(t.gl.be->textures_from_copies(), 2U);
+    CHECK(t.gl.be->copy_texture_misses().find("1 kept") != std::string::npos);
+    const Diff d2 = t.diff();
+    report("the same copy after a write to its pages", d2);
+    CHECK_EQ(d2.color, 0U);
     // a display copy still reaches RAM (deferred, read when RAM is read)
     t.bpw(bp::EFB_TL, 0); t.bpw(bp::EFB_WH, 639U | (479U << 10));
     t.bpw(bp::COPY_YSCALE, 256);
