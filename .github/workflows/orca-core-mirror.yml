@@ -127,7 +127,10 @@ jobs:
               if [ -n "${ONLY:-}" ] && ! echo "$name" | grep -Eq "$ONLY"; then continue; fi
               echo "$name" | grep -Eq "$skip" && continue
               flags=""; [ "$console" = wii ] && flags="--wii"
-              timeout 900 ./build/orca_homebrew $flags --seconds=6 --modes=sw,apk --mirror=orca-pictures "$f" | grep -E "^== |stop:|result:" || true
+              # the same names exist for both consoles: the files are CONSOLE.NAME.*
+              mkdir -p "pic-$console"
+              cp "$f" "pic-$console/$console.$name"
+              timeout 900 ./build/orca_homebrew $flags --seconds=6 --modes=sw,apk --mirror=orca-pictures "pic-$console/$console.$name" | grep -E "^== |stop:|result:" || true
             done
           done
       - uses: actions/upload-artifact@v4

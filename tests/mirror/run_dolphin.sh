@@ -18,12 +18,12 @@ for console in gc wii; do
         timeout "$seconds" "$dolphin" -u "$user" -p headless -v "Software Renderer" \
             -C Dolphin.Movie.DumpFrames=True -C Dolphin.Movie.DumpFramesSilent=True \
             -C GFX.Settings.DumpFramesAsImages=True -C Dolphin.Interface.ConfirmStop=False \
-            -C Dolphin.Core.EnableCheats=False -e "$f" > "$out/$name.log" 2>&1
-        mkdir -p "$out/$name"
+            -C Dolphin.Core.EnableCheats=False -e "$f" > "$out/$console.$name.log" 2>&1
+        mkdir -p "$out/$console.$name"
         n=0
-        while IFS= read -r png; do mv "$png" "$out/$name/" && n=$((n+1)); done < <(find "$user" -name '*.png')
+        while IFS= read -r png; do mv "$png" "$out/$console.$name/" && n=$((n+1)); done < <(find "$user" -name '*.png')
         echo "$console $name: $n frames from Dolphin"
-        [ "$n" -eq 0 ] && tail -n 5 "$out/$name.log"
+        [ "$n" -eq 0 ] && tail -n 5 "$out/$console.$name.log"
         rm -rf "$user"
     done
 done
