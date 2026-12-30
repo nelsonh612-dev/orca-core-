@@ -70,7 +70,8 @@ def main():
         canvas.paste(Image.fromarray(dimg), (2 * w + 20, 24))
         draw = ImageDraw.Draw(canvas)
         draw.text((4, 4), f"Orca ({mode}) field {field}", fill=(255, 255, 0))
-        draw.text((w + 14, 4), f"Dolphin {os.path.basename(f)}", fill=(255, 255, 0))
+        dw, dh = Image.open(f).size
+        draw.text((w + 14, 4), f"Dolphin {os.path.basename(f)} ({dw}x{dh}, Orca {w}x{h})", fill=(255, 255, 0))
         draw.text((2 * w + 24, 4), f"differs: {frac * 100:.1f} % of pixels", fill=(255, 80, 80))
         canvas.save(os.path.join(out, f"{name}.{mode}.png"))
     with open(os.path.join(out, "report.md"), "w") as r:
