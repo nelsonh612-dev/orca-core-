@@ -862,6 +862,19 @@ void run_loop(Session* s) {
                     if (const std::string why = s->backend->copy_texture_misses(); !why.empty()) s->status += "\n" + why;
                     if (sys != nullptr) {
                         if (const std::string why = sys->gpu().field_misses(); !why.empty()) s->status += "\n" + why;
+                        // the CPU thread waiting for the GPU thread to run something there (EFB
+                        // reads/writes by the CPU, statistics): per emulated second since the last report
+                        static orca::u64 last_calls = 0, last_ns = 0, last_cycles = 0;
+                        const orca::u64 calls = sys->gpu().sync_calls(), ns = sys->gpu().sync_wait_ns(), cyc = s->emu.emulated_cycles();
+                        const double es = cyc > last_cycles ? static_cast<double>(cyc - last_cycles) / static_cast<double>(s->emu.cpu_hz()) : 0.0;
+                        if (es > 0.0) {
+                            char w[240];
+                            std::snprintf(w, sizeof w, "\n%s; the CPU waited for the GPU thread in %.0f calls per emulated s, %.0f ms",
+                                          s->backend->peek_report().c_str(), static_cast<double>(calls - last_calls) / es,
+                                          static_cast<double>(ns - last_ns) / 1e6 / es);
+                            s->status += w;
+                        }
+                        last_calls = calls; last_ns = ns; last_cycles = cyc;
                     }
                 }
             }

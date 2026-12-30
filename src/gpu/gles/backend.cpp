@@ -625,6 +625,15 @@ struct Backend::Impl {
     PixelStats* stats{nullptr};
     u32 uploaded_epoch{~0U};
     bool gpu_dirty{false};
+    // EFB reads from the CPU (peeks), as Dolphin's EFB access tile cache: a 64x64 tile of
+    // colour and depth is read back at once and serves the next reads until a draw, clear,
+    // poke or upload may have changed the EFB. A read of one pixel each (two synchronous
+    // glReadPixels) made the GPU thread wait for the Mali at every peek.
+    static constexpr u32 kPeekTile = 64;
+    u64 efb_gen{1};
+    struct PeekTile { u64 gen{0}; std::vector<GLuint> color, depth; };
+    std::vector<PeekTile> peek_tiles;
+    u64 peeks{0}, peek_tile_reads{0};
     u32 tri_base{0};
 
     ~Impl() {
@@ -1613,6 +1622,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
     if (tris_.empty() && hw_count_ == 0U) return true;
     const bool hw_batch = hw_count_ != 0U;
     Impl& g = *impl_;
+    ++g.efb_gen; // the EFB peek tiles are stale from here
     char eb[128];
     const u32 gen = bp.reg(bp::GENMODE);
     const u32 ngen = bits(gen, 0, 4), nstages = bits(gen, 10, 4) + 1U, nind = bits(gen, 16, 3);
@@ -1871,20 +1881,45 @@ bool Backend::sync_stats(bool bbox, std::string& error) {
 
 bool Backend::peek_pixel(u32 x, u32 y, u32& color, u32& depth, std::string& error) {
     Impl& g = *impl_;
-    GLuint px[4] = {0, 0, 0, 0};
-    glBindFramebuffer(GL_FRAMEBUFFER, g.fbo);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(static_cast<GLint>(x), static_cast<GLint>(y), 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, px);
-    color = px[0] & 0xFFFFFFU;
-    glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(static_cast<GLint>(x), static_cast<GLint>(y), 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, px);
-    depth = px[0] & 0xFFFFFFU;
-    if (glGetError() != GL_NO_ERROR) { error = "GL error while reading an EFB pixel"; return false; }
+    ++g.peeks;
+    const u32 tx = x / Impl::kPeekTile, ty = y / Impl::kPeekTile;
+    const u32 tiles_x = (kW + Impl::kPeekTile - 1U) / Impl::kPeekTile, tiles_y = (kH + Impl::kPeekTile - 1U) / Impl::kPeekTile;
+    if (tx >= tiles_x || ty >= tiles_y) { color = depth = 0; return true; }
+    if (g.peek_tiles.empty()) g.peek_tiles.resize(static_cast<std::size_t>(tiles_x) * tiles_y);
+    Impl::PeekTile& t = g.peek_tiles[static_cast<std::size_t>(ty) * tiles_x + tx];
+    const u32 x0 = tx * Impl::kPeekTile, y0 = ty * Impl::kPeekTile;
+    const u32 w = std::min<u32>(Impl::kPeekTile, kW - x0), h = std::min<u32>(Impl::kPeekTile, kH - y0);
+    if (t.gen != g.efb_gen) {
+        t.color.resize(static_cast<std::size_t>(w) * h * 4U);
+        t.depth.resize(static_cast<std::size_t>(w) * h * 4U);
+        glBindFramebuffer(GL_FRAMEBUFFER, g.fbo);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA_INTEGER,
+                     GL_UNSIGNED_INT, t.color.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT1);
+        glReadPixels(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA_INTEGER,
+                     GL_UNSIGNED_INT, t.depth.data());
+        if (glGetError() != GL_NO_ERROR) { error = "GL error while reading EFB pixels"; return false; }
+        t.gen = g.efb_gen;
+        ++g.peek_tile_reads;
+    }
+    const std::size_t i = (static_cast<std::size_t>(y - y0) * w + (x - x0)) * 4U;
+    color = t.color[i] & 0xFFFFFFU;
+    depth = t.depth[i] & 0xFFFFFFU;
     return true;
+}
+
+std::string Backend::peek_report() const {
+    char b[96];
+    std::snprintf(b, sizeof b, "EFB reads by the CPU: %llu (%llu tile read-backs)", static_cast<unsigned long long>(impl_->peeks),
+                  static_cast<unsigned long long>(impl_->peek_tile_reads));
+    return b;
 }
 
 bool Backend::poke_pixel(u32 x, u32 y, bool depth, u32 value, std::string& error) {
     Impl& g = *impl_;
+    ++g.efb_gen;
     const GLuint v = value & 0xFFFFFFU;
     glBindTexture(GL_TEXTURE_2D, g.efb[depth ? 1 : 0]);
     glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(x), static_cast<GLint>(y), 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &v);
@@ -2324,6 +2359,7 @@ bool Backend::present_rgba(std::span<const u8> rgba, u32 width, u32 height, u32 
 }
 
 bool Backend::clear_efb(const sw::CopyArea& a, const sw::ClearPlan& c, std::string& error) {
+    ++impl_->efb_gen;
     Impl& g = *impl_;
     if (c.color && !c.whole && g.xfb_state == 0) { // its vertex array
         g.xfb_state = g.setup_xfb() ? 1 : -1;
@@ -2389,6 +2425,7 @@ bool Backend::clear_efb(const sw::CopyArea& a, const sw::ClearPlan& c, std::stri
 }
 
 void Backend::upload(const sw::Efb& efb, const sw::EfbRect& area) {
+    ++impl_->efb_gen;
     Impl& g = *impl_;
     const int x0 = static_cast<int>(area.x0), y0 = static_cast<int>(area.y0);
     const int w = static_cast<int>(area.x1) - x0, h = static_cast<int>(area.y1) - y0;

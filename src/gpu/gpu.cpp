@@ -13,8 +13,13 @@
 namespace orca::gpu {
 
 void Gpu::run_on_gpu(const std::function<void()>& fn) {
-    if (thread_ != nullptr) thread_->call(fn);
-    else fn();
+    ++sync_calls_;
+    if (thread_ != nullptr) {
+        const core::HostTimer t(sync_wait_ns_); // the CPU thread waits for the GPU thread here
+        thread_->call(fn);
+    } else {
+        fn();
+    }
 }
 
 void Gpu::restamp(u32 handle, u64 epoch) {

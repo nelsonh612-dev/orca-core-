@@ -71,6 +71,10 @@ public:
     GpuThread* thread() const noexcept { return thread_; }
     // `fn` on the GPU thread once it has caught up (on this thread without one).
     void run_on_gpu(const std::function<void()>& fn);
+    // calls of run_on_gpu (EFB reads and writes by the CPU, statistics) and the host time
+    // the CPU thread spent waiting in them
+    u64 sync_calls() const noexcept { return sync_calls_; }
+    u64 sync_wait_ns() const noexcept { return sync_wait_ns_; }
     const std::string& error() const noexcept { return error_; }
     std::size_t pending_bytes() const noexcept { return pending_.size(); }
     u64 cycles() const noexcept { return cycles_; }
@@ -237,7 +241,8 @@ private:
     u64 gpu_xfb_copies_{0}, gpu_texture_copies_{0}, cpu_fallback_copies_{0};
     // landing: its read-back is in RAM, and the CPU thread has yet to stamp those
     // writes and restamp the record (two hops): its own writes, not a change
-    u64 readbacks_skipped_{0}; // late read-backs not written: RAM changed since the copy
+    u64 readbacks_skipped_{0};
+    u64 sync_calls_{0}, sync_wait_ns_{0}; // late read-backs not written: RAM changed since the copy
     struct GpuXfbRecord { u32 dest{0}, stride{0}, width{0}, lines{0}, handle{0}; u64 epoch{0}; bool landing{false}; };
     std::array<GpuXfbRecord, 8> gpu_xfbs_{};
     std::size_t gpu_xfb_next_{0};
