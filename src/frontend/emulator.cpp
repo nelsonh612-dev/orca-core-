@@ -631,6 +631,18 @@ std::string Emulator::diagnostics() {
         out += words;
     }
     if (!hot.empty()) out += polling_loop(hot[0].first);
+    // the code around the two most sampled PCs (from 6 words before): what a game that is
+    // slow on the CPU spends its time in, to read offline
+    for (std::size_t i = 0; i < hot.size() && i < 2U; ++i) {
+        std::snprintf(b, sizeof b, "\nhot code %08X:", hot[i].first - 24U);
+        out += b;
+        for (u32 a = hot[i].first - 24U; a < hot[i].first + 40U; a += 4) {
+            u32 w = 0;
+            if (!read_guest32(a, w)) break;
+            std::snprintf(b, sizeof b, " %08X", w);
+            out += b;
+        }
+    }
     pc_samples_.clear();
     pc_sample_total_ = 0;
     const hw::XfbField f = sys_->vi().xfb_field(false);
