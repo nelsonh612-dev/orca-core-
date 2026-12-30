@@ -1,5 +1,6 @@
 #!/bin/bash
 # Runs each homebrew program in Dolphin (dolphin-emu-nogui, headless, software renderer)
+# (as NTSC-U: Dolphin's default region for a DOL is PAL, Orca's is NTSC)
 # and keeps its frame dumps (at the XFB's own size, not corrected to the TV's aspect ratio,
 # which stretched the GameCube pictures by 10 %): dolphin-frames/NAME/*.png. The other side of the mirror
 # (tests/mirror/compare.py): Orca's pictures against Dolphin's, program by program.
@@ -19,7 +20,7 @@ for console in gc wii; do
         timeout "$seconds" "$dolphin" -u "$user" -p headless -v "Software Renderer" \
             -C Dolphin.Movie.DumpFrames=True -C Dolphin.Movie.DumpFramesSilent=True \
             -C GFX.Settings.DumpFramesAsImages=True -C GFX.Settings.FrameDumpsResolutionType=2 \
-            -C Dolphin.Interface.ConfirmStop=False \
+            -C Dolphin.Interface.ConfirmStop=False -C Dolphin.Core.FallbackRegion=1 \
             -C Dolphin.Core.EnableCheats=False -e "$f" > "$out/$console.$name.log" 2>&1
         mkdir -p "$out/$console.$name"
         n=0

@@ -5,6 +5,8 @@ name: orca-core-0.1 JIT bench
 on:
   push:
     branches: [orca-core-0.1]
+    # the mirror's scripts alone do not change the emulator
+    paths-ignore: ['tests/mirror/**', '.github/workflows/orca-core-mirror.yml']
   workflow_dispatch:
 
 jobs:
