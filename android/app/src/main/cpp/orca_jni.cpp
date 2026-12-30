@@ -881,7 +881,13 @@ void run_loop(Session* s) {
                     std::size_t end = d.find('\n', at);
                     if (end == std::string::npos) end = d.size();
                     const std::string line = d.substr(at, end - at);
-                    if (line.rfind("IOS ", 0) == 0 || line.rfind("Wii Remote", 0) == 0) skipping = true;
+                    // (also the device lines that matter for a game that does not boot:
+                    // they pushed the GPU thread's profile off the screen)
+                    static const char* const kSkip[] = {"IOS ", "Wii Remote", "VI beam", "irq ", "DSP CSR", "video mode word",
+                                                        "GC pad", "SI: ", "events ", "GPU sync events"};
+                    bool skip_line = false;
+                    for (const char* k : kSkip) skip_line = skip_line || line.rfind(k, 0) == 0;
+                    if (skip_line) skipping = true;
                     else if (!line.empty() && line[0] != ' ' && line[0] != '0' && line[0] != '[') skipping = false;
                     if (!skipping) { kept += line; kept += '\n'; }
                     at = end + 1;
