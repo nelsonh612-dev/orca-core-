@@ -10,7 +10,7 @@
 // A debug port at physical 0x0E000000 (uncached 0xCE000000) takes the program's
 // output: +0 a word (printed), +4 exit (stops the run), +8 one character.
 //
-// Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--interpreter] [--precise] [--dsp-lle] file
+// Usage: orca_homebrew [--wii] [--seconds=S] [--modes=sw,gles,apk] [--out=DIR] [--mirror=DIR] [--interpreter] [--precise] [--dsp-lle] file
 // --precise: the JIT without the APK's speed options (exact FPSCR flags; hardware tests), and
 // GLES texture copies read back to RAM (the APK keeps them on the GPU only, as Dolphin's
 // "store EFB copies to texture only": a program reading a copy with the CPU sees old RAM).
@@ -68,6 +68,11 @@ struct DebugPort final : mem::MmioDevice {
     }
     const char* mmio_name() const noexcept override { return "OrcaDebugPort"; }
 };
+
+// --mirror=DIR: the different pictures each mode showed, DIR/NAME.MODE.FIELD.ppm (at most
+// kMirrorMax per mode), for tests/mirror/compare.py against Dolphin's frame dumps
+std::string g_mirror_dir;
+constexpr std::size_t kMirrorMax = 24;
 
 // one field shown: RGBA, or empty when the VI showed nothing
 using Picture = std::vector<u8>;
@@ -347,6 +352,7 @@ int main(int argc, char** argv) {
         else if (std::strncmp(argv[i], "--seconds=", 10) == 0) seconds = std::atof(argv[i] + 10);
         else if (std::strncmp(argv[i], "--modes=", 8) == 0) modes = argv[i] + 8;
         else if (std::strncmp(argv[i], "--out=", 6) == 0) out_dir = argv[i] + 6;
+        else if (std::strncmp(argv[i], "--mirror=", 9) == 0) g_mirror_dir = argv[i] + 9;
         else path = argv[i];
     }
     if (path.empty()) {
@@ -412,6 +418,16 @@ int main(int argc, char** argv) {
         if (!o.copies.empty()) std::printf("        %s\n", o.copies.c_str());
         for (std::size_t k = 0; k < o.warnings.size() && k < 5; ++k) std::printf("        warning: %s\n", o.warnings[k].c_str());
         if (o.crashed) failed = true;
+        if (!g_mirror_dir.empty()) {
+            std::set<u64> seen;
+            for (std::size_t k = 0; k < o.pics.size() && seen.size() < kMirrorMax; ++k) {
+                const Picture& p = o.pics[k];
+                if (p.empty() || all_black(p) || !seen.insert(hash_picture(p)).second) continue;
+                char f[64];
+                std::snprintf(f, sizeof f, ".%s.%05zu.ppm", mode, k);
+                write_ppm(g_mirror_dir + "/" + name + f, p, o.width, o.height);
+            }
+        }
         if (std::string(mode) == "apk") {
             unsigned worst = 0, bad = 0;
             std::size_t worst_k = 0;

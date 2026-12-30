@@ -1,0 +1,166 @@
+# Orca Core 0.1 — the mirror: the same open-source homebrew (devkitPro's GameCube/Wii
+# examples) in Orca and in Dolphin, picture against picture (tests/mirror/). Orca's side
+# runs on ARM64 with the APK's path (GLES on a GPU thread) and the software renderer;
+# Dolphin's side is dolphin-emu-nogui (headless, software renderer) built from source.
+# The side-by-side pictures (Orca left, Dolphin right) go to a prerelease.
+name: orca-core-0.1 mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "regular expression: just the programs it matches (empty: all)"
+        required: false
+        default: ""
+
+concurrency:
+  group: orca-core-0.1-mirror-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build the homebrew (devkitPPC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: devkitpro/devkitppc:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          apt-get update -q || true
+          apt-get install -y -q git python3 cmake ninja-build || true
+      - name: Build
+        run: bash tests/homebrew/build_homebrew.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirror-homebrew
+          path: homebrew-out
+          retention-days: 3
+
+  dolphin:
+    name: Dolphin (headless, software renderer)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential cmake ninja-build pkg-config git ccache \
+            libevdev-dev libudev-dev libegl-dev libgl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri \
+            libxi-dev libxrandr-dev libx11-dev libpulse-dev libasound2-dev libbluetooth-dev \
+            libsystemd-dev libusb-1.0-0-dev libcurl4-openssl-dev libpng-dev zlib1g-dev
+      - name: Dolphin source
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/dolphin-emu/dolphin.git dolphin
+          git -C dolphin log -1 --format='Dolphin %h %cd %s' | tee dolphin-version.txt
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: dolphin-ccache-${{ hashFiles('dolphin-version.txt') }}
+          restore-keys: dolphin-ccache-
+      - name: Build dolphin-emu-nogui
+        run: |
+          cmake -S dolphin -B dolphin/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DENABLE_QT=OFF -DENABLE_NOGUI=ON -DENABLE_TESTS=OFF -DENABLE_ANALYTICS=OFF \
+            -DUSE_DISCORD_PRESENCE=OFF -DUSE_RETRO_ACHIEVEMENTS=OFF -DENABLE_AUTOUPDATE=OFF \
+            -DENABLE_VULKAN=OFF -DENABLE_EGL=ON
+          ninja -C dolphin/build dolphin-emu-nogui
+      - uses: actions/download-artifact@v4
+        with:
+          name: mirror-homebrew
+          path: homebrew-out
+      - name: Run
+        env:
+          EGL_PLATFORM: surfaceless
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          bin=$(find dolphin/build -name dolphin-emu-nogui -type f | head -n 1)
+          bash tests/mirror/run_dolphin.sh "$bin" homebrew-out 25
+          cp dolphin-version.txt dolphin-frames/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirror-dolphin
+          path: dolphin-frames
+          retention-days: 3
+
+  orca:
+    name: Orca (ARM64, the APK's path)
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build clang lld libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri
+      - name: Build Orca
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DORCA_WERROR=ON
+          ninja -C build orca_homebrew
+      - uses: actions/download-artifact@v4
+        with:
+          name: mirror-homebrew
+          path: homebrew-out
+      - name: Run
+        env:
+          EGL_PLATFORM: surfaceless
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          mkdir -p orca-pictures
+          skip='network|usbgecko|gdbstub|usbkeyboard|templates|romfont|hwtest_'
+          for console in gc wii; do
+            for f in homebrew-out/$console/*; do
+              [ -f "$f" ] || continue
+              name=$(basename "$f")
+              if [ -n "${ONLY:-}" ] && ! echo "$name" | grep -Eq "$ONLY"; then continue; fi
+              echo "$name" | grep -Eq "$skip" && continue
+              flags=""; [ "$console" = wii ] && flags="--wii"
+              timeout 900 ./build/orca_homebrew $flags --seconds=6 --modes=sw,apk --mirror=orca-pictures "$f" | grep -E "^== |stop:|result:" || true
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mirror-orca
+          path: orca-pictures
+          retention-days: 3
+
+  compare:
+    name: Compare (Orca left, Dolphin right)
+    needs: [dolphin, orca]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mirror-orca
+          path: orca-pictures
+      - uses: actions/download-artifact@v4
+        with:
+          name: mirror-dolphin
+          path: dolphin-frames
+      - name: Compare
+        run: |
+          pip install --quiet numpy pillow
+          python3 tests/mirror/compare.py orca-pictures dolphin-frames mirror-out
+          cat dolphin-frames/dolphin-version.txt
+          cat mirror-out/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the side-by-side pictures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="orca-core-0.1-mirror-${GITHUB_SHA::7}"
+          cp dolphin-frames/dolphin-version.txt mirror-out/
+          (cd mirror-out && zip -q -r ../mirror-${GITHUB_SHA::7}.zip .)
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
+            --title "Orca Core 0.1 mirror ${GITHUB_SHA::7}" \
+            --notes "Orca (left) against Dolphin (right) on the open-source homebrew; report.md inside." \
+            "mirror-${GITHUB_SHA::7}.zip"
