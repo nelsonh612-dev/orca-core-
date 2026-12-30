@@ -2350,6 +2350,50 @@ TEST_CASE(jit_profile_samples_name_the_guest_instruction) {
 // textures and copies in MEM2): interpreter, JIT, and JIT as the APK runs it
 // (overshoot, fast FP, fastmem). Same results (progress marks, frame count, state
 // checksum, both XFBs), and the host time per emulated second of each, printed for CI.
+// tests/programs/cpu_bench.c: paired-single transforms, float physics, integer object
+// work (no hardware). The JIT must give the interpreter's log; the time per guest
+// instruction of each mode is printed (the number the JIT work brings down).
+TEST_CASE(jit_cpu_bench_program) {
+    const int modes = jit::host_can_execute() ? 3 : 1; // the interpreter everywhere
+    const std::vector<u8> file = test::bench::read_program(ORCA_PROGRAMS_DIR, "cpu_bench.dol");
+    CHECK(!file.empty());
+    std::vector<u32> logs[3];
+    const char* names[3] = {"interpreter", "JIT", "JIT as the APK"};
+    for (int mode = 0; mode < modes; ++mode) {
+        system::SystemConfig cfg;
+        cfg.console = system::Console::GameCube;
+        cfg.use_jit = mode >= 1;
+        cfg.jit_overshoot = cfg.jit_fast_fp = cfg.jit_fastmem = mode == 2;
+        system::System sys(cfg);
+        test::TestPort port;
+        port.cpu = &sys.cpu();
+        sys.bus().map_mmio("test-port", test::TestPort::kPhysical, 0x1000, port);
+        std::string err;
+        CHECK(sys.load_executable(file, err));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = sys.run(8000000000ULL);
+        const auto t1 = std::chrono::steady_clock::now();
+        CHECK(r.stop == ppc::StepResult::Halted);
+        logs[mode] = port.log;
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf("    cpu_bench %-15s %llu guest instructions in %.0f ms: %.2f ns per instruction (%.1f M instr/s)\n", names[mode],
+                    static_cast<unsigned long long>(r.instructions), ms,
+                    r.instructions != 0U ? ms * 1e6 / static_cast<double>(r.instructions) : 0.0,
+                    static_cast<double>(r.instructions) / (ms * 1000.0));
+        if (const ppc::Jit* j = sys.jit()) {
+            const auto& st = j->stats();
+            const double steps = static_cast<double>(st.block_steps + st.interpreter_steps);
+            std::printf("      blocks %llu, in blocks %.1f %%, helper %.1f %%, interpreted %.1f %%, fallback exits %llu\n",
+                        static_cast<unsigned long long>(st.blocks_compiled), steps > 0 ? 100.0 * static_cast<double>(st.block_steps) / steps : 0.0,
+                        steps > 0 ? 100.0 * static_cast<double>(st.helper_steps) / steps : 0.0,
+                        steps > 0 ? 100.0 * static_cast<double>(st.interpreter_steps) / steps : 0.0,
+                        static_cast<unsigned long long>(st.fallback_exits));
+        }
+    }
+    CHECK(logs[0].size() >= 3U && logs[0].back() == 0x600DU);
+    for (int mode = 1; mode < modes; ++mode) CHECK(logs[mode] == logs[0]);
+}
+
 TEST_CASE(jit_game_bench_program) {
     if (!jit::host_can_execute()) return;
     for (const auto& prog : test::bench::kPrograms) {
