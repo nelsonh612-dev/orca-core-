@@ -46,7 +46,18 @@ def main():
             continue
         w, h = Image.open(pics[0][1]).size
         small = (max(1, w // 4), max(1, h // 4))
-        dsmall = [load(f, small) for f in frames]
+        # the last frame can be cut short (Dolphin stopped by the time limit while writing it)
+        good, dsmall = [], []
+        for f in frames:
+            try:
+                dsmall.append(load(f, small))
+                good.append(f)
+            except Exception:
+                pass
+        frames = good
+        if not frames:
+            rows.append((name, mode, len(pics), None, "no Dolphin frames"))
+            continue
         worst = None
         for field, p in pics:
             o_small = load(p, small)
