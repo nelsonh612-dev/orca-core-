@@ -237,6 +237,7 @@ private:
     u64 gpu_xfb_copies_{0}, gpu_texture_copies_{0}, cpu_fallback_copies_{0};
     // landing: its read-back is in RAM, and the CPU thread has yet to stamp those
     // writes and restamp the record (two hops): its own writes, not a change
+    u64 readbacks_skipped_{0}; // late read-backs not written: RAM changed since the copy
     struct GpuXfbRecord { u32 dest{0}, stride{0}, width{0}, lines{0}, handle{0}; u64 epoch{0}; bool landing{false}; };
     std::array<GpuXfbRecord, 8> gpu_xfbs_{};
     std::size_t gpu_xfb_next_{0};
@@ -244,6 +245,7 @@ private:
     CopyPaths paths_;
     bool gpu_copy(u32 trigger, std::string& error, bool& done);
     bool defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::string& error);
+    u64 rows_hash(u32 dest, u32 stride, u32 row, u32 lines);
     u64 unknown_opcodes_{0}, recursive_display_lists_{0}, ignored_draw_done_{0};
     u8 last_unknown_opcode_{0};
     u64 cycles_{0};       // total GPU time

@@ -909,8 +909,10 @@ void run_loop(Session* s) {
                                   fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()));
                     s->status += w;
                 }
-                s->status += gpu_profile_report(); // short, before the long CPU profile
+                // the emulation thread's profile first: on a Wii game the screen ended
+                // before it (RE0, where the CPU is what is slow)
                 s->status += profile_report(*s);
+                s->status += gpu_profile_report();
                 if (m.cycles != 0U && n.cycles > m.cycles) {
                     const double es = static_cast<double>(n.cycles - m.cycles) / hz;
                     const auto ms = [es](orca::u64 a, orca::u64 b) { return static_cast<double>(a - b) / 1e6 / es; };

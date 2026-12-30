@@ -984,11 +984,11 @@ void gpu_draw_program(bool threaded) {
 TEST_CASE(gpu_draw_program_to_xfb) { gpu_draw_program(false); }
 TEST_CASE(gpu_draw_program_to_xfb_on_a_gpu_thread) { gpu_draw_program(true); }
 
-TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
+static void display_copy_on_a_gpu_thread(bool cpu_reuses_the_buffer) {
     // With a GPU thread and a backend that encodes display copies on the GPU, the
     // copy's rows are read back on the GPU thread (where the backend's context lives)
-    // once the backend says the read-back finished, or at the latest before the next
-    // draw-done or token signal, and reach RAM through the bus. Here a fake backend:
+    // once the backend says the read-back finished, and reach RAM through the bus if
+    // nothing wrote those rows since the copy. Draw done does not wait for it. Here a fake backend:
     // encode records the plan, read writes 0x5A into each row and notes its thread.
     std::ifstream in(ORCA_PROGRAMS_DIR "/gpu_draw.dol", std::ios::binary);
     const std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -1027,21 +1027,36 @@ TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) {
     const auto r = sys.run(200000000ULL);
     CHECK(r.stop == ppc::StepResult::Halted);
     sys.gpu_thread()->wait_idle();
-    // the program waits for "draw done" after its copy (GXDrawDone): the read-back is
-    // in RAM before the CPU gets the signal, ready or not (a game reuses the buffer
-    // after it); nothing else made the GPU thread wait for it
-    CHECK_EQ(reads.load(), 1);
+    // the program waits for "draw done" after its copy (GXDrawDone): the signal does
+    // not wait for the unfinished read-back (that made the GPU thread wait for the
+    // whole frame on the Mali: RE GC's hall 2-2.7 s per emulated second)
+    CHECK_EQ(reads.load(), 0);
     CHECK(sys.gpu().readbacks_landed_at_signal() >= 1U);
+    if (cpu_reuses_the_buffer) {
+        // after draw done the game puts other data there (RE GC loaded a file into it):
+        // the late read-back must not land on it
+        const std::array<u8, 4> data{1, 2, 3, 4};
+        CHECK(sys.bus().dma_write(plan.dest, data) == mem::BusStatus::Ok);
+    }
     ready = true;
     sys.stop_gpu_thread();
     CHECK_EQ(sys.gpu().gpu_xfb_copies(), 1U);
-    CHECK_EQ(reads.load(), 1);
-    CHECK(read_on == gpu_id);
     std::vector<u8> row(plan.width * 2U);
     CHECK(sys.bus().dma_read(plan.dest, row) == mem::BusStatus::Ok);
+    if (cpu_reuses_the_buffer) {
+        CHECK_EQ(reads.load(), 0);
+        CHECK_EQ(drops.load(), 1);
+        CHECK(row[0] == 1U && row[3] == 4U);
+        return;
+    }
+    CHECK_EQ(reads.load(), 1);
+    CHECK(read_on == gpu_id);
     CHECK(row.front() == 0x5AU && row.back() == 0x5AU);
     CHECK_EQ(drops.load(), 0);
 }
+
+TEST_CASE(gpu_display_copy_on_a_gpu_thread_is_read_back_there) { display_copy_on_a_gpu_thread(false); }
+TEST_CASE(gpu_late_read_back_skips_rows_the_cpu_wrote_since) { display_copy_on_a_gpu_thread(true); }
 #endif
 
 TEST_MAIN("gpu")

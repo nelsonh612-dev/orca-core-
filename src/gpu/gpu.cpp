@@ -1,4 +1,5 @@
 // Orca Core — GPU command execution. See gpu.hpp.
+#include <cstring>
 #include <array>
 #include "orca/gpu/gpu.hpp"
 #include "orca/core/host_timer.hpp"
@@ -22,6 +23,24 @@ void Gpu::restamp(u32 handle, u64 epoch) {
     if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch);
 }
 
+// A hash of the RAM rows of a copy (whatever they hold).
+u64 Gpu::rows_hash(u32 dest, u32 stride, u32 row, u32 lines) {
+    u64 h = 0x9E3779B97F4A7C15ULL;
+    for (u32 y = 0; y < lines; ++y) {
+        const u8* p = bus_.ram_pointer((dest + y * stride) & phys_mask_, row);
+        if (p == nullptr) return ~0ULL - y;
+        u32 i = 0;
+        for (; i + 8U <= row; i += 8U) {
+            u64 v;
+            std::memcpy(&v, p + i, 8);
+            h = (h ^ v) * 0x100000001B3ULL;
+            h ^= h >> 29;
+        }
+        for (; i < row; ++i) h = (h ^ p[i]) * 0x100000001B3ULL;
+    }
+    return h;
+}
+
 void Gpu::poll_readbacks(bool all) {
     // more than a few frames of copies behind: wait for the oldest (bounded memory)
     while (!pending_rows_.empty()) {
@@ -37,9 +56,11 @@ void Gpu::poll_readbacks(bool all) {
 // before it are in RAM, as on the console (one wait per signal, ~once per frame,
 // instead of one per copy).
 void Gpu::land_readbacks_before_signal() {
+    // no waiting: the read-backs that are done land now, the others later and only into
+    // RAM that was not written since their copy (see defer_rows)
     if (pending_rows_.empty()) return;
     ++readbacks_landed_at_signal_;
-    poll_readbacks(true);
+    poll_readbacks(false);
 }
 
 bool Gpu::feed(std::span<const u8> bytes) {
@@ -102,9 +123,24 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
         // the GPU until the CPU touched them made the CPU thread wait instead.
         p->drop = [alive = gpu_copies_alive_, drop = gpu_copies_.drop_xfb](u32 h) { if (*alive) drop(h); };
         GpuThread* gt = thread_;
-        auto complete = [this, gt, p, handle, dest, stride, row, lines, span] {
+        const u64 before = rows_hash(dest, stride, row, lines); // RAM under the copy as it was
+        auto complete = [this, gt, p, handle, dest, stride, row, lines, span, before] {
             std::vector<u8> bytes(static_cast<std::size_t>(span));
             if (p->done || !*p->alive) return;
+            // Written only into RAM nobody wrote since the copy: the game may reuse the
+            // buffer after "draw done" (RE GC loaded event/eg00.emg there), and a late
+            // read-back then broke its heap. That used to be avoided by waiting for every
+            // read-back before draw done, which made the GPU thread wait for the whole frame
+            // on the Mali each time (RE GC's hall 2-2.7 s per emulated second, RE0's title
+            // 11.7 s). The fields are shown from the copy on the GPU anyway.
+            // (by content: the page stamps also move with the previous read-back's own
+            // writes, which land after the CPU has sent the next copy)
+            if (rows_hash(dest, stride, row, lines) != before) {
+                ++readbacks_skipped_;
+                p->done = true;
+                if (p->drop) p->drop(p->handle);
+                return;
+            }
             p->done = true;
             {
                 const core::HostTimer t(copy_ns_.readback);
