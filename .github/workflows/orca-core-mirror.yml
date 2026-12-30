@@ -6,6 +6,11 @@
 name: orca-core-0.1 mirror
 
 on:
+  # (a workflow that only has workflow_dispatch cannot be started on a branch that is not
+  # the default one; a push that touches the mirror starts it)
+  push:
+    branches: [orca-core-0.1]
+    paths: ['tests/mirror/**', '.github/workflows/orca-core-mirror.yml']
   workflow_dispatch:
     inputs:
       only:
