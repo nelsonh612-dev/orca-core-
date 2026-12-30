@@ -234,10 +234,11 @@ bool start_gles(Session& s, std::string& error) {
     // generates texture coordinates, the GPU clips and interpolates; the CPU only decodes
     // the vertices. Not bit-exact (colours within 1-2, edges may differ by a pixel).
     orca::gpu::gles::Backend::set_default_hw_geometry(true);
-    // EFB copies are read back to RAM, as before 8e15950: keeping texture copies on the GPU
-    // only showed RAM's old bytes whenever the game wrote near a copy (colour noise in
-    // RE GC's films and in RE0's rooms, since the "green screen" version)
-    orca::gpu::gles::Backend::set_default_copies_to_ram(true);
+    // Texture copies stay on the GPU (Dolphin's default "EFB copies to texture only"),
+    // their rows in RAM set to zeros so that a CPU write there is seen (Gpu::gpu_copy).
+    // Their read-backs cost up to 1-8 s per emulated second (RE0, RE GC's hall).
+    // Display copies are still read back (the VI shows RAM when no copy fits).
+    orca::gpu::gles::Backend::set_default_copies_to_ram(false);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
@@ -867,7 +868,27 @@ void run_loop(Session* s) {
 #endif
             // nothing shown yet: say where the game waits (for a screenshot)
             // (or whenever the user asked for it by tapping the status line)
-            if (s->emu.frame().number == 0U || s->show_diagnostics.load()) s->status += "\n" + s->emu.diagnostics();
+            if (s->emu.frame().number == 0U) {
+                s->status += "\n" + s->emu.diagnostics();
+            } else if (s->show_diagnostics.load()) {
+                // once the game shows pictures, without the IOS and Wii Remote lines (four
+                // lines on a Wii game that pushed the CPU profile off the screen)
+                const std::string d = s->emu.diagnostics();
+                std::size_t at = 0;
+                std::string kept;
+                bool skipping = false;
+                while (at < d.size()) {
+                    std::size_t end = d.find('\n', at);
+                    if (end == std::string::npos) end = d.size();
+                    const std::string line = d.substr(at, end - at);
+                    if (line.rfind("IOS ", 0) == 0 || line.rfind("Wii Remote", 0) == 0) skipping = true;
+                    else if (!line.empty() && line[0] != ' ' && line[0] != '0' && line[0] != '[') skipping = false;
+                    if (!skipping) { kept += line; kept += '\n'; }
+                    at = end + 1;
+                }
+                if (!kept.empty()) kept.pop_back();
+                s->status += "\n" + kept;
+            }
             if (s->show_diagnostics.load()) {
                 // thread CPU clocks, read here on the emulation thread
                 s->app_time.ecpu = thread_cpu_ns(gettid());

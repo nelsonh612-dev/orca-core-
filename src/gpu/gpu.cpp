@@ -1,4 +1,5 @@
 // Orca Core — GPU command execution. See gpu.hpp.
+#include <array>
 #include "orca/gpu/gpu.hpp"
 #include "orca/core/host_timer.hpp"
 #include "orca/gpu/gpu_thread.hpp"
@@ -203,6 +204,18 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
         // nothing there); texture copies only with to_ram (their read-backs, waited for
         // before draw done, held up the whole frame on the Mali)
         if ((xfb || gpu_copies_.to_ram) && !defer_rows(handle, dest, stride, row, lines, error)) return false;
+        if (!xfb && !gpu_copies_.to_ram) {
+            // Dolphin's "EFB copies to texture only" (TextureCacheBase::UninitializeEFBMemory):
+            // the copy's rows in RAM become zeros, so a later look at them tells whether the
+            // CPU wrote there (then RAM holds the texture) or not (the copy on the GPU is it)
+            static const std::array<u8, 4096> zeros{};
+            for (u32 y = 0; y < lines; ++y) {
+                for (u32 x = 0; x < row; x += static_cast<u32>(zeros.size())) {
+                    const u32 n = std::min<u32>(row - x, static_cast<u32>(zeros.size()));
+                    (void)bus_.dma_write(dest + y * stride + x, std::span<const u8>(zeros.data(), n));
+                }
+            }
+        }
         ++(xfb ? paths_.gpu_display : paths_.gpu_texture);
         // the bus's epoch belongs to the CPU thread: with a GPU thread, the epoch the CPU
         // handed this FIFO block over at (its writes before it are before this copy), so
