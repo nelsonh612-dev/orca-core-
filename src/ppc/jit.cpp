@@ -468,6 +468,9 @@ struct Jit::Compiler {
     u32 tlb_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
     bool fastmem = false;           // Jit::set_fastmem: integer loads through Jit::fastmem_base_
     bool fast_stores = false;       // integer stores through the view too (store_map_base_ says where)
+    // stfs/stfd... through the view (8e15950): off again, as before the "green screen"
+    // version, while the colour noise since that version is not explained
+    bool fast_fp_stores = false;
     u32 fastmem_off = 0;            // offset from x21 of fastmem_base_
     u32 store_map_off = 0, stamps_off = 0; // offsets from x21 of store_map_base_ and page_stamps_
     std::vector<std::pair<u32, u32>> fm_sites; // (fastmem load, its slow path) word indices
@@ -1636,11 +1639,11 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
         fm_sites.push_back({static_cast<u32>(e.here()), 0U});
         e.ldr_reg(size, T0, kFastmemBase, 1);
         after_load = e.here();
-    } else if (!(store && fast_stores)) {
+    } else if (!(store && fast_fp_stores)) {
         tlb_probe(size, store, to_slow);  // x14 = host base of the page (x15 = write stamp pointer)
     }
     // fastmem stores: the value first, then the store-map check (probe in the cold path)
-    const bool fast_store = store && fast_stores;
+    const bool fast_store = store && fast_fp_stores;
     std::vector<Emitter::Label> to_probe;
     std::size_t store_site = 0;
     if (!store) {

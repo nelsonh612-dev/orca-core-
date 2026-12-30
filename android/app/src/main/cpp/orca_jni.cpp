@@ -234,10 +234,10 @@ bool start_gles(Session& s, std::string& error) {
     // generates texture coordinates, the GPU clips and interpolates; the CPU only decodes
     // the vertices. Not bit-exact (colours within 1-2, edges may differ by a pixel).
     orca::gpu::gles::Backend::set_default_hw_geometry(true);
-    // EFB copies stay on the GPU (Dolphin's default "texture only"): no read-backs. They
-    // made the GPU thread wait for the Mali up to every draw done (RE0: 3.5-6.5 s per
-    // emulated second in heavy scenes; RE GC 0.1-0.2 s)
-    orca::gpu::gles::Backend::set_default_copies_to_ram(false);
+    // EFB copies are read back to RAM, as before 8e15950: keeping texture copies on the GPU
+    // only showed RAM's old bytes whenever the game wrote near a copy (colour noise in
+    // RE GC's films and in RE0's rooms, since the "green screen" version)
+    orca::gpu::gles::Backend::set_default_copies_to_ram(true);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
