@@ -2355,7 +2355,7 @@ TEST_CASE(jit_profile_samples_name_the_guest_instruction) {
 // instruction of each mode is printed (the number the JIT work brings down).
 TEST_CASE(jit_cpu_bench_program) {
     const int modes = jit::host_can_execute() ? 3 : 1; // the interpreter everywhere
-    const std::vector<u8> file = test::bench::read_program(ORCA_PROGRAMS_DIR, "cpu_bench.dol");
+    const std::vector<u8> file = test::bench::read_program(ORCA_PROGRAMS_DIR, kScale > 1 ? "cpu_bench_short.dol" : "cpu_bench.dol");
     CHECK(!file.empty());
     std::vector<u32> logs[3];
     const char* names[3] = {"interpreter", "JIT", "JIT as the APK"};

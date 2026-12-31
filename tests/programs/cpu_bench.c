@@ -15,7 +15,9 @@
 #define VERTS 1024
 #define PARTS 512
 #define NODES 256
-#define ROUNDS 240
+#ifndef ROUNDS
+#define ROUNDS 240 /* cpu_bench_short (the sanitizer builds) is built with -DROUNDS=8 */
+#endif
 
 static float matrix[12] __attribute__((aligned(32)));
 static float in_v[VERTS * 3] __attribute__((aligned(32)));

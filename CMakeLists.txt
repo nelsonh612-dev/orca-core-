@@ -328,6 +328,15 @@ if(ORCA_BUILD_TESTS)
                 COMMENT "Building PowerPC test program ${prog}")
             list(APPEND PPC_OUTPUTS ${ODIR}/${prog}.elf ${ODIR}/${prog}.dol)
         endforeach()
+        # cpu_bench with few rounds: under ASan/UBSan the interpreter runs it in minutes, not hours
+        add_custom_command(
+            OUTPUT ${ODIR}/cpu_bench_short.elf ${ODIR}/cpu_bench_short.dol
+            COMMAND ${ORCA_PPC_CLANG} ${PPC_FLAGS} -DROUNDS=8 -c ${PDIR}/cpu_bench.c -o ${ODIR}/cpu_bench_short.o
+            COMMAND ${ORCA_PPC_LLD} -T ${PDIR}/link.ld ${ODIR}/crt0.o ${ODIR}/runtime.o ${ODIR}/cpu_bench_short.o -o ${ODIR}/cpu_bench_short.elf
+            COMMAND orca_elf2dol ${ODIR}/cpu_bench_short.elf ${ODIR}/cpu_bench_short.dol
+            DEPENDS ${PDIR}/cpu_bench.c ${PDIR}/common.h ${PDIR}/link.ld ${ODIR}/crt0.o ${ODIR}/runtime.o orca_elf2dol
+            COMMENT "Building PowerPC test program cpu_bench_short")
+        list(APPEND PPC_OUTPUTS ${ODIR}/cpu_bench_short.elf ${ODIR}/cpu_bench_short.dol)
         # Apploader: flat binary loaded at 0x81200000 by the HLE IPL.
         add_custom_command(
             OUTPUT ${ODIR}/apploader.bin
