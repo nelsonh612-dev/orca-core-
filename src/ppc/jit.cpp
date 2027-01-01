@@ -2821,7 +2821,9 @@ void Jit::tlb_fill(u32 ea, bool write) {
     }
     if (host == nullptr) return;
     if (write && !locked && (bus_.is_code_page(pp) || bus_.observes_cpu_writes() || bus_.is_watched_page(pp))) return;
-    TlbEntry& en = tlb_[tlb_index(ea)];
+    const u32 idx = tlb_index(ea);
+    if (tlb_diff_[idx] == 0U) { tlb_diff_[idx] = 1U; tlb_diff_list_.push_back(static_cast<u16>(idx)); }
+    TlbEntry& en = tlb_[idx];
     const u32 tag = page | 1U;
     const u64 base = static_cast<u64>(reinterpret_cast<std::uintptr_t>(host)) - page;
     if (en.base != base || en.phys_page != pp) { en.read_tag = 0; en.write_tag = 0; } // another page: drop both kinds
@@ -2834,8 +2836,17 @@ void Jit::tlb_fill(u32 ea, bool write) {
 }
 
 void Jit::tlb_drop_writes_to(u32 phys_page) noexcept {
-    for (auto& en : tlb_)
-        if (en.write_tag != 0U && en.phys_page == phys_page) en.write_tag = 0;
+    for (auto* t : {&tlb_, &tlb_other_})
+        for (auto& en : *t)
+            if (en.write_tag != 0U && en.phys_page == phys_page) en.write_tag = 0;
+}
+
+void Jit::tlb_flush() noexcept {
+    tlb_.fill(TlbEntry{});
+    tlb_other_.fill(TlbEntry{});
+    tlb_other_valid_ = false;
+    tlb_diff_.fill(0U);
+    tlb_diff_list_.clear();
 }
 
 void Jit::tlb_check_context() {
@@ -2848,7 +2859,24 @@ void Jit::tlb_check_context() {
     now.cpu_observers = bus_.observes_cpu_writes();
     now.watch_page = bus_.watching() ? (bus_.watch_address() >> 12) + 1U : 0U;
     if (!(now == tlb_context_)) {
-        tlb_flush();
+        // the previous context's entries are kept; the new context gets its own saved
+        // entries back, or an empty cache. Only the data translation inputs differ
+        // between the two (MSR[DR]/[PR] around interrupts); anything else (BATs, HID4,
+        // the locked cache, CPU-write observers, a watched page) starts both empty.
+        TlbContext other_key = tlb_other_context_, now_key = now, old_key = tlb_context_;
+        other_key.watch_page = now_key.watch_page = old_key.watch_page = 0; // handled below
+        other_key.msr = now_key.msr = old_key.msr = 0;
+        const bool same_rest = now_key == old_key && now.watch_page == tlb_context_.watch_page;
+        const bool other_fits = tlb_other_valid_ && same_rest && now.msr == tlb_other_context_.msr && other_key == now_key;
+        if (!same_rest || (tlb_other_valid_ && !other_fits)) tlb_flush();
+        if (same_rest) {
+            // swap the differing entries: tlb_ becomes the new context's (saved, or empty),
+            // tlb_other_ keeps the one being left
+            for (const u16 k : tlb_diff_list_) std::swap(tlb_[k], tlb_other_[k]);
+            tlb_other_context_ = tlb_context_;
+            tlb_other_valid_ = true;
+            ++tlb_swaps_;
+        }
         // the watched page (diagnostics: who writes 0x800000CC) takes the slow path for
         // stores, the other pages keep their fastmem stores (with the whole map slow,
         // RE0 spent ~25 % of its translated code in slow stw/sth/stwu)

@@ -2457,3 +2457,51 @@ TEST_CASE(jit_game_bench_program) {
     }
 }
 #endif
+
+TEST_CASE(jit_keeps_the_translation_cache_of_each_data_context) {
+    if (!jit::host_can_execute()) return;
+    // With MSR[DR] DBAT0 maps EA 0-128 KiB to physical 0x40000; in real mode the same
+    // EA is physical. The code switches between the two with mtmsr (as interrupts and
+    // rfi do): each load must read its own context's memory, and the translation cache
+    // of the context being left is kept and swapped back (no refill on the next round).
+    Machine m(kCode);
+    m.code(kCode, {
+        D(32, 3, 4, 0x80),    // lwz r3, 0x80(r4)      DR on:  0x40000 + kData + 0x80
+        X31(146, 5, 0, 0),    // mtmsr r5 (DR off)
+        D(32, 6, 4, 0x80),    // lwz r6, 0x80(r4)      real:   kData + 0x80
+        D(36, 7, 4, 0x84),    // stw r7, 0x84(r4)      real:   kData + 0x84
+        X31(146, 8, 0, 0),    // mtmsr r8 (DR on)
+        D(32, 9, 4, 0x80),    // lwz r9, 0x80(r4)
+        D(32, 10, 4, 0x84),   // lwz r10, 0x84(r4)     DR on:  0x40000 + kData + 0x84
+        D(14, 11, 11, 1),     // addi r11, r11, 1
+        B(-32),               // back to the start
+    });
+    m.bus.write32(0x40000U + kData + 0x80, 0xAAAA0001U);
+    m.bus.write32(0x40000U + kData + 0x84, 0xCCCC0003U);
+    m.bus.write32(kData + 0x80, 0xBBBB0002U);
+    m.s().pc = kCode;
+    m.s().msr = MSR_DR;
+    m.s().dbat[0] = BatPair{0x00000003U, 0x00040002U}; // EA 0, 128 KiB -> 0x40000, read/write
+    m.s().gpr[4] = kData;
+    m.s().gpr[5] = 0;
+    m.s().gpr[7] = 0x77777777U;
+    m.s().gpr[8] = MSR_DR;
+    Jit j(*m.cpu, m.bus);
+    auto one_round = [&] {
+        const u32 r = m.s().gpr[11];
+        for (int k = 0; k < 64 && m.s().gpr[11] == r; ++k) (void)run_jit(j, 1);
+    };
+    one_round();
+    one_round();
+    const u64 fills = j.stats().tlb_fill_calls;
+    for (int k = 0; k < 4; ++k) one_round();
+    CHECK_EQ(m.s().gpr[3], 0xAAAA0001U);
+    CHECK_EQ(m.s().gpr[6], 0xBBBB0002U);
+    CHECK_EQ(m.s().gpr[9], 0xAAAA0001U);
+    CHECK_EQ(m.s().gpr[10], 0xCCCC0003U);
+    u32 v = 0;
+    CHECK(m.bus.read32(kData + 0x84, v) == mem::BusStatus::Ok);
+    CHECK_EQ(v, 0x77777777U);
+    CHECK(j.tlb_context_swaps() >= 8U);
+    CHECK_EQ(j.stats().tlb_fill_calls, fills); // the saved entries served the later rounds
+}

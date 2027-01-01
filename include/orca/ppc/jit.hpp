@@ -220,7 +220,8 @@ private:
 
     Result interpret();
     void tlb_fill(u32 ea, bool write);
-    void tlb_flush() noexcept { tlb_.fill(TlbEntry{}); }
+    // Empties the translation cache and the one kept for the other context.
+    void tlb_flush() noexcept;
     void tlb_drop_writes_to(u32 phys_page) noexcept;
     void tlb_check_context();
     void link_check_context();
@@ -276,6 +277,19 @@ private:
     // 1024 entries (4 MiB of guest pages): with 256 the working sets of RE0 and the
     // GBIE08 mansion kept evicting each other (over a million refills per second)
     std::array<TlbEntry, kTlbEntries> tlb_{};
+    // The translation cache of the previous data context (RE0: ~23k interrupts per s,
+    // each one into real mode (MSR[DR] = 0) and back with rfi, flushed and refilled the
+    // cache twice: ~110k fills per s). Kept here and swapped back when that context
+    // returns. tlb_diff_: the entries where tlb_ and tlb_other_ may differ (only those
+    // are swapped); with no saved context tlb_other_ is all empty.
+    std::array<TlbEntry, kTlbEntries> tlb_other_{};
+    bool tlb_other_valid_{false};
+    std::array<u8, kTlbEntries> tlb_diff_{};
+    std::vector<u16> tlb_diff_list_;
+    u64 tlb_swaps_{0};
+public:
+    u64 tlb_context_swaps() const noexcept { return tlb_swaps_; }
+private:
     bool overshoot_{false};
     // Dispatch table for exits whose target is only known at run time (blr, bctr):
     // translated code looks the target up here and jumps to its linked entry
@@ -308,7 +322,7 @@ private:
         bool cpu_observers{false};
         u32 watch_page{0}; // watched physical page + 1, 0 = none
         bool operator==(const TlbContext&) const = default;
-    } tlb_context_{};
+    } tlb_context_{}, tlb_other_context_{};
 
     Cpu& cpu_;
     mem::Bus& bus_;
