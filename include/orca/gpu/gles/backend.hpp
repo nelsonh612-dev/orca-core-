@@ -88,6 +88,11 @@ public:
     // EFB peeks, EFB pokes, presentation, EFB upload/download/statistics (in that order).
     std::array<u64, 8> gl_time_ns() const;
     std::array<u64, 8> gl_calls() const; // how many times each of those ran
+    // Draws with the ubershader: configuration drawn fewer times than the threshold,
+    // its specialized program still building, its build failed (since init)
+    std::array<u64, 3> ubershader_draws() const;
+    // "" when no specialized build failed, else how many and the first error
+    std::string specialization_failures();
     bool poke_pixel(u32 x, u32 y, bool depth, u32 value, std::string& error) override;
 
     // EFB transfer (24-bit colour and depth values, same layout as sw::Efb), of

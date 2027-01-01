@@ -891,6 +891,18 @@ void run_loop(Session* s) {
                             s->status += line;
                         }
                         last_gl = gl; last_gn = gn;
+                        // the ubershader is slow on a Mali: which draws still use it, and why
+                        static std::array<orca::u64, 3> last_uw{};
+                        const auto uw = s->backend->ubershader_draws();
+                        if (es > 0.0) {
+                            char b[200];
+                            std::snprintf(b, sizeof b, "\nubershader draws per emulated s: %.0f not drawn enough yet, %.0f program building, %.0f build failed",
+                                          static_cast<double>(uw[0] - last_uw[0]) / es, static_cast<double>(uw[1] - last_uw[1]) / es,
+                                          static_cast<double>(uw[2] - last_uw[2]) / es);
+                            s->status += b;
+                            if (const std::string f = s->backend->specialization_failures(); !f.empty()) s->status += "; specialized builds: " + f;
+                        }
+                        last_uw = uw;
                         last_calls = calls; last_ns = ns; last_cycles = cyc;
                     }
                 }

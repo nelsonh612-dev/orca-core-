@@ -464,7 +464,7 @@ struct Backend::Impl {
                 std::string e;
                 p = build_spec_program(job.src, e);
                 if (p != 0) glFinish(); // complete before the emulation's context uses it
-                else std::fprintf(stderr, "specialized shader: %s\n", e.c_str());
+                else { note_spec_error(e); std::fprintf(stderr, "specialized shader: %s\n", e.c_str()); }
                 bg_compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
                 ++bg_done;
             }
@@ -1132,10 +1132,23 @@ void main() {
             sp->values = v;
         }
         if (sp->state == 2) return sp->prog;
+        const DrawProg& p = pick_uncommon(sp);
+        if (&p == &main_prog) ++uber_why[sp->state < 0 ? 2 : (sp->state == 1 ? 1 : 0)];
+        return p;
+    }
+    // uber_why: ubershader draws whose configuration was drawn fewer times than the
+    // threshold (0), whose program was still building (1), whose build failed (2)
+    std::array<u64, 3> uber_why{};
+    u64 spec_failed{0};
+    std::mutex spec_error_mu;
+    std::string spec_error; // the first build failure's message
+    void spec_fail(Spec& sp) { sp.state = -1; ++spec_failed; }
+    const DrawProg& pick_uncommon(Spec* sp_) {
+        Spec* sp = sp_;
         if (sp->state == 1 && compile_thread) {
             if (!sp->built_done.load(std::memory_order_acquire)) return main_prog;
             sp->prog.id = sp->built.load(std::memory_order_relaxed);
-            if (sp->prog.id == 0) { sp->state = -1; return main_prog; }
+            if (sp->prog.id == 0) { spec_fail(*sp); return main_prog; }
             finish_spec(*sp);
             return sp->state == 2 ? sp->prog : main_prog;
         }
@@ -1153,13 +1166,17 @@ void main() {
         }
         return main_prog;
     }
+    void note_spec_error(const std::string& e) {
+        std::lock_guard<std::mutex> lk(spec_error_mu);
+        if (spec_error.empty()) spec_error = e.substr(0, 160);
+    }
     void start_spec(Spec& sp) {
         // the program written for this configuration (fragment_gen.cpp): the structural
         // registers resolved when the source is generated, as Dolphin's pixel shaders
         std::array<u32, 256> kv{};
         for (std::size_t i = 0; i < kSpecMasks.size(); ++i) kv[kSpecMasks[i].reg] = sp.values[i];
         const std::string src = specialized_fragment_shader(kv.data());
-        if (src.empty()) { sp.state = -1; return; }
+        if (src.empty()) { spec_fail(sp); note_spec_error("the specialized source could not be generated"); return; }
         const std::string full = frag_prefix + src;
         if (want_thread && !thread_tried) { thread_tried = true; compile_thread = start_compiler(); }
         if (compile_thread) {
@@ -1174,7 +1191,7 @@ void main() {
         }
         std::string e;
         sp.prog.id = build_spec_program(full, e);
-        if (sp.prog.id == 0) { sp.state = -1; std::fprintf(stderr, "specialized shader: %s\n", e.c_str()); return; }
+        if (sp.prog.id == 0) { spec_fail(sp); note_spec_error(e); std::fprintf(stderr, "specialized shader: %s\n", e.c_str()); return; }
         sp.state = 1;
         ++spec_builds;
     }
@@ -1182,9 +1199,12 @@ void main() {
         GLint ok = 0;
         glGetProgramiv(sp.prog.id, GL_LINK_STATUS, &ok);
         if (ok == 0) {
+            GLchar log[256] = {};
+            glGetProgramInfoLog(sp.prog.id, sizeof log, nullptr, log);
+            note_spec_error(std::string("link: ") + log);
             glDeleteProgram(sp.prog.id);
             sp.prog.id = 0;
-            sp.state = -1;
+            spec_fail(sp);
             return;
         }
         sp.prog.locate();
@@ -1917,6 +1937,12 @@ bool Backend::peek_pixel(u32 x, u32 y, u32& color, u32& depth, std::string& erro
 
 std::array<u64, 8> Backend::gl_time_ns() const { return impl_->gl_ns; }
 std::array<u64, 8> Backend::gl_calls() const { return impl_->gl_n; }
+std::array<u64, 3> Backend::ubershader_draws() const { return impl_->uber_why; }
+std::string Backend::specialization_failures() {
+    if (impl_->spec_failed == 0U) return {};
+    std::lock_guard<std::mutex> lk(impl_->spec_error_mu);
+    return std::to_string(impl_->spec_failed) + " failed (first: " + impl_->spec_error + ")";
+}
 
 std::string Backend::peek_report() const {
     char b[96];

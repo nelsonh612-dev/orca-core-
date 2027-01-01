@@ -1029,6 +1029,11 @@ TEST_CASE(gles_specialized_programs_draw) {
     }
     CHECK(t.gl.be->specialized_builds() >= 1U);
     CHECK(t.gl.be->specialized_draws() >= 1U);
+    // every draw is either specialized or counted with its ubershader reason
+    const auto uw = t.gl.be->ubershader_draws();
+    CHECK_EQ(uw[2], 0U);
+    CHECK(t.gl.be->specialization_failures().empty());
+    CHECK_EQ(t.gl.be->specialized_draws() + uw[0] + uw[1] + uw[2], t.gl.be->draws());
     const Diff d = t.diff();
     report("specialized", d);
     CHECK_EQ(d.color, 0U);

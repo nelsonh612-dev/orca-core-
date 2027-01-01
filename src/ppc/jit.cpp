@@ -465,7 +465,7 @@ struct Jit::Compiler {
     bool native_fp = false; // host FPCR is the default (round to nearest, no flush to zero, no default NaN)
     bool fast_fp = false;   // Jit::set_fast_fp
     void fp_fast(fpu::Op op, bool single, u8 va, u8 vb, u8 vc, u8 out);
-    u32 tlb_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
+    u32 tlb_off = 0, salt_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
     bool fastmem = false;           // Jit::set_fastmem: integer loads through Jit::fastmem_base_
     bool fast_stores = false;       // integer stores through the view too (store_map_base_ says where)
     // stfs/stfd... through the view (8e15950): off again, as before the "green screen"
@@ -721,7 +721,8 @@ void Jit::Compiler::tlb_probe(unsigned size, bool write, std::vector<Emitter::La
     e.add(true, 14, kSelf, 13, Shift::LSL, 5);      // 32-byte entries
     e.ldr(4, 15, 14, tlb_off + (write ? 4U : 0U));  // tag
     e.and_imm(false, 13, 1, 0xFFFFF000ULL);
-    e.orr_imm(false, 13, 13, 1);
+    e.eor(false, 15, 15, 13);                        // tag ^ page: the context's salt on a hit
+    e.ldr(4, 13, kSelf, salt_off);
     e.cmp(false, 15, 13);
     miss.push_back(e.b_cond(Cond::NE));
     if (size > 1U) {                                // the access stays inside the page
@@ -2821,10 +2822,8 @@ void Jit::tlb_fill(u32 ea, bool write) {
     }
     if (host == nullptr) return;
     if (write && !locked && (bus_.is_code_page(pp) || bus_.observes_cpu_writes() || bus_.is_watched_page(pp))) return;
-    const u32 idx = tlb_index(ea);
-    if (tlb_diff_[idx] == 0U) { tlb_diff_[idx] = 1U; tlb_diff_list_.push_back(static_cast<u16>(idx)); }
-    TlbEntry& en = tlb_[idx];
-    const u32 tag = page | 1U;
+    TlbEntry& en = tlb_[tlb_index(ea)];
+    const u32 tag = page | tlb_salt_;
     const u64 base = static_cast<u64>(reinterpret_cast<std::uintptr_t>(host)) - page;
     if (en.base != base || en.phys_page != pp) { en.read_tag = 0; en.write_tag = 0; } // another page: drop both kinds
     en.base = base;
@@ -2836,18 +2835,11 @@ void Jit::tlb_fill(u32 ea, bool write) {
 }
 
 void Jit::tlb_drop_writes_to(u32 phys_page) noexcept {
-    for (auto* t : {&tlb_, &tlb_other_})
-        for (auto& en : *t)
-            if (en.write_tag != 0U && en.phys_page == phys_page) en.write_tag = 0;
+    for (auto& en : tlb_)
+        if (en.write_tag != 0U && en.phys_page == phys_page) en.write_tag = 0;
 }
 
-void Jit::tlb_flush() noexcept {
-    tlb_.fill(TlbEntry{});
-    tlb_other_.fill(TlbEntry{});
-    tlb_other_valid_ = false;
-    tlb_diff_.fill(0U);
-    tlb_diff_list_.clear();
-}
+void Jit::tlb_flush() noexcept { tlb_.fill(TlbEntry{}); }
 
 void Jit::tlb_check_context() {
     const CpuState& s = cpu_.state_;
@@ -2859,24 +2851,14 @@ void Jit::tlb_check_context() {
     now.cpu_observers = bus_.observes_cpu_writes();
     now.watch_page = bus_.watching() ? (bus_.watch_address() >> 12) + 1U : 0U;
     if (!(now == tlb_context_)) {
-        // the previous context's entries are kept; the new context gets its own saved
-        // entries back, or an empty cache. Only the data translation inputs differ
-        // between the two (MSR[DR]/[PR] around interrupts); anything else (BATs, HID4,
-        // the locked cache, CPU-write observers, a watched page) starts both empty.
-        TlbContext other_key = tlb_other_context_, now_key = now, old_key = tlb_context_;
-        other_key.watch_page = now_key.watch_page = old_key.watch_page = 0; // handled below
-        other_key.msr = now_key.msr = old_key.msr = 0;
-        const bool same_rest = now_key == old_key && now.watch_page == tlb_context_.watch_page;
-        const bool other_fits = tlb_other_valid_ && same_rest && now.msr == tlb_other_context_.msr && other_key == now_key;
-        if (!same_rest || (tlb_other_valid_ && !other_fits)) tlb_flush();
-        if (same_rest) {
-            // swap the differing entries: tlb_ becomes the new context's (saved, or empty),
-            // tlb_other_ keeps the one being left
-            for (const u16 k : tlb_diff_list_) std::swap(tlb_[k], tlb_other_[k]);
-            tlb_other_context_ = tlb_context_;
-            tlb_other_valid_ = true;
-            ++tlb_swaps_;
-        }
+        // only MSR[DR]/[PR] changed (interrupts into real mode and rfi back): the entries
+        // of every such context stay, told apart by the salt in their tags. Anything else
+        // (BATs, HID4, the locked cache, CPU-write observers, a watched page) empties it.
+        TlbContext now_key = now, old_key = tlb_context_;
+        now_key.msr = old_key.msr = 0;
+        if (now_key == old_key) ++tlb_swaps_;
+        else tlb_flush();
+        tlb_salt_ = 1U + 2U * (((now.msr & MSR_DR) != 0U ? 1U : 0U) | ((now.msr & MSR_PR) != 0U ? 2U : 0U));
         // the watched page (diagnostics: who writes 0x800000CC) takes the slow path for
         // stores, the other pages keep their fastmem stores (with the whole map slow,
         // RE0 spent ~25 % of its translated code in slow stw/sth/stwu)
@@ -3026,6 +3008,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     c.native_fp = native_fp_;
     c.fast_fp = fast_fp_;
     c.tlb_off = static_cast<u32>(reinterpret_cast<const char*>(tlb_.data()) - reinterpret_cast<const char*>(this));
+    c.salt_off = static_cast<u32>(reinterpret_cast<const char*>(&tlb_salt_) - reinterpret_cast<const char*>(this));
     c.ext_line_addr = reinterpret_cast<u64>(&cpu_.external_line_);
     c.epoch_off = static_cast<u32>(reinterpret_cast<const char*>(&bus_write_epoch_) - reinterpret_cast<const char*>(this));
     c.dispatch_off = static_cast<u32>(reinterpret_cast<const char*>(dispatch_.data()) - reinterpret_cast<const char*>(this));
@@ -3036,7 +3019,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     c.return_stack = return_stack_;
     // both must be reachable with scaled LDR offsets from x21 (they are the first members)
     if (c.fastmem_off >= 32768U || (c.fastmem_off & 7U) != 0U || c.store_map_off >= 32768U || (c.store_map_off & 7U) != 0U ||
-        c.stamps_off >= 32768U || (c.stamps_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
+        c.stamps_off >= 32768U || (c.stamps_off & 7U) != 0U || c.tlb_off + 24U >= 16384U || c.salt_off >= 16384U || (c.salt_off & 3U) != 0U || c.epoch_off >= 32768U || (c.tlb_off & 7U) != 0U || (c.epoch_off & 7U) != 0U ||
         c.link_ctx_off >= 16384U || (c.link_ctx_off & 3U) != 0U || c.dispatch_off >= (1U << 24) ||
         (c.dispatch_off & 7U) != 0U || c.time_off + 24U >= 32768U || (c.time_off & 7U) != 0U ||
         c.exit_off + 16U >= 16384U || (c.exit_off & 7U) != 0U || c.rs_off + 8U >= 32768U || (c.rs_off & 7U) != 0U) {

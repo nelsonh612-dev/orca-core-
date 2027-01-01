@@ -276,16 +276,13 @@ private:
     } time_{};
     // 1024 entries (4 MiB of guest pages): with 256 the working sets of RE0 and the
     // GBIE08 mansion kept evicting each other (over a million refills per second)
+    // The data context (MSR[DR], MSR[PR]) in the low bits of each entry's tags: a page's
+    // entry answers only in the context that filled it, so the entries of both contexts
+    // stay when interrupts go to real mode and back with rfi (RE0: ~23k per s; emptying
+    // the cache each time cost ~110k refills per s). The translated probe compares
+    // tag ^ page with this value (odd: 1, 3, 5, 7; 0 is an empty tag).
+    u32 tlb_salt_{1};
     std::array<TlbEntry, kTlbEntries> tlb_{};
-    // The translation cache of the previous data context (RE0: ~23k interrupts per s,
-    // each one into real mode (MSR[DR] = 0) and back with rfi, flushed and refilled the
-    // cache twice: ~110k fills per s). Kept here and swapped back when that context
-    // returns. tlb_diff_: the entries where tlb_ and tlb_other_ may differ (only those
-    // are swapped); with no saved context tlb_other_ is all empty.
-    std::array<TlbEntry, kTlbEntries> tlb_other_{};
-    bool tlb_other_valid_{false};
-    std::array<u8, kTlbEntries> tlb_diff_{};
-    std::vector<u16> tlb_diff_list_;
     u64 tlb_swaps_{0};
 public:
     u64 tlb_context_swaps() const noexcept { return tlb_swaps_; }
@@ -322,7 +319,7 @@ private:
         bool cpu_observers{false};
         u32 watch_page{0}; // watched physical page + 1, 0 = none
         bool operator==(const TlbContext&) const = default;
-    } tlb_context_{}, tlb_other_context_{};
+    } tlb_context_{};
 
     Cpu& cpu_;
     mem::Bus& bus_;
