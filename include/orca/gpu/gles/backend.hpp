@@ -84,6 +84,10 @@ public:
     bool sync_stats(bool bbox, std::string& error) override;
     bool peek_pixel(u32 x, u32 y, u32& color, u32& depth, std::string& error) override;
     std::string peek_report() const;
+    // Diagnostics: host ns on the GPU thread in draws, XFB copies, texture copies, clears,
+    // EFB peeks, EFB pokes, presentation, EFB upload/download/statistics (in that order).
+    std::array<u64, 8> gl_time_ns() const;
+    std::array<u64, 8> gl_calls() const; // how many times each of those ran
     bool poke_pixel(u32 x, u32 y, bool depth, u32 value, std::string& error) override;
 
     // EFB transfer (24-bit colour and depth values, same layout as sw::Efb), of

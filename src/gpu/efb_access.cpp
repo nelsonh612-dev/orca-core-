@@ -32,18 +32,44 @@ Decoded decode(u32 offset) { return {(offset & 0xFFFU) >> 2, (offset >> 12) & 0x
 bool inside(u32 x, u32 y) { return x < sw::kEfbWidth && y < sw::kEfbHeight; }
 } // namespace
 
-// With a GPU thread the access runs there once it has caught up (Dolphin's dual core
-// waits for the GPU on EFB accesses too).
+// Reads run on the GPU thread once it has caught up (Dolphin's dual core waits for the
+// GPU on EFB peeks too). Writes are queued behind the commands sent before them and the
+// CPU goes on (Dolphin's dual core: EFB pokes are non-blocking events); a later read
+// runs after them. A queued write that fails is reported by the next CPU access.
+bool EfbAccess::take_late_error() {
+    if (!late_failed_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(late_mutex_);
+    error_ = late_error_;
+    return true;
+}
+
+std::string EfbAccess::mmio_error() const { return error_; }
+
 bool EfbAccess::mmio_read(u32 offset, unsigned size, u64& value) {
+    if (take_late_error()) return false;
     bool ok = false;
     gpu_.run_on_gpu([&] { ok = read_on_gpu(offset, size, value); });
     return ok;
 }
 
 bool EfbAccess::mmio_write(u32 offset, unsigned size, u64 value) {
-    bool ok = false;
-    gpu_.run_on_gpu([&] { ok = write_on_gpu(offset, size, value); });
-    return ok;
+    if (take_late_error()) return false;
+    // what does not depend on the GPU's state is checked now
+    if (size != 4U) return fail("EFB: only 32-bit CPU writes are implemented");
+    if ((offset & 0x800000U) != 0U) return fail("EFB: Z+colour write (address bit 23) is not documented");
+    if (gpu_.thread() == nullptr) { // no GPU thread: the write happens now and reports now
+        std::string e;
+        return write_on_gpu(offset, size, value, e) || fail(std::move(e));
+    }
+    gpu_.post_on_gpu([this, offset, size, value] {
+        if (late_failed_.load(std::memory_order_acquire)) return;
+        std::string e; // not error_: the CPU thread owns that one
+        if (write_on_gpu(offset, size, value, e)) return;
+        std::lock_guard<std::mutex> lk(late_mutex_);
+        late_error_ = std::move(e);
+        late_failed_.store(true, std::memory_order_release);
+    });
+    return true;
 }
 
 bool EfbAccess::read_on_gpu(u32 offset, unsigned size, u64& value) {
@@ -80,12 +106,12 @@ bool EfbAccess::read_on_gpu(u32 offset, unsigned size, u64& value) {
     return true;
 }
 
-bool EfbAccess::write_on_gpu(u32 offset, unsigned size, u64 value) {
-    if (size != 4U) return fail("EFB: only 32-bit CPU writes are implemented");
+bool EfbAccess::write_on_gpu(u32 offset, unsigned size, u64 value, std::string& error) {
+    if (size != 4U) { error = "EFB: only 32-bit CPU writes are implemented"; return false; }
     const Decoded d = decode(offset);
-    if (d.zc) return fail("EFB: Z+colour write (address bit 23) is not documented");
+    if (d.zc) { error = "EFB: Z+colour write (address bit 23) is not documented"; return false; }
     const u32 fmt = gpu_.bp().reg(bp::ZCOMPARE) & 7U;
-    if (fmt > 3U) return fail("EFB: CPU write in pixel format 4-7 (YUV) is not implemented");
+    if (fmt > 3U) { error = "EFB: CPU write in pixel format 4-7 (YUV) is not implemented"; return false; }
     if (!inside(d.x, d.y)) return true;
     const auto v = static_cast<u32>(value);
     u32 stored;
@@ -98,7 +124,7 @@ bool EfbAccess::write_on_gpu(u32 offset, unsigned size, u64 value) {
         stored = v & 0xFFFFFFU;
     }
     std::string e;
-    if (!gpu_.efb_poke(d.x, d.y, d.z, stored, e)) return fail("EFB: " + e);
+    if (!gpu_.efb_poke(d.x, d.y, d.z, stored, e)) { error = "EFB: " + e; return false; }
     return true;
 }
 

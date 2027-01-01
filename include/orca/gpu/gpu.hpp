@@ -71,6 +71,9 @@ public:
     GpuThread* thread() const noexcept { return thread_; }
     // `fn` on the GPU thread once it has caught up (on this thread without one).
     void run_on_gpu(const std::function<void()>& fn);
+    // Runs fn on the GPU thread after the commands queued before it, without waiting
+    // (Dolphin's dual core queues EFB pokes the same way); no GPU thread: runs it now.
+    void post_on_gpu(std::function<void()> fn);
     // calls of run_on_gpu (EFB reads and writes by the CPU, statistics) and the host time
     // the CPU thread spent waiting in them
     u64 sync_calls() const noexcept { return sync_calls_; }

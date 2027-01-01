@@ -5,6 +5,7 @@
 // Pacing: the emulated time follows the wall clock (the thread waits when it
 // is ahead); when the phone is too slow the game runs slower instead of
 // skipping work.
+#include <array>
 #include "orca/frontend/emulator.hpp"
 #include "orca/frontend/audio_out.hpp"
 #include "orca/ios/iosc.hpp"
@@ -874,6 +875,22 @@ void run_loop(Session* s) {
                                           static_cast<double>(ns - last_ns) / 1e6 / es);
                             s->status += w;
                         }
+                        // where the GPU thread's time goes (host wall ms per emulated s, with the
+                        // number of calls): blocking GL calls show here even when off a core
+                        static std::array<orca::u64, 8> last_gl{}, last_gn{};
+                        const auto gl = s->backend->gl_time_ns(), gn = s->backend->gl_calls();
+                        if (es > 0.0) {
+                            static const char* const kinds[8] = {"draws", "XFB copies", "texture copies", "clears", "EFB reads", "EFB writes", "presentation", "EFB upload/download/stats"};
+                            std::string line = "\nGPU thread ms per emulated s by kind:";
+                            for (unsigned k = 0; k < 8; ++k) {
+                                char b[96];
+                                std::snprintf(b, sizeof b, "%s %s %.0f (%.0f calls)", k == 0 ? "" : ",", kinds[k],
+                                              static_cast<double>(gl[k] - last_gl[k]) / 1e6 / es, static_cast<double>(gn[k] - last_gn[k]) / es);
+                                line += b;
+                            }
+                            s->status += line;
+                        }
+                        last_gl = gl; last_gn = gn;
                         last_calls = calls; last_ns = ns; last_cycles = cyc;
                     }
                 }

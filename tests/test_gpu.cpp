@@ -1060,3 +1060,34 @@ TEST_CASE(gpu_late_read_back_skips_rows_the_cpu_wrote_since) { display_copy_on_a
 #endif
 
 TEST_MAIN("gpu")
+
+// With a GPU thread, CPU writes to the EFB are queued behind the commands sent before
+// them and the CPU goes on (Dolphin's dual core); a later read sees them. A queued write
+// the GPU cannot do (pixel format 4-7 set by a command before it) is reported by the
+// next CPU access, as the failed access itself would have been.
+TEST_CASE(efb_writes_do_not_wait_for_the_gpu_thread) {
+    system::System sys({});
+    sys.start_gpu_thread(nullptr, nullptr);
+    const u32 base = gpu::kEfbPhysicalBase;
+    auto addr = [&](u32 x, u32 y, bool z) { return base | (y << 12) | (x << 2) | (z ? 0x400000U : 0U); };
+    CHECK(sys.bus().write32(addr(10, 20, false), 0x11223344U) == mem::BusStatus::Ok);
+    CHECK(sys.bus().write32(addr(5, 6, true), 0x00ABCDEFU) == mem::BusStatus::Ok);
+    CHECK_EQ(sys.gpu().sync_calls(), 0U); // the writes did not wait
+    CHECK(sys.pixel_engine().mmio_write(hw::pe::ALPHAREAD, 2, 2));
+    u32 v = 0;
+    CHECK(sys.bus().read32(addr(10, 20, false), v) == mem::BusStatus::Ok);
+    CHECK_EQ(v, 0xFF223344U);
+    CHECK(sys.bus().read32(addr(5, 6, true), v) == mem::BusStatus::Ok);
+    CHECK_EQ(v, 0x00ABCDEFU);
+    CHECK_EQ(sys.gpu().sync_calls(), 2U); // the reads did
+    // BP ZCOMPARE = pixel format 4 (YUV8), then a write: accepted now, refused on the GPU thread
+    std::array<u8, 32> block{};
+    block[0] = 0x61; block[1] = static_cast<u8>(gpu::bp::ZCOMPARE); block[4] = 4;
+    sys.gpu_thread()->push_fifo(block);
+    CHECK(sys.bus().write32(addr(1, 1, false), 0x01020304U) == mem::BusStatus::Ok);
+    block[4] = 0; // back to RGB8_Z24, where a read by itself works
+    sys.gpu_thread()->push_fifo(block);
+    sys.gpu_thread()->wait_idle();
+    CHECK(sys.bus().read32(addr(1, 1, false), v) != mem::BusStatus::Ok); // the refused write
+    sys.stop_gpu_thread();
+}

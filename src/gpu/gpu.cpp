@@ -22,6 +22,11 @@ void Gpu::run_on_gpu(const std::function<void()>& fn) {
     }
 }
 
+void Gpu::post_on_gpu(std::function<void()> fn) {
+    if (thread_ != nullptr) thread_->post(std::move(fn));
+    else fn();
+}
+
 void Gpu::restamp(u32 handle, u64 epoch) {
     for (auto& r : gpu_xfbs_)
         if (r.handle == handle) { r.epoch = epoch; r.landing = false; }

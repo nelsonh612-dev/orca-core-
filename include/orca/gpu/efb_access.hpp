@@ -19,6 +19,8 @@
 //   * Z write: bits 0-23.
 //   * Only 32-bit accesses; pixel formats 4-7 (YUV) stop like drawing does.
 #pragma once
+#include <mutex>
+#include <atomic>
 #include "orca/gpu/gpu.hpp"
 #include "orca/hw/pixel_engine.hpp"
 #include "orca/memory/bus.hpp"
@@ -39,15 +41,20 @@ public:
     bool mmio_read(u32 offset, unsigned size, u64& value) override;
     bool mmio_write(u32 offset, unsigned size, u64 value) override;
     const char* mmio_name() const noexcept override { return "EFB"; }
-    std::string mmio_error() const override { return error_; }
+    std::string mmio_error() const override;
 
 private:
     bool read_on_gpu(u32 offset, unsigned size, u64& value);
-    bool write_on_gpu(u32 offset, unsigned size, u64 value);
+    bool write_on_gpu(u32 offset, unsigned size, u64 value, std::string& error);
     bool fail(std::string m) { error_ = std::move(m); return false; }
     Gpu& gpu_;
     hw::PixelEngine& pe_;
     std::string error_;
+    // a queued write that failed on the GPU thread: the next CPU access reports it
+    mutable std::mutex late_mutex_;
+    std::string late_error_;
+    std::atomic<bool> late_failed_{false};
+    bool take_late_error();
 };
 
 } // namespace orca::gpu

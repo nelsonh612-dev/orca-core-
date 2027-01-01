@@ -2,6 +2,7 @@
 #ifndef EGL_NO_X11
 #define EGL_NO_X11
 #endif
+#include "orca/core/host_timer.hpp"
 #include "orca/gpu/gles/backend.hpp"
 
 #include <sched.h>
@@ -633,6 +634,7 @@ struct Backend::Impl {
     u64 efb_gen{1};
     struct PeekTile { u64 gen{0}; std::vector<GLuint> color, depth; };
     std::vector<PeekTile> peek_tiles;
+    std::array<u64, 8> gl_ns{}, gl_n{}; // draws, XFB copies, texture copies, clears, peeks, pokes, presentation, EFB upload/download/stats
     u64 peeks{0}, peek_tile_reads{0};
     u32 tri_base{0};
 
@@ -1620,6 +1622,7 @@ void Backend::clear_batch() {
 bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& tev, const sw::TexSource& tex,
                     const sw::SlopeState& zslope, std::string& error) {
     if (tris_.empty() && hw_count_ == 0U) return true;
+    ++impl_->gl_n[0]; const core::HostTimer gl_timer(impl_->gl_ns[0]); // diagnostics: GPU thread time by kind
     const bool hw_batch = hw_count_ != 0U;
     Impl& g = *impl_;
     ++g.efb_gen; // the EFB peek tiles are stale from here
@@ -1860,6 +1863,7 @@ bool Backend::attach_stats(PixelStats* stats) {
 }
 
 bool Backend::sync_stats(bool bbox, std::string& error) {
+    ++impl_->gl_n[7]; const core::HostTimer gl_timer(impl_->gl_ns[7]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     if (!g.stats_supported || g.stats == nullptr) { error = "the GL implementation has no fragment storage buffers/images"; return false; }
     if (!(bbox ? g.stats->bbox_armed : g.stats->quads_armed)) {
@@ -1880,6 +1884,7 @@ bool Backend::sync_stats(bool bbox, std::string& error) {
 }
 
 bool Backend::peek_pixel(u32 x, u32 y, u32& color, u32& depth, std::string& error) {
+    ++impl_->gl_n[4]; const core::HostTimer gl_timer(impl_->gl_ns[4]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     ++g.peeks;
     const u32 tx = x / Impl::kPeekTile, ty = y / Impl::kPeekTile;
@@ -1910,6 +1915,9 @@ bool Backend::peek_pixel(u32 x, u32 y, u32& color, u32& depth, std::string& erro
     return true;
 }
 
+std::array<u64, 8> Backend::gl_time_ns() const { return impl_->gl_ns; }
+std::array<u64, 8> Backend::gl_calls() const { return impl_->gl_n; }
+
 std::string Backend::peek_report() const {
     char b[96];
     std::snprintf(b, sizeof b, "EFB reads by the CPU: %llu (%llu tile read-backs)", static_cast<unsigned long long>(impl_->peeks),
@@ -1918,6 +1926,7 @@ std::string Backend::peek_report() const {
 }
 
 bool Backend::poke_pixel(u32 x, u32 y, bool depth, u32 value, std::string& error) {
+    ++impl_->gl_n[5]; const core::HostTimer gl_timer(impl_->gl_ns[5]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     ++g.efb_gen;
     const GLuint v = value & 0xFFFFFFU;
@@ -1928,6 +1937,7 @@ bool Backend::poke_pixel(u32 x, u32 y, bool depth, u32 value, std::string& error
 }
 
 void Backend::download(sw::Efb& efb, const sw::EfbRect& area, bool color, bool depth) {
+    ++impl_->gl_n[7]; const core::HostTimer gl_timer(impl_->gl_ns[7]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     const int x0 = static_cast<int>(area.x0), y0 = static_cast<int>(area.y0);
     const int w = static_cast<int>(area.x1) - x0, h = static_cast<int>(area.y1) - y0;
@@ -2004,6 +2014,7 @@ void Backend::download(sw::Efb& efb, const sw::EfbRect& area, bool color, bool d
 bool Backend::packed_readback() const noexcept { return impl_->pack_state == 1; }
 
 bool Backend::encode_xfb(const sw::XfbPlan& plan, u32& handle, std::string& error) {
+    ++impl_->gl_n[1]; const core::HostTimer gl_timer(impl_->gl_ns[1]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     const int w = static_cast<int>(plan.width / 2U), h = static_cast<int>(plan.lines);
     if (w <= 0 || h <= 0 || w > kW / 2 || h > Impl::kXfbMaxLines || plan.rows.size() != plan.lines) {
@@ -2149,6 +2160,7 @@ void Backend::drop_xfb(u32 handle) {
 }
 
 bool Backend::encode_texture_copy(const sw::TexCopyPlan& plan, u32& handle, std::string& error) {
+    ++impl_->gl_n[2]; const core::HostTimer gl_timer(impl_->gl_ns[2]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     const u32 row = plan.row_bytes();
     const int w = static_cast<int>(row / 4U), h = static_cast<int>(plan.blocks_y);
@@ -2293,6 +2305,7 @@ bool Backend::xfb_on_gpu(u32 handle) const noexcept {
 
 bool Backend::present_xfb(u32 handle, u32 first_line, u32 line_step, u32 width, u32 height, u32 target, bool flip,
                           std::string& error) {
+    ++impl_->gl_n[6]; const core::HostTimer gl_timer(impl_->gl_ns[6]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     if (!g.ensure_show(error)) return false;
     for (std::size_t k = 0; k < g.xfb_slot.size(); ++k) {
@@ -2321,6 +2334,7 @@ bool Backend::present_xfb(u32 handle, u32 first_line, u32 line_step, u32 width, 
 }
 
 bool Backend::present_rgba(std::span<const u8> rgba, u32 width, u32 height, u32 target, bool flip, std::string& error) {
+    ++impl_->gl_n[6]; const core::HostTimer gl_timer(impl_->gl_ns[6]); // diagnostics: GPU thread time by kind
     Impl& g = *impl_;
     if (!g.ensure_show(error)) return false;
     if (width == 0U || height == 0U || rgba.size() < static_cast<std::size_t>(width) * height * 4U) {
@@ -2359,6 +2373,7 @@ bool Backend::present_rgba(std::span<const u8> rgba, u32 width, u32 height, u32 
 }
 
 bool Backend::clear_efb(const sw::CopyArea& a, const sw::ClearPlan& c, std::string& error) {
+    ++impl_->gl_n[3]; const core::HostTimer gl_timer(impl_->gl_ns[3]); // diagnostics: GPU thread time by kind
     ++impl_->efb_gen;
     Impl& g = *impl_;
     if (c.color && !c.whole && g.xfb_state == 0) { // its vertex array
@@ -2425,6 +2440,7 @@ bool Backend::clear_efb(const sw::CopyArea& a, const sw::ClearPlan& c, std::stri
 }
 
 void Backend::upload(const sw::Efb& efb, const sw::EfbRect& area) {
+    ++impl_->gl_n[7]; const core::HostTimer gl_timer(impl_->gl_ns[7]); // diagnostics: GPU thread time by kind
     ++impl_->efb_gen;
     Impl& g = *impl_;
     const int x0 = static_cast<int>(area.x0), y0 = static_cast<int>(area.y0);
