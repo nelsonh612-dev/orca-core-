@@ -68,8 +68,10 @@ bool fetch(Reader& r, u32 desc, u32 bytes, unsigned array, const CpState& cp, me
     if (desc == vcf::DIRECT) { p = r.take(bytes); return true; }
     const u32 idx = desc == vcf::INDEX8 ? *r.take(1) : be16(r.take(2));
     if (index_out != nullptr) *index_out = idx;
-    buf.resize(bytes);
     const u32 addr = (cp.array_base[array] + idx * cp.array_stride[array] + extra_offset) & mask;
+    // the element in place when it lies in one RAM region (as dma_read would copy it)
+    if (const u8* at = bus.ram_pointer(addr, bytes); at != nullptr) { p = at; return true; }
+    buf.resize(bytes);
     if (bus.dma_read(addr, buf) != mem::BusStatus::Ok) {
         char b[96];
         std::snprintf(b, sizeof b, "vertex array %u element %u at %08X is outside RAM", array, idx, addr);
