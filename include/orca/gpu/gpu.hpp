@@ -103,7 +103,19 @@ public:
         if (sink != nullptr && s.tracked)
             pe_.set_stats_sync([this, sink](bool bbox, std::string& e) {
                 bool ok = false;
-                run_on_gpu([&] { ok = flush_draws(e) && sink->sync_stats(bbox, e); });
+                run_on_gpu([&] {
+                    PixelStats& st = pe_.stats();
+                    bool& read = bbox ? st.bbox_read : st.quads_read;
+                    if (st.lazy && (bbox ? st.bbox_armed : st.quads_armed) && !read) {
+                        // not counted yet (PixelStats::lazy): the values as armed; counting from now
+                        ok = flush_draws(e);
+                        read = true;
+                        ++st.reads_before_counting;
+                        ++st.epoch; // the next draw uploads them to the GPU's counters
+                        return;
+                    }
+                    ok = flush_draws(e) && sink->sync_stats(bbox, e);
+                });
                 return ok;
             });
         else
@@ -215,7 +227,7 @@ private:
     // backend's current value first.
     bool sync_stats_before_cpu_write(bool bbox, std::string& error) {
         PixelStats& s = pe_.stats();
-        if (renderer_.sink() == nullptr || !s.tracked || !(bbox ? s.bbox_armed : s.quads_armed)) return true;
+        if (renderer_.sink() == nullptr || !s.tracked || !(bbox ? s.counting_bbox() : s.counting_quads())) return true;
         return renderer_.sink()->sync_stats(bbox, error);
     }
     mem::Bus& bus_;

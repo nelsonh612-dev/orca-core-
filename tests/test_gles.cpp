@@ -11,6 +11,7 @@
 #include "test_port.hpp"
 #include "game_bench.hpp"
 
+#include <random>
 #include <chrono>
 #include <thread>
 #include <GLES3/gl32.h>
@@ -1899,4 +1900,75 @@ int main(int argc, char** argv) {
     g_specialized = specialized;
     gles::Backend::set_default_specialization(specialized ? 0 : -1, false);
     return ::orca::test::run_all(specialized ? "gles-specialized" : "gles");
+}
+
+// Every configuration the hardware accepts must give a specialized program that compiles
+// and links: a failed one leaves its draws on the ubershader for the rest of the session
+// (slow on a Mali). Random values in all the registers the programs are specialized on.
+TEST_CASE(gles_specialized_programs_build_for_any_configuration) {
+    CHECK(g_ctx->make_current()); // a GPU thread of an earlier test may have released it
+    Twin t;
+    t.scene();
+    t.quad(0, 0, 32, 16, -0.5f, 0x3366CCFFU);
+    CHECK(t.run()); // the backend and its context are up
+    std::mt19937 rng(12345);
+    std::array<u32, 256> regs{};
+    unsigned failed = 0;
+    std::string first;
+    const int n = 300;
+    for (int k = 0; k < n; ++k) {
+        for (auto& r : regs) r = rng();
+        // a realistic share of small stage counts as well as all 16
+        if ((k & 1) == 0) regs[0x00] = (regs[0x00] & ~0x3C00U) | ((rng() % 4U) << 10);
+        const std::string e = t.gl.be->check_specialized_build(regs.data());
+        if (!e.empty()) {
+            if (failed++ < 3) std::printf("    configuration %d: %s\n", k, e.substr(0, 400).c_str());
+            if (first.empty()) first = e;
+        }
+    }
+    std::printf("    %u of %d random configurations failed\n", failed, n);
+    CHECK_EQ(failed, 0U);
+}
+
+// Lazy statistics (the APK's setting): armed box/counters are not counted on the GPU
+// until the CPU reads them; that first read gets the values as armed and is counted in
+// reads_before_counting. Once read, they are counted exactly (same as the software
+// renderer) from the next BP 0x55-0x57 on.
+TEST_CASE(gles_statistics_counted_once_the_game_reads_them) {
+    CHECK(g_ctx->make_current());
+    gles::Backend::set_default_lazy_stats(true);
+    {
+        Twin t;
+        auto pe = [](Side& s, u32 off, bool& ok) { u64 v = 0; ok = s.pe.mmio_read(off, 2, v) && ok; return static_cast<u32>(v); };
+        t.scene();
+        t.bpw(bp::CLEAR_BBOX1, 0x3FFU); t.bpw(bp::CLEAR_BBOX2, 0x3FFU); t.bpw(bp::CLEAR_PIXEL_PERF, 0);
+        t.quad(101, 51, 7, 9, -0.5f, 0x00FF00FFU);
+        CHECK(t.run());
+        const PixelStats& st = t.gl.pe.stats();
+        CHECK(st.lazy);
+        CHECK(!st.counting_bbox());
+        CHECK(!st.counting_quads());
+        bool ok = true;
+        CHECK_EQ(pe(t.gl, 0x28, ok), 0U);    // not counted: the counters as armed
+        CHECK_EQ(pe(t.gl, 0x10, ok), 1023U); // the box as BP 0x55 set it
+        CHECK(ok);
+        CHECK_EQ(st.reads_before_counting, 2U);
+        CHECK(st.counting_bbox());
+        CHECK(st.counting_quads());
+        // armed again: now counted, as the software renderer does
+        t.bpw(bp::CLEAR_BBOX1, 0x3FFU); t.bpw(bp::CLEAR_BBOX2, 0x3FFU); t.bpw(bp::CLEAR_PIXEL_PERF, 0);
+        t.prim(0x90, {{0, 0, -0.5f, 0x204080FFU}, {8, 0, -0.5f, 0x204080FFU}, {0, 8, -0.5f, 0x204080FFU}});
+        t.quad(201, 61, 7, 9, -0.5f, 0x00FF00FFU);
+        CHECK(t.run());
+        unsigned diffs = 0;
+        for (u32 off = 0x10; off <= 0x2A; off += 2) {
+            const u32 a = pe(t.sw, off, ok), b = pe(t.gl, off, ok);
+            if (a != b && diffs++ < 4) std::printf("    PE %02X sw %u gl %u\n", off, a, b);
+        }
+        CHECK(ok);
+        CHECK_EQ(diffs, 0U);
+        CHECK(pe(t.gl, 0x28, ok) > 0U);
+        CHECK_EQ(st.reads_before_counting, 2U);
+    }
+    gles::Backend::set_default_lazy_stats(false);
 }

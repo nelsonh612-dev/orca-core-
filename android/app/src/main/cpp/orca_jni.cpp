@@ -240,6 +240,9 @@ bool start_gles(Session& s, std::string& error) {
     // Their read-backs cost up to 1-8 s per emulated second (RE0, RE GC's hall).
     // Display copies are still read back (the VI shows RAM when no copy fits).
     orca::gpu::gles::Backend::set_default_copies_to_ram(false);
+    // the Pixel Engine box/counters are counted on the GPU only once the game reads them
+    // (RE GC clears them every frame: every pixel paid atomics on shared counters)
+    orca::gpu::gles::Backend::set_default_lazy_stats(true);
     s.backend = std::make_unique<orca::gpu::gles::Backend>();
     if (!s.backend->init(error)) { s.backend.reset(); return false; }
     orca::gpu::gles::Backend* b = s.backend.get();
@@ -903,6 +906,15 @@ void run_loop(Session* s) {
                             if (const std::string f = s->backend->specialization_failures(); !f.empty()) s->status += "; specialized builds: " + f;
                         }
                         last_uw = uw;
+                        {
+                            const orca::gpu::PixelStats& st = sys->pixel_engine().stats();
+                            char b[220];
+                            std::snprintf(b, sizeof b, "\nPixel Engine statistics on the GPU: box %s, counters %s; %llu CPU reads before counting began (the values as armed)",
+                                          st.counting_bbox() ? "counted" : (st.bbox_armed ? "armed, not read yet: not counted" : "off"),
+                                          st.counting_quads() ? "counted" : (st.quads_armed ? "armed, not read yet: not counted" : "off"),
+                                          static_cast<unsigned long long>(st.reads_before_counting));
+                            s->status += b;
+                        }
                         last_calls = calls; last_ns = ns; last_cycles = cyc;
                     }
                 }

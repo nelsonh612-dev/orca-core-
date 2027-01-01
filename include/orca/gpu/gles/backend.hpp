@@ -93,6 +93,9 @@ public:
     std::array<u64, 3> ubershader_draws() const;
     // "" when no specialized build failed, else how many and the first error
     std::string specialization_failures();
+    // Builds the specialized program for these BP registers (256 values) now, on this
+    // thread: "" when it compiles and links, else the error. For tests.
+    std::string check_specialized_build(const u32* regs);
     bool poke_pixel(u32 x, u32 y, bool depth, u32 value, std::string& error) override;
 
     // EFB transfer (24-bit colour and depth values, same layout as sw::Efb), of
@@ -173,6 +176,9 @@ public:
     // stalls; the CPU and textures that do not match a copy see the old RAM. Display
     // copies are read back either way. Backends made after the call.
     static void set_default_copies_to_ram(bool on) noexcept;
+    // Pixel Engine bounding box and counters counted on the GPU only after the CPU read
+    // them once since they were armed (PixelStats::lazy). Off by default (exact).
+    static void set_default_lazy_stats(bool on) noexcept;
     bool copies_to_ram() const noexcept;
     bool hw_geometry() const override;
     void hw_primitive(Primitive prim, std::span<const sw::InputVertex> v) override;
@@ -216,6 +222,7 @@ private:
     static bool default_fast_attributes_;
     static bool default_hw_geometry_;
     static bool default_copies_to_ram_;
+    static bool default_lazy_stats_;
     static constexpr std::size_t kHwWords = 33; // words per hardware-geometry vertex
     std::vector<u32> hw_verts_;
     u64 hw_count_{0};                           // vertices in hw_verts_

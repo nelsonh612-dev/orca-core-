@@ -1841,8 +1841,8 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
                 glVertexAttribPointer(1 + k, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(vstride),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(v_at) + (2 + 4 * k) * sizeof(float)));
         // statistics: upload what the CPU changed (BP 0x55-0x57) and arm the shader
-        const bool bbox_on = g.stats != nullptr && g.stats_supported && g.stats->bbox_armed;
-        const bool quads_on = g.stats != nullptr && g.stats_supported && g.stats->quads_armed;
+        const bool bbox_on = g.stats != nullptr && g.stats_supported && g.stats->counting_bbox();
+        const bool quads_on = g.stats != nullptr && g.stats_supported && g.stats->counting_quads();
         if (g.stats_supported) {
             if ((bbox_on || quads_on) && g.stats->epoch != g.uploaded_epoch) {
                 GLuint v[9];
@@ -1879,6 +1879,7 @@ bool Backend::flush(const BpMemory& bp, const XfMemory& xf, const sw::TevState& 
 
 bool Backend::attach_stats(PixelStats* stats) {
     impl_->stats = stats;
+    if (stats != nullptr) stats->lazy = default_lazy_stats_;
     return impl_->stats_supported;
 }
 
@@ -1938,6 +1939,26 @@ bool Backend::peek_pixel(u32 x, u32 y, u32& color, u32& depth, std::string& erro
 std::array<u64, 8> Backend::gl_time_ns() const { return impl_->gl_ns; }
 std::array<u64, 8> Backend::gl_calls() const { return impl_->gl_n; }
 std::array<u64, 3> Backend::ubershader_draws() const { return impl_->uber_why; }
+
+std::string Backend::check_specialized_build(const u32* regs) {
+    std::array<u32, 74> v{};
+    std::array<u32, 256> kv{};
+    for (std::size_t i = 0; i < kSpecMasks.size(); ++i) kv[kSpecMasks[i].reg] = v[i] = regs[kSpecMasks[i].reg] & kSpecMasks[i].mask;
+    const std::string src = specialized_fragment_shader(kv.data());
+    if (src.empty()) return "the specialized source could not be generated";
+    std::string e;
+    const GLuint p = impl_->build_spec_program(impl_->frag_prefix + src, e);
+    if (p == 0) return e.empty() ? std::string("compile failed") : e;
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (ok == 0) {
+        GLchar log[512] = {};
+        glGetProgramInfoLog(p, sizeof log, nullptr, log);
+        e = std::string("link: ") + log;
+    }
+    glDeleteProgram(p);
+    return e;
+}
 std::string Backend::specialization_failures() {
     if (impl_->spec_failed == 0U) return {};
     std::lock_guard<std::mutex> lk(impl_->spec_error_mu);
@@ -2276,6 +2297,8 @@ bool Backend::default_fast_attributes_ = false;
 bool Backend::default_hw_geometry_ = false;
 bool Backend::default_copies_to_ram_ = true;
 void Backend::set_default_copies_to_ram(bool on) noexcept { default_copies_to_ram_ = on; }
+bool Backend::default_lazy_stats_ = false;
+void Backend::set_default_lazy_stats(bool on) noexcept { default_lazy_stats_ = on; }
 bool Backend::copies_to_ram() const noexcept { return !impl_ || impl_->readback; }
 void Backend::set_default_hw_geometry(bool on) noexcept { default_hw_geometry_ = on; }
 void Backend::set_default_fast_attributes(bool on) noexcept { default_fast_attributes_ = on; }

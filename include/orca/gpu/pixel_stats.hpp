@@ -33,6 +33,17 @@ struct PixelStats {
     // from that point on. `epoch` changes whenever the CPU side changes the values.
     bool bbox_armed{false}, quads_armed{false};
     u32 epoch{0};
+    // Counting on the GPU costs every pixel atomics on shared counters (very slow on a
+    // Mali) and turns off the early depth test. With `lazy` (set by the backend) the GPU
+    // counts only once the CPU has read the value since it was armed: until then a game
+    // that clears them every frame and never reads them pays nothing. That first read
+    // gets the values as armed (the box as set, counters 0) and is counted in
+    // `reads_before_counting`; from then on they are exact.
+    bool lazy{false};
+    bool bbox_read{false}, quads_read{false};
+    u64 reads_before_counting{0};
+    bool counting_bbox() const noexcept { return bbox_armed && (!lazy || bbox_read); }
+    bool counting_quads() const noexcept { return quads_armed && (!lazy || quads_read); }
 
     void set_bbox_bp(bool second, u32 value) noexcept {
         const unsigned o = second ? 2U : 0U;
