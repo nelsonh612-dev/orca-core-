@@ -686,10 +686,12 @@ void run(Session* s) {
     g_prof_tid.store(gettid());
     s->affinity = pin_to_fastest_cores();
 #ifdef ORCA_HAVE_GLES
-    // shader compiles (the driver's compiler is CPU work) on up to 3 threads on the
+    // shader compiles (the driver's compiler is CPU work) on up to 5 threads on the
     // little cores, away from the two emulation threads on the big ones
     if (const std::vector<int> little = slower_cores(); little.size() >= 2U)
-        orca::gpu::gles::Backend::set_default_compile_threads(static_cast<unsigned>(std::min<std::size_t>(3U, little.size())), little);
+        // all little cores but one (left to the audio and the system): RE0 still had 15
+        // programs waiting after 3 minutes with 3 threads (~4 s each on a Cortex-A55)
+        orca::gpu::gles::Backend::set_default_compile_threads(static_cast<unsigned>(std::min<std::size_t>(5U, little.size() - 1U)), little);
 #endif
     LOGI("emulation thread: %s", s->affinity.c_str());
 #ifdef ORCA_HAVE_GLES
@@ -825,12 +827,14 @@ void run_loop(Session* s) {
             s->status = b + s->renderer;
 #ifdef ORCA_HAVE_GLES
             if (s->backend) {
-                char g[480];
-                char how[160];
+                char g[720];
+                char how[240];
                 if (s->backend->specialization_thread())
-                    std::snprintf(how, sizeof how, ", %llu done on a thread in %.0f ms (%llu from the shader cache, %llu written to it)",
+                    std::snprintf(how, sizeof how, ", %llu done on %u threads in %.0f ms, %zu waiting (%llu from the shader cache, %llu written to it)",
                                   static_cast<unsigned long long>(s->backend->specialization_compiled()),
+                                  s->backend->compiler_threads(),
                                   static_cast<double>(s->backend->specialization_compile_ns()) / 1e6,
+                                  s->backend->compiles_waiting(),
                                   static_cast<unsigned long long>(s->backend->shader_cache_hits()),
                                   static_cast<unsigned long long>(s->backend->shader_cache_writes()));
                 else

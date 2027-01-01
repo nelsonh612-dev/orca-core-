@@ -311,6 +311,10 @@ struct Backend::Impl {
         int state{0};              // 0 not built, 1 compiling (in the background), 2 ready, -1 failed
         std::atomic<GLuint> built{0};   // compiler thread: the linked program
         std::atomic<bool> built_done{false};
+        // draws that used the ubershader while this program waited to be built: the
+        // compiler threads take the most drawn configuration first (a full-screen
+        // background drawn every frame before a one-off effect)
+        std::atomic<u32> waiting_draws{0};
     };
     // a deque: the compiler thread holds pointers to its entries
     std::unordered_map<u64, std::deque<Spec>> specs;
@@ -455,8 +459,12 @@ struct Backend::Impl {
                 std::unique_lock<std::mutex> lk(cmu);
                 ccv.wait(lk, [this] { return cquit || !jobs.empty(); });
                 if (cquit) break;
-                job = std::move(jobs.front());
-                jobs.pop_front();
+                // the most drawn waiting configuration first
+                auto best = jobs.begin();
+                for (auto it = jobs.begin(); it != jobs.end(); ++it)
+                    if (it->sp->waiting_draws.load(std::memory_order_relaxed) > best->sp->waiting_draws.load(std::memory_order_relaxed)) best = it;
+                job = std::move(*best);
+                jobs.erase(best);
             }
             GLuint p = 0;
             if (current) {
@@ -1146,7 +1154,10 @@ void main() {
     const DrawProg& pick_uncommon(Spec* sp_) {
         Spec* sp = sp_;
         if (sp->state == 1 && compile_thread) {
-            if (!sp->built_done.load(std::memory_order_acquire)) return main_prog;
+            if (!sp->built_done.load(std::memory_order_acquire)) {
+                sp->waiting_draws.fetch_add(1, std::memory_order_relaxed);
+                return main_prog;
+            }
             sp->prog.id = sp->built.load(std::memory_order_relaxed);
             if (sp->prog.id == 0) { spec_fail(*sp); return main_prog; }
             finish_spec(*sp);
@@ -2319,6 +2330,11 @@ void Backend::set_default_specialization_thread(bool on) noexcept { default_spec
 bool Backend::specialization_thread() const noexcept { return impl_->compile_thread; }
 u64 Backend::specialization_compile_ns() const noexcept { return impl_->bg_compile_ns.load(); }
 u64 Backend::specialization_compiled() const noexcept { return impl_->bg_done.load(); }
+unsigned Backend::compiler_threads() const noexcept { return static_cast<unsigned>(impl_->compilers.size()); }
+std::size_t Backend::compiles_waiting() {
+    std::lock_guard<std::mutex> lk(impl_->cmu);
+    return impl_->jobs.size();
+}
 void Backend::set_default_specialization(int threshold, bool background) noexcept {
     default_spec_threshold_ = threshold;
     default_spec_background_ = background;

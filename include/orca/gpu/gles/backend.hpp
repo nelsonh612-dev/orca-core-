@@ -161,6 +161,8 @@ public:
     bool specialization_thread() const noexcept;
     u64 specialization_compile_ns() const noexcept; // time the thread spent compiling
     u64 specialization_compiled() const noexcept;   // programs the thread finished
+    unsigned compiler_threads() const noexcept; // compiler threads running
+    std::size_t compiles_waiting();             // programs queued for them, not started yet
     // Attributes interpolated by the GPU (Dolphin's approach) instead of evaluated per
     // pixel from per-triangle slopes in the software rasterizer's operation order:
     // far less work per pixel, values can differ in the last bits (not bit-exact).

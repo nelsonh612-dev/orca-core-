@@ -26,12 +26,25 @@ android {
         }
     }
 
+    // Test builds are signed with a fixed key kept in the repository (orca-test.keystore,
+    // password "android", like the SDK's debug key): every CI build has the same signature,
+    // so a new APK installs over the previous one and the app's files (shader cache, NAND,
+    // memory cards) stay. The SDK's debug key is generated anew on each CI runner, so each
+    // APK had to be uninstalled first, losing them. Not for store distribution (that needs
+    // the owner's own private release key).
+    signingConfigs {
+        orcaTest {
+            storeFile file('orca-test.keystore')
+            storePassword 'android'
+            keyAlias 'orca-test'
+            keyPassword 'android'
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            // Test builds: optimised native code, signed with the SDK's debug key so the APK installs
-            // directly. Not for store distribution (that needs the owner's own release key).
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.orcaTest
         }
     }
 
