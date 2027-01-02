@@ -545,7 +545,7 @@ bool Gpu::on_primitive(Primitive prim, u8 vat, u16 count, u32 vertex_size, std::
             if (!v.skip) in.push_back(v);
         }
         sink->hw_primitive(prim, in);
-        renderer_.mark_pending(bp_, xf_, tev_, sw::TexSource{&bus_, phys_mask_, tmem_, thread_ != nullptr ? thread_->fifo_epoch() : 0U});
+        renderer_.mark_pending(bp_, xf_, tev_, sw::TexSource{&bus_, phys_mask_, tmem_, thread_ != nullptr ? thread_->fifo_epoch() : bus_.take_write_epoch()});
         return true;
     }
     sw::TexScale scale{};
@@ -565,7 +565,7 @@ bool Gpu::on_primitive(Primitive prim, u8 vat, u16 count, u32 vertex_size, std::
         out.emplace_back();
         sw::transform_vertex(xf_, in, scale, out.back());
     }
-    const sw::TexSource src{&bus_, phys_mask_, tmem_, thread_ != nullptr ? thread_->fifo_epoch() : 0U};
+    const sw::TexSource src{&bus_, phys_mask_, tmem_, thread_ != nullptr ? thread_->fifo_epoch() : bus_.take_write_epoch()};
     return renderer_.draw(prim, out, bp_, xf_, tev_, src, error);
 }
 

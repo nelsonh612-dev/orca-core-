@@ -661,7 +661,7 @@ bool System::try_idle_skip(u64 end) {
     if (!idle_candidate(pc, length)) return false;
     // one probe iteration, executed normally
     const ppc::CpuState before = st;
-    const u64 epoch = bus_.write_epoch(), mmio = bus_.mmio_accesses();
+    const u64 writes = bus_.writes(), mmio = bus_.mmio_accesses();
     const u64 cpi = config_.cycles_per_instruction;
     u64 steps = 0;
     for (; steps <= 16U * 4U; ++steps) {
@@ -676,7 +676,7 @@ bool System::try_idle_skip(u64 end) {
     }
     if (st.pc != pc) return true;
     const bool same = st.gpr == before.gpr && st.cr == before.cr && st.xer == before.xer && st.ctr == before.ctr &&
-                      st.lr == before.lr && st.msr == before.msr && bus_.write_epoch() == epoch &&
+                      st.lr == before.lr && st.msr == before.msr && bus_.writes() == writes &&
                       bus_.mmio_accesses() == mmio && !cpu_->external_interrupt();
     if (!same) return true;
     // proven endless? (no loads in the loop, interrupts off)

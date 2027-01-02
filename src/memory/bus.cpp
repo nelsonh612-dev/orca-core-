@@ -298,7 +298,7 @@ void Bus::set_watch(u32 address, u32 size, std::function<u32()> pc_source) {
 }
 
 void Bus::after_write(u32 address, u32 size, AccessSource src) {
-    ++write_epoch_;
+    ++writes_;
     if (watch_size_ != 0U && address < watch_address_ + watch_size_ && watch_address_ < static_cast<u64>(address) + size) {
         ++watch_hit_.count;
         watch_hit_.source = src;
@@ -313,7 +313,7 @@ void Bus::after_write(u32 address, u32 size, AccessSource src) {
     {
         const u64 end = static_cast<u64>(address) + size - 1U;
         const u32 last = static_cast<u32>(std::min<u64>(end >> kPageShift, kEpochPages - 1U));
-        for (u32 p = address >> kPageShift; p <= last && p < kEpochPages; ++p) page_epoch_[p] = write_epoch_;
+        for (u32 p = address >> kPageShift; p <= last && p < kEpochPages; ++p) page_epoch_[p] = write_epoch_ + 1U;
     }
     if (code_handler_) {
         const u32 first = address >> kPageShift;

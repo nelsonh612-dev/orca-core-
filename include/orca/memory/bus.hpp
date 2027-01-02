@@ -105,11 +105,14 @@ public:
     u8* ram_pointer(u32 address, u32 size) noexcept;
     void notify_external_write(u32 address, u32 size, AccessSource src);
 
-    // Write epochs for caches of memory contents (e.g. decoded textures): every write
-    // advances a global counter and stamps the 4 KiB pages it touches. A range is
-    // unchanged since epoch E when none of its pages was stamped after E. Only the
-    // first kEpochPages pages (physical 0 - 0x13FFFFFF: MEM1 and Wii MEM2) are tracked;
-    // ranges beyond always count as changed.
+    // Write epochs for caches of memory contents (e.g. decoded textures): a write stamps
+    // the 4 KiB pages it touches with epoch + 1, and a snapshot takes the epoch with
+    // take_write_epoch, which moves it past every stamp made so far. A range is
+    // unchanged since snapshot E when none of its pages was stamped after E. Writes do
+    // not store the epoch (JIT stores: no chain through memory from one store to the
+    // next), so the JIT and the interpreter stamp alike. Only the first kEpochPages
+    // pages (physical 0 - 0x13FFFFFF: MEM1 and Wii MEM2) are tracked; ranges beyond
+    // always count as changed.
     static constexpr u32 kEpochPages = 0x14000000U >> kPageShift;
     u64 write_epoch() const noexcept { return write_epoch_; }
     // The epoch for a snapshot of memory contents (checked later with unchanged_since):
@@ -117,6 +120,9 @@ public:
     // the epoch (no chain through memory between stores), so a plain write_epoch() can
     // see its own moment's stores as later ones (a spurious "changed", never a missed one).
     u64 take_write_epoch() noexcept { return ++write_epoch_; }
+    // Writes through the bus so far (the interpreter's, DMA; not JIT stores): a loop
+    // that wrote nothing keeps it (System::try_idle_skip)
+    u64 writes() const noexcept { return writes_; }
     // Accesses that reached an MMIO device (reads and writes, any source).
     u64 mmio_accesses() const noexcept { return mmio_accesses_; }
     bool unchanged_since(u32 address, u32 size, u64 epoch) const noexcept;
@@ -132,7 +138,7 @@ public:
     u64* write_epoch_pointer() noexcept { return &write_epoch_; }
     // a CPU store that went to the locked cache (not the bus) still counts as a write
     // for the stamp, so the JIT (which stamps every store it makes) stays in step
-    void count_cache_write() noexcept { ++write_epoch_; }
+    void count_cache_write() noexcept { ++writes_; }
     u64* page_epoch_pointer(u32 address) noexcept {
         return (address >> kPageShift) < kEpochPages ? &page_epoch_[address >> kPageShift] : nullptr;
     }
@@ -268,6 +274,7 @@ private:
     std::unique_ptr<u64[]> code_pages_;    // bitmap, kPageCount bits
     std::unique_ptr<u64[]> page_epoch_;    // kEpochPages write stamps
     u64 write_epoch_{0};
+    u64 writes_{0};
     u64 mmio_accesses_{0};
     std::vector<std::pair<std::size_t, WriteObserver>> observers_;
     std::vector<std::size_t> cpu_observer_ids_;

@@ -1231,7 +1231,7 @@ void main() {
         if (bus->unchanged_since(range.lo, range.size, u.epoch)) return true;
         if (readback || !u.zeroed) return false;
         const u32 size = u.row * u.lines; // dense rows (checked by the caller)
-        const u64 now = bus->write_epoch(); // before reading: a later write stamps past it
+        const u64 now = const_cast<mem::Bus*>(bus)->take_write_epoch(); // before reading: a later write stamps past it
         const u8* p = const_cast<mem::Bus*>(bus)->ram_pointer(u.dest, size);
         if (p == nullptr) return false;
         for (u32 i = 0; i < size; ++i)
