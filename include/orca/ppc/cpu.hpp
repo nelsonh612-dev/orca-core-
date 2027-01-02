@@ -83,6 +83,8 @@ public:
     // Advances the time base and the decrementer by `ticks` time-base ticks.
     // The tick rate relative to the CPU clock is the scheduler's job.
     void advance_timebase(u64 ticks) noexcept;
+    // exceptions taken since boot, by vector / 0x100 (diagnostics)
+    const std::array<u64, 16>& exceptions_taken() const noexcept { return exceptions_; }
 
     // Called with the physical 32-byte block address when icbi executes.
     using IcacheInvalidateHandler = std::function<void(u32 physical_block)>;
@@ -110,6 +112,7 @@ public:
     void add_retired(u64 n) noexcept { retired_ += n; }
 
 private:
+    std::array<u64, 16> exceptions_{};
     struct Outcome;
 
     Outcome execute(u32 ins);

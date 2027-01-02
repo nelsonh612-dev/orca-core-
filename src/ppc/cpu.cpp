@@ -72,6 +72,7 @@ void Cpu::advance_timebase(u64 ticks) noexcept {
 }
 
 void Cpu::deliver(Exception e, u32 srr0, u32 srr1_bits) {
+    ++exceptions_[(static_cast<u32>(e) >> 8) & 15U];
     if (e == Exception::DSI || e == Exception::ISI || e == Exception::Alignment || e == Exception::Program) {
         last_fault_ = Fault{e, state_};
         last_fault_->state.pc = srr0;

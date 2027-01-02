@@ -102,6 +102,7 @@ struct Session {
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> show_diagnostics{false};
+    std::string perf_hint{"not started"}; // the performance hint's state (emulation thread)
     std::atomic<pid_t> gpu_tid{0}; // the GPU thread (its CPU clock for the report) // full report while running (tap the status line)
     // where the emulation thread's wall time goes (ns since start; emulation thread only)
     struct AppTime {
@@ -727,6 +728,34 @@ void run(Session* s) {
 #endif
 }
 
+// Android's performance hint (ADPF, API 33+, loaded at run time: minSdk is 26): the
+// emulation and GPU threads with a target of one field (1/60 s) and the real work time
+// of each field reported, so the CPU governor raises the big cores' clock while the
+// emulation is behind (the Redmi 15C's fast cores were seen at 850-1621 MHz of 2000).
+struct PerfHint {
+    void* session{nullptr};
+    int (*report)(void*, int64_t){nullptr};
+    bool tried{false};
+    orca::u64 reports{0};
+    std::string state{"not started"};
+    void start(pid_t a, pid_t b) {
+        tried = true;
+        void* lib = dlopen("libandroid.so", RTLD_NOW);
+        if (lib == nullptr) { state = "libandroid.so not found"; return; }
+        using GetManager = void* (*)();
+        using Create = void* (*)(void*, const int32_t*, size_t, int64_t);
+        auto get = reinterpret_cast<GetManager>(dlsym(lib, "APerformanceHint_getManager"));
+        auto create = reinterpret_cast<Create>(dlsym(lib, "APerformanceHint_createSession"));
+        report = reinterpret_cast<int (*)(void*, int64_t)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        if (get == nullptr || create == nullptr || report == nullptr) { state = "unavailable (Android 13+ only)"; return; }
+        void* manager = get();
+        if (manager == nullptr) { state = "no manager"; return; }
+        int32_t tids[2] = {static_cast<int32_t>(a), static_cast<int32_t>(b)};
+        session = create(manager, tids, b != 0 ? 2U : 1U, 1000000000LL / 60);
+        state = session != nullptr ? "on" : "refused by the system";
+    }
+};
+
 void run_loop(Session* s) {
     using clock = std::chrono::steady_clock;
     const double hz = static_cast<double>(s->emu.cpu_hz());
@@ -734,6 +763,8 @@ void run_loop(Session* s) {
     orca::u64 cycles_start = s->emu.emulated_cycles();
     auto speed_t = clock::now();
     orca::u64 speed_c = cycles_start;
+    PerfHint hint;
+    const pid_t emu_tid = gettid();
     while (s->running) {
         if (s->paused) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -788,6 +819,12 @@ void run_loop(Session* s) {
         blit(*s);
 #endif
         const auto t_sleep = clock::now();
+        // the field's work (emulation + waiting for the GPU thread) to the performance hint
+        if (!hint.tried && (!s->gpu_threaded || s->gpu_tid.load() != 0)) hint.start(emu_tid, s->gpu_tid.load());
+        if (hint.session != nullptr &&
+            hint.report(hint.session, static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t_sleep - t_frame).count())) == 0)
+            ++hint.reports;
+        s->perf_hint = hint.state + " (" + std::to_string(hint.reports) + " reports)";
         // follow the wall clock
         const double emulated = static_cast<double>(s->emu.emulated_cycles() - cycles_start) / hz;
         const double wall = std::chrono::duration<double>(clock::now() - wall_start).count();
@@ -910,6 +947,29 @@ void run_loop(Session* s) {
                             if (const std::string f = s->backend->specialization_failures(); !f.empty()) s->status += "; specialized builds: " + f;
                         }
                         last_uw = uw;
+                        // exceptions and interrupts per emulated second (each one a real-mode
+                        // handler and an rfi: RE0 returned from ~23k per second)
+                        {
+                            static std::array<orca::u64, 16> last_ex{};
+                            static std::array<orca::u64, 15> last_pi{};
+                            const auto ex = sys->cpu().exceptions_taken();
+                            std::array<orca::u64, 15> pi{};
+                            for (unsigned i = 0; i < 15; ++i) pi[i] = sys->pi().raised(i);
+                            if (es > 0.0) {
+                                static const char* const kEx[16] = {"", "reset", "machine check", "DSI", "ISI", "external", "alignment", "program",
+                                                                    "FP unavailable", "decrementer", "", "", "syscall", "trace", "", "perf monitor"};
+                                static const char* const kPi[15] = {"ERR", "RSW", "DI", "SI", "EXI", "AI", "DSP", "MEM", "VI", "PE token", "PE finish", "CP", "DEBUG", "HSP", "IPC"};
+                                std::string line = "\nexceptions per emulated s:";
+                                for (unsigned i = 0; i < 16; ++i)
+                                    if (ex[i] != last_ex[i]) line += " " + std::string(kEx[i]) + " " + std::to_string(static_cast<long long>(static_cast<double>(ex[i] - last_ex[i]) / es));
+                                line += "; interrupts raised per emulated s:";
+                                for (unsigned i = 0; i < 15; ++i)
+                                    if (pi[i] != last_pi[i]) line += " " + std::string(kPi[i]) + " " + std::to_string(static_cast<long long>(static_cast<double>(pi[i] - last_pi[i]) / es));
+                                s->status += line;
+                            }
+                            last_ex = ex;
+                            last_pi = pi;
+                        }
                         {
                             const orca::gpu::PixelStats& st = sys->pixel_engine().stats();
                             char b[220];
@@ -972,6 +1032,7 @@ void run_loop(Session* s) {
                                   ms(n.wall, m.wall), ms(n.ecpu, m.ecpu), ms(n.gwait, m.gwait), ms(n.gthread, m.gthread), ms(n.gcpu, m.gcpu), ms(n.gpu, m.gpu),
                                   fast_core_clocks().c_str(), static_cast<unsigned long long>(s->audio_gaps.load()));
                     s->status += w;
+                    s->status += "; performance hint " + s->perf_hint;
                 }
                 // the emulation thread's profile first: on a Wii game the screen ended
                 // before it (RE0, where the CPU is what is slow)
