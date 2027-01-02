@@ -468,6 +468,7 @@ struct Jit::Compiler {
     u32 tlb_off = 0, salt_off = 0, epoch_off = 0; // offsets from x21 (Jit*) of tlb_ and bus_write_epoch_
     bool fastmem = false;           // Jit::set_fastmem: integer loads through Jit::fastmem_base_
     bool fast_stores = false;       // integer stores through the view too (store_map_base_ says where)
+    std::array<u32, 8> gqr_now{};   // the GQRs when the block is compiled (psq_integer_fast)
     // stfs/stfd... through the view (8e15950): off again, as before the "green screen"
     // version, while the colour noise since that version is not explained
     bool fast_fp_stores = false;
@@ -523,6 +524,8 @@ struct Jit::Compiler {
     void fast_store_check(unsigned size, std::vector<Emitter::Label>& fail);
     void fast_store_stamp(); // ++epoch, stamp of page x13 = epoch (x14, x15)
     void psq_float_store_value(unsigned fs, unsigned w);
+    void psq_integer_fast(u32 ins, unsigned fs, unsigned gq, bool indexed, Reg base, Reg index, bool store, unsigned w,
+                          bool update, unsigned ra, std::vector<Emitter::Label>& generic, Emitter::Label& done);
     void psq_integer_element(unsigned fs, unsigned k, unsigned type, unsigned esize);
     void psq_integer_loads(unsigned fs, unsigned type, unsigned esize, unsigned count, unsigned w, std::vector<std::size_t>* fault_sites);
     bool insn(u32 ins, u32 pc, u32 i, bool& ends);
@@ -1814,6 +1817,90 @@ void Jit::Compiler::psq_float_store_value(unsigned fs, unsigned w) {
     }
 }
 
+// psq_l / psq_st with the integer GQR the block was compiled with (games keep a GQR for
+// a routine): a check that the GQR still has that value, then the elements converted
+// together in a vector register (Dolphin's quantized paths do the same): stores scale,
+// FCVTZS (toward zero, saturating, NaN 0) and saturating narrowing to the type, as the
+// clamp of Cpu::op_psq; loads widen, SCVTF and scale. The store-map check, a fault in
+// the view or another GQR value go to `generic` (the general code right after).
+void Jit::Compiler::psq_integer_fast(u32 ins, unsigned fs, unsigned gq, bool indexed, Reg base, Reg index, bool store,
+                                     unsigned w, bool update, unsigned ra, std::vector<Emitter::Label>& generic, Emitter::Label& done) {
+    const u32 g = gqr_now[gq];
+    const unsigned type = store ? (g & 7U) : ((g >> 16) & 7U);
+    const unsigned esize = (type == 4U || type == 6U) ? 1U : 2U;
+    const unsigned count = w != 0U ? 1U : 2U;
+    const bool sign = type >= 6U;
+    const s32 scale = static_cast<s32>((store ? (g >> 8) : (g >> 24)) << 26) >> 26; // signed 6 bits
+    ld(T0, o.gqr + 4U * gq);
+    e.mov_imm(false, T1, g);
+    e.cmp(false, T0, T1);
+    generic.push_back(e.b_cond(Cond::NE));
+    if (indexed) {
+        e.add(false, 1, base, index);
+    } else {
+        const s32 disp = static_cast<s32>(static_cast<u32>(ins & 0xFFFU) << 20) >> 20;
+        if (base == ZR) e.mov_imm(false, 1, static_cast<u32>(disp));
+        else if (disp >= 0) e.add_imm(false, 1, base, static_cast<u32>(disp));
+        else e.sub_imm(false, 1, base, static_cast<u32>(-disp));
+    }
+    // v1.2d = 2^scale (stores) / 2^-scale (loads), exact
+    e.mov_imm(true, 3, static_cast<u64>(1023 + (store ? scale : -scale)) << 52);
+    e.emit(0x4E080C00U | 3U << 5 | 1U);                      // dup v1.2d, x3
+    const u32 fo = fpr_off(fs, 0);                           // ps0, ps1: 16 bytes
+    const unsigned bytes = esize * count;                    // 1, 2 or 4
+    const u32 ls_size = bytes == 1U ? 0x3C000000U : (bytes == 2U ? 0x7C000000U : 0xBC000000U);
+    if (store) {
+        std::vector<Emitter::Label> miss;
+        fast_store_check(bytes, miss);
+        e.emit(0x3DC00000U | (fo / 16U) << 10 | u32{kState} << 5 | 0U);   // ldr q0, [x19, ps0]
+        e.emit(0x6E60DC00U | 1U << 16);                                   // fmul v0.2d, v0.2d, v1.2d
+        e.emit(0x4EE1B800U);                                              // fcvtzs v0.2d, v0.2d
+        e.emit(sign ? 0x0EA14800U : 0x2EA12800U);                         // sqxtn / sqxtun v0.2s, v0.2d
+        e.emit(sign ? 0x0E614800U : 0x2E614800U);                         // sqxtn / uqxtn v0.4h, v0.4s
+        if (esize == 1U) e.emit(sign ? 0x0E214800U : 0x2E214800U);        // sqxtn / uqxtn v0.8b, v0.8h
+        else e.emit(0x0E201800U);                                         // rev16 v0.8b: big-endian halves
+        const std::size_t site = fm_sites.size();
+        fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+        e.emit(ls_size | 0x00206800U | 1U << 16 | u32{kFastmemBase} << 5); // str b0/h0/s0, [x29, x1]
+        fast_store_stamp();
+        if (update) st(1, gpr_off(ra));
+        // a miss or a fault: the general code (it redoes the access), out of line
+        const auto skip = e.b();
+        cold_begin();
+        fm_sites[site].second = static_cast<u32>(e.here());
+        for (auto l : miss) e.bind_here(l);
+        generic.push_back(e.b());
+        cold_end();
+        e.bind_here(skip);
+        done = e.b();
+    } else {
+        const std::size_t site = fm_sites.size();
+        fm_sites.push_back({static_cast<u32>(e.here()), 0U});
+        e.emit(ls_size | 0x00606800U | 1U << 16 | u32{kFastmemBase} << 5); // ldr b0/h0/s0, [x29, x1]
+        if (esize == 2U) e.emit(0x0E201800U);                             // rev16 v0.8b
+        else e.emit(sign ? 0x0F08A400U : 0x2F08A400U);                    // sxtl / uxtl v0.8h, v0.8b
+        e.emit(sign ? 0x0F10A400U : 0x2F10A400U);                         // sxtl / uxtl v0.4s, v0.4h
+        e.emit(sign ? 0x0F20A400U : 0x2F20A400U);                         // sxtl / uxtl v0.2d, v0.2s
+        e.emit(0x4E61D800U);                                              // scvtf v0.2d, v0.2d
+        e.emit(0x6E60DC00U | 1U << 16);                                   // fmul v0.2d, v0.2d, v1.2d
+        if (count == 2U) {
+            e.emit(0x3D800000U | (fo / 16U) << 10 | u32{kState} << 5 | 0U); // str q0, [x19, ps0]
+        } else {
+            e.str_d(0, kState, fo);
+            e.mov_imm(true, 6, 0x3FF0000000000000ULL);                     // ps1 = 1.0
+            e.str(8, 6, kState, fpr_off(fs, 1));
+        }
+        if (update) st(1, gpr_off(ra));
+        const auto skip = e.b();
+        cold_begin();
+        fm_sites[site].second = static_cast<u32>(e.here());
+        generic.push_back(e.b());
+        cold_end();
+        e.bind_here(skip);
+        done = e.b();
+    }
+}
+
 bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     const unsigned op = ins >> 26, fs = F_RT(ins), ra = F_RA(ins), rb = F_RB(ins);
     bool indexed = false, update = false, store = false;
@@ -1840,6 +1927,16 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     fp_guard(pc, i, true, true, false);
     const Reg base = get0(ra, rb);
     const Reg index = indexed ? get(rb, ra) : ZR;
+    // the GQR this block was compiled with has an integer type: that exact GQR in
+    // straight-line vector code, anything else in the general code after it
+    std::vector<Emitter::Label> generic;
+    Emitter::Label spec_done = 0;
+    const unsigned ctype = store ? (gqr_now[gq] & 7U) : ((gqr_now[gq] >> 16) & 7U);
+    const bool spec = ctype >= 4U && (store ? fast_stores : fastmem);
+    if (spec) {
+        psq_integer_fast(ins, fs, gq, indexed, base, index, store, w, update, ra, generic, spec_done);
+        for (auto l : generic) e.bind_here(l);
+    }
     ld(T0, o.gqr + 4U * gq);
     // the GQR type, at run time (games change GQRs between calls): float here, the
     // integer types in the code after this path
@@ -1892,6 +1989,7 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
         interp_call(ins, pc, i, false, update, ra, false, true);
         cold_end();
         for (auto l : done) e.bind_here(l);
+        if (spec) e.bind_here(spec_done);
         if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
         return true;
     }
@@ -1942,6 +2040,7 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
     interp_call(ins, pc, i, false, update, ra, false, true);
     cold_end();
     for (auto l : done) e.bind_here(l);
+    if (spec) e.bind_here(spec_done);
     if (update) { const int c = find(ra); if (c >= 0) slot[static_cast<unsigned>(c)] = -1; }
     return true;
 }
@@ -3001,6 +3100,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     c.link_ctx_off = static_cast<u32>(reinterpret_cast<const char*>(&link_context_) - reinterpret_cast<const char*>(this));
     c.native_fp = native_fp_;
     c.fast_fp = fast_fp_;
+    c.gqr_now = cpu_.state().gqr;
     c.tlb_off = static_cast<u32>(reinterpret_cast<const char*>(tlb_.data()) - reinterpret_cast<const char*>(this));
     c.salt_off = static_cast<u32>(reinterpret_cast<const char*>(&tlb_salt_) - reinterpret_cast<const char*>(this));
     c.ext_line_addr = reinterpret_cast<u64>(&cpu_.external_line_);
