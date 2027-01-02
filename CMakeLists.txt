@@ -318,7 +318,7 @@ if(ORCA_BUILD_TESTS)
         add_custom_command(OUTPUT ${ODIR}/runtime.o COMMAND ${ORCA_PPC_CLANG} ${PPC_FLAGS} -c ${PDIR}/runtime.c -o ${ODIR}/runtime.o
                            DEPENDS ${PDIR}/runtime.c)
         set(PPC_OUTPUTS)
-        foreach(prog integer_suite float_suite hardware_suite dvd_suite wii_dvd_suite av_suite exi_suite aram_suite dsp_suite gpu_suite gpu_draw game_bench game_bench_wii cpu_bench)
+        foreach(prog integer_suite float_suite hardware_suite dvd_suite wii_dvd_suite av_suite exi_suite aram_suite dsp_suite gpu_suite gpu_draw game_bench game_bench_wii cpu_bench os_bench)
             add_custom_command(
                 OUTPUT ${ODIR}/${prog}.elf ${ODIR}/${prog}.dol
                 COMMAND ${ORCA_PPC_CLANG} ${PPC_FLAGS} -c ${PDIR}/${prog}.c -o ${ODIR}/${prog}.o
