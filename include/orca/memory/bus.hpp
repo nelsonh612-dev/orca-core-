@@ -112,6 +112,11 @@ public:
     // ranges beyond always count as changed.
     static constexpr u32 kEpochPages = 0x14000000U >> kPageShift;
     u64 write_epoch() const noexcept { return write_epoch_; }
+    // The epoch for a snapshot of memory contents (checked later with unchanged_since):
+    // moves it past every stamp made so far. JIT stores stamp epoch + 1 without storing
+    // the epoch (no chain through memory between stores), so a plain write_epoch() can
+    // see its own moment's stores as later ones (a spurious "changed", never a missed one).
+    u64 take_write_epoch() noexcept { return ++write_epoch_; }
     // Accesses that reached an MMIO device (reads and writes, any source).
     u64 mmio_accesses() const noexcept { return mmio_accesses_; }
     bool unchanged_since(u32 address, u32 size, u64 epoch) const noexcept;

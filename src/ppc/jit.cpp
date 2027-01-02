@@ -746,11 +746,14 @@ void Jit::Compiler::fast_store_check(unsigned size, std::vector<Emitter::Label>&
     }
 }
 
+// The page's stamp is epoch + 1, past any epoch taken before the store, without
+// storing the epoch: no chain through memory from one store to the next (each store's
+// load of the epoch waited for the previous store's write of it). Snapshots take the
+// epoch with Bus::take_write_epoch, which moves it past the stamps already made.
 void Jit::Compiler::fast_store_stamp() {
     e.ldr(8, 14, kSelf, epoch_off);
     e.ldr(8, 15, 14, 0);
     e.add_imm(true, 15, 15, 1);
-    e.str(8, 15, 14, 0);
     e.ldr(8, 14, kSelf, stamps_off);
     e.str_reg_scaled(8, 15, 14, 13);
 }
@@ -853,10 +856,9 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
             fm_site = fm_sites.size();
             fm_sites.push_back({static_cast<u32>(e.here()), 0U});
             e.str_reg(size, 3, kFastmemBase, 1);
-            e.ldr(8, 14, kSelf, epoch_off);                 // ++epoch; stamp of the page = epoch
+            e.ldr(8, 14, kSelf, epoch_off);                 // stamp of the page = epoch + 1 (fast_store_stamp)
             e.ldr(8, 15, 14, 0);
             e.add_imm(true, 15, 15, 1);
-            e.str(8, 15, 14, 0);
             e.ldr(8, 14, kSelf, stamps_off);
             e.str_reg_scaled(8, 15, 14, 13);
             if (update) e.movz(false, 0, 1);
@@ -870,11 +872,10 @@ bool Jit::Compiler::load_store(u32 ins, u32 pc, u32 i, unsigned size, bool load,
         else if (!reverse && size == 2U) e.rev16(false, 3, v);
         else e.mov(false, 3, v);
         e.str_reg(size, 3, 14, 1);
-        // the bus's write stamps (texture cache): ++epoch; page stamp = epoch
+        // the bus's write stamps (texture cache): page stamp = epoch + 1 (see fast_store_stamp)
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
         e.add_imm(true, 14, 14, 1);
-        e.str(8, 14, 13, 0);
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
         e.bind_here(untracked);
@@ -1707,11 +1708,10 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
             fast_store_stamp();
         } else {
             e.str_reg(size, 3, 14, 1);
-            // the bus's write stamps (texture cache): ++epoch; page stamp = epoch (as load_store)
+            // the bus's write stamps (texture cache): page stamp = epoch + 1 (see fast_store_stamp) (as load_store)
             e.ldr(8, 13, kSelf, epoch_off);
             e.ldr(8, 14, 13, 0);
             e.add_imm(true, 14, 14, 1);
-            e.str(8, 14, 13, 0);
             const auto untracked = e.cbz(true, 15);
             e.str(8, 14, 15, 0);
             e.bind_here(untracked);
@@ -1731,7 +1731,6 @@ bool Jit::Compiler::fp_mem(u32 ins, u32 pc, u32 i) {
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
         e.add_imm(true, 14, 14, 1);
-        e.str(8, 14, 13, 0);
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
         e.bind_here(untracked);
@@ -1881,7 +1880,6 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
         e.add_imm(true, 14, 14, 1);
-        e.str(8, 14, 13, 0);
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
         e.bind_here(untracked);
@@ -1924,7 +1922,6 @@ bool Jit::Compiler::fp_psq(u32 ins, u32 pc, u32 i) {
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
         e.add_imm(true, 14, 14, 1);
-        e.str(8, 14, 13, 0);
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
         e.bind_here(untracked);
@@ -2060,7 +2057,6 @@ void Jit::Compiler::psq_integer(u32 ins, unsigned fs, unsigned update_ra, bool i
             e.ldr(8, 13, kSelf, epoch_off);
             e.ldr(8, 14, 13, 0);
             e.add_imm(true, 14, 14, 1);
-            e.str(8, 14, 13, 0);
             const auto untracked = e.cbz(true, 15);
             e.str(8, 14, 15, 0);
             e.bind_here(untracked);
@@ -2095,8 +2091,7 @@ bool Jit::Compiler::dcbz(u32 ins, u32 pc, u32 i) {
     for (unsigned k = 0; k < 4; ++k) e.str(8, ZR, 14, 8U * k);
     e.ldr(8, 13, kSelf, epoch_off);
     e.ldr(8, 14, 13, 0);
-    e.add_imm(true, 14, 14, 4);
-    e.str(8, 14, 13, 0);
+    e.add_imm(true, 14, 14, 1);
     const auto untracked = e.cbz(true, 15);
     e.str(8, 14, 15, 0);
     e.bind_here(untracked);
@@ -2157,8 +2152,7 @@ bool Jit::Compiler::multiple(u32 ins, u32 pc, u32 i) {
     if (store) {
         e.ldr(8, 13, kSelf, epoch_off);
         e.ldr(8, 14, 13, 0);
-        e.add_imm(true, 14, 14, count); // one bus write (and stamp) per word, as the interpreter
-        e.str(8, 14, 13, 0);
+        e.add_imm(true, 14, 14, 1);
         const auto untracked = e.cbz(true, 15);
         e.str(8, 14, 15, 0);
         e.bind_here(untracked);

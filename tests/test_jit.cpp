@@ -2170,7 +2170,7 @@ TEST_CASE(jit_fastmem_stores_through_the_views) {
         Jit j(*m.cpu, m.bus);
         CHECK(j.set_fastmem(true));
         (void)run_jit(j, 18);
-        const u64 mid = m.bus.write_epoch();
+        const u64 mid = m.bus.take_write_epoch();
         CHECK(m.bus.unchanged_since(kData, 0x100U, mid));
         (void)run_jit(j, 18);
         CHECK(!m.bus.unchanged_since(kData, 0x100U, mid));

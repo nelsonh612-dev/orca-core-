@@ -168,7 +168,7 @@ bool Gpu::defer_rows(u32 handle, u32 dest, u32 stride, u32 row, u32 lines, std::
             for (auto& r : gpu_xfbs_)
                 if (r.handle == handle) r.landing = true;
             gt->to_cpu([this, gt, handle] {
-                const u64 e = bus_.write_epoch();
+                const u64 e = bus_.take_write_epoch(); // on the CPU thread
                 gt->post([this, handle, e] { restamp(handle, e); });
             });
         };
@@ -268,7 +268,7 @@ bool Gpu::gpu_copy(u32 trigger, std::string& error, bool& done) {
         // the copy is usable on the GPU at once -- a texture drawn right after its copy
         // (RE0: ~120 copies/s, none used from the GPU, each read back, hashed, decoded
         // and uploaded again); restamp moves it past the read-back's own writes
-        const u64 epoch_now = thread_ != nullptr ? thread_->fifo_epoch() : bus_.write_epoch();
+        const u64 epoch_now = thread_ != nullptr ? thread_->fifo_epoch() : bus_.take_write_epoch();
         if (gpu_copies_.placed) gpu_copies_.placed(handle, epoch_now);
         res.copied = true;
         res.xfb = xfb;
