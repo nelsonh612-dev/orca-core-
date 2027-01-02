@@ -14,7 +14,7 @@
 #include "common.h"
 
 #ifndef ROUNDS
-#define ROUNDS 1200
+#define ROUNDS 1000
 #endif
 #define THREADS 64
 #define QN 512
@@ -112,6 +112,12 @@ int program_main(void) {
             struct thr *t = dequeue();
             t->prio = (t->prio + t->ticks + k) % 32u;
             enqueue(t);
+        }
+        /* short critical sections, as the SDK's alarm, thread and queue calls */
+        for (uint32_t k = 0; k < 256; ++k) {
+            const uint32_t l = os_disable();
+            thrs[k & (THREADS - 1)].ticks += k;
+            os_restore(l);
         }
         acc[0] = acc[1] = 0.0f;
         quant_block(src, packed, acc, QN / 2);

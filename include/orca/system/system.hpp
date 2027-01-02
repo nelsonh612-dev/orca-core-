@@ -170,6 +170,7 @@ public:
     const Clocks& clocks() const noexcept { return clocks_; }
     // The JIT, when SystemConfig::use_jit was set and the host can run it.
     const ppc::Jit* jit() const noexcept { return jit_.get(); }
+    ppc::Jit* jit() noexcept { return jit_.get(); }
     // Diagnostics: host time in scheduler events (device work), ns, and how many
     // times the run loop handed the CPU a slice (one JIT run or interpreter step).
     u64 events_host_ns() const noexcept { return scheduler_.host_ns(); }
