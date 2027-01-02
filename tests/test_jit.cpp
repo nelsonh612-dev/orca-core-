@@ -2552,23 +2552,29 @@ TEST_CASE(jit_keeps_the_translation_cache_of_each_data_context) {
 
 TEST_CASE(jit_inlines_small_leaf_calls) {
     if (!jit::host_can_execute()) return;
-    // A loop calling two leaf functions in another page: one like OSDisableInterrupts
-    // (mfmsr, rlwinm, mtmsr, blr), one with a store and a load. The calls are compiled
+    // A loop calling three leaf functions in another page: one like OSDisableInterrupts
+    // (mfmsr, rlwinm, mtmsr, blr), one with a store and a load, one like
+    // OSRestoreInterrupts (a forward bc, taken every other call, and a forward b). The calls are compiled
     // into the caller's block; state, memory and stamps as the interpreter's at every
     // slice. Halfway, a write changes an instruction of the second callee: the caller's
     // block (it holds that code) must be dropped and the new instruction run.
-    const u32 leaf_a = kCode + 0x1000U, leaf_b = kCode + 0x1100U;
+    const u32 leaf_a = kCode + 0x1000U, leaf_b = kCode + 0x1100U, leaf_c = kCode + 0x1200U;
     auto RLWINM = [](u32 rs, u32 ra, u32 sh, u32 mb, u32 me) { return 21U << 26 | rs << 21 | ra << 16 | sh << 11 | mb << 6 | me << 1; };
     auto BL = [](u32 from, u32 to) { return B(to - from) | 1U; };
     bool changed = false;
     auto init = [&](Machine& m) {
         m.code(leaf_a, {X31(83, 3, 0, 0), RLWINM(3, 4, 0, 17, 15), X31(146, 4, 0, 0), RLWINM(3, 3, 17, 31, 31), 0x4E800020U});
         m.code(leaf_b, {D(36, 5, 6, 0), D(14, 5, 5, 1), D(32, 7, 6, 4), 0x4E800020U});
+        // like OSRestoreInterrupts (with MSR[FP] for EE): cmpwi r3,0; mfmsr r4; beq L1;
+        // ori r5,r4,0x2000; b L2; L1: rlwinm r5,r4,0,19,17; L2: mtmsr r5; rlwinm r3,r4,19,31,31; blr
+        m.code(leaf_c, {D(11, 0, 3, 0), X31(83, 4, 0, 0), 16U << 26 | 12U << 21 | 2U << 16 | 12U, D(24, 4, 5, 0x2000),
+                        B(8), RLWINM(4, 5, 0, 19, 17), X31(146, 5, 0, 0), RLWINM(4, 3, 19, 31, 31), 0x4E800020U});
         m.code(kCode, {BL(kCode, leaf_a),           // bl leaf_a
                        BL(kCode + 4U, leaf_b),      // bl leaf_b
                        D(14, 8, 8, 1),              // addi r8, r8, 1
-                       D(14, 3, 3, 0),              // addi r3, r3, 0
-                       B(-16)});
+                       RLWINM(8, 3, 0, 31, 31),     // r3 = r8 & 1
+                       BL(kCode + 16U, leaf_c),     // bl leaf_c (both ways, alternately)
+                       B(-20)});
         m.s().pc = kCode;
         m.s().gpr[6] = kData;
         m.bus.write32(kData + 4U, 0x12345678U);

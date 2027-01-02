@@ -354,6 +354,7 @@ private:
     std::vector<std::pair<u32, u32>> inline_ranges_out_;
     bool inline_calls_{true};
     bool leaf_callee(u32 ea, u32& pa);
+    u32 leaf_end_{0}; // leaf_callee: address of the callee's blr
     u32 bytes_out_{0};
     static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
     std::unique_ptr<u8[]> store_map_, store_slow_all_;

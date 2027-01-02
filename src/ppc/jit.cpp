@@ -511,7 +511,7 @@ struct Jit::Compiler {
     // with every register stored, the callee's block, and a return into a new block.
     std::function<bool(u32, u32&)> leaf_callee;
     u32 inline_ret = 0;      // inside an inlined callee: the caller's pc + 4
-    u32 inline_target = 0, inline_pa = 0;
+    u32 inline_target = 0, inline_pa = 0, inline_end = 0; // inline_end: address of the callee's blr
     u32 inlined_calls = 0;
     bool side_exit(Emitter::Label not_taken, u32 pc, u32 target, u32 i, bool& ends) {
         if (!continue_after_bc || (target >= block_pc && target <= pc)) return false; // loops keep ending here
@@ -928,6 +928,15 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         const s32 li = static_cast<s32>((ins & 0x03FFFFFCU) << 6) >> 6;
         const u32 target = (ins & 2U) != 0U ? static_cast<u32>(li) : pc + static_cast<u32>(li);
         if (lk) { e.mov_imm(false, T0, pc + 4U); st(T0, o.lr); }
+        if (inline_ret != 0U && !lk) { // inside an inlined callee: up to its blr, else leave
+            if (follow_branches && target > pc && target <= inline_end && i + 1U < kMaxBlock) {
+                redirect = target;
+                ends = false;
+                return true;
+            }
+            exit_link(target, i + 1U);
+            return true;
+        }
         if (follow_branches && target > pc && (target >> 12) == (block_pc >> 12) && i + 1U < kMaxBlock) {
             redirect = target; // forward only: no loop is ever unrolled into one block
             ends = false;
@@ -3157,7 +3166,11 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     inline_ranges_out_.clear();
     bytes_out_ = 0;
     if (inline_calls_ && link_context_ != kNoContext)
-        c.leaf_callee = [this](u32 ea, u32& tpa) { return leaf_callee(ea, tpa); };
+        c.leaf_callee = [this, &c](u32 ea, u32& tpa) {
+            if (!leaf_callee(ea, tpa)) return false;
+            c.inline_end = leaf_end_;
+            return true;
+        };
     c.prologue();
     c.linked_entry_begin();
     count = 0;
@@ -3385,9 +3398,17 @@ bool Jit::leaf_callee(u32 ea, u32& pa) {
     if (p == nullptr) return false;
     for (u32 k = 0; k < n; ++k) {
         const u32 ins = u32{p[4 * k]} << 24 | u32{p[4 * k + 1]} << 16 | u32{p[4 * k + 2]} << 8 | p[4 * k + 3];
-        if (ins == 0x4E800020U) { pa = t.physical; return true; } // blr
+        if (ins == 0x4E800020U) { pa = t.physical; leaf_end_ = ea + 4U * k; return true; } // blr
         const u32 op = ins >> 26;
-        if (op == 16U || op == 17U || op == 18U || op == 19U) return false;
+        // forward branches without LK or AA: a bc leaves the block when taken (the
+        // function goes on from there as usual); a b within the function is followed
+        if (op == 16U || op == 18U) {
+            if ((ins & 3U) != 0U) return false;
+            const s32 disp = op == 16U ? static_cast<s32>(static_cast<s16>(ins & 0xFFFCU)) : static_cast<s32>((ins & 0x03FFFFFCU) << 6) >> 6;
+            if (disp <= 0 || (op == 16U && ((ins >> 21) & 4U) == 0U)) return false; // backward, or a CTR loop
+            continue;
+        }
+        if (op == 17U || op == 19U) return false;
         if (op == 31U && ((ins >> 1) & 0x3FFU) == 467U && (((ins >> 16) & 31U) | ((ins >> 6) & 0x3E0U)) == 8U) return false; // mtlr
     }
     return false;
