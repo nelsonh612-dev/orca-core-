@@ -32,7 +32,7 @@ static void __attribute__((noinline)) os_restore(uint32_t level) {
 }
 
 struct thr { struct thr *next, *prev; uint32_t prio, state, ticks, pad[3]; };
-static struct thr thrs[THREADS];
+static struct thr thrs[THREADS] __attribute__((aligned(4096))); /* data away from the code page */
 static struct thr *head;
 
 static void __attribute__((noinline)) enqueue(struct thr *t) {
