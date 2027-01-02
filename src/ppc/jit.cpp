@@ -928,6 +928,18 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         const s32 li = static_cast<s32>((ins & 0x03FFFFFCU) << 6) >> 6;
         const u32 target = (ins & 2U) != 0U ? static_cast<u32>(li) : pc + static_cast<u32>(li);
         if (lk) { e.mov_imm(false, T0, pc + 4U); st(T0, o.lr); }
+        // a call to a small leaf function: compiled here (before following a forward bl
+        // in the page, which would leave at the callee's blr)
+        u32 tpa = 0;
+        if (lk && inline_ret == 0U && leaf_callee && i + 2U < kMaxBlock && leaf_callee(target, tpa)) {
+            inline_ret = pc + 4U;
+            inline_target = target;
+            inline_pa = tpa;
+            ++inlined_calls;
+            redirect = target;
+            ends = false;
+            return true;
+        }
         if (inline_ret != 0U && !lk) { // inside an inlined callee: up to its blr, else leave
             if (follow_branches && target > pc && target <= inline_end && i + 1U < kMaxBlock) {
                 redirect = target;
@@ -939,16 +951,6 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
         }
         if (follow_branches && target > pc && (target >> 12) == (block_pc >> 12) && i + 1U < kMaxBlock) {
             redirect = target; // forward only: no loop is ever unrolled into one block
-            ends = false;
-            return true;
-        }
-        u32 tpa = 0;
-        if (lk && inline_ret == 0U && leaf_callee && i + 2U < kMaxBlock && leaf_callee(target, tpa)) {
-            inline_ret = pc + 4U;
-            inline_target = target;
-            inline_pa = tpa;
-            ++inlined_calls;
-            redirect = target;
             ends = false;
             return true;
         }
@@ -3255,6 +3257,7 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
 }
 
 bool Jit::translate_for_test(u32 pc, std::vector<u32>& words, u32& guest_instructions, std::string& error) {
+    link_check_context(); // as run() does before compiling
     const Translation t = translate(cpu_.state_, bus_, pc, AccessType::Fetch, cpu_.config_.extended_bats);
     if (t.status != TranslateStatus::Ok) { error = "fetch translation failed"; return false; }
     return compile(pc, t.physical, words, guest_instructions, error);
