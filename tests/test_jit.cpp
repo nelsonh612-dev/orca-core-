@@ -2549,3 +2549,55 @@ TEST_CASE(jit_keeps_the_translation_cache_of_each_data_context) {
     CHECK(j.tlb_context_swaps() >= 8U);
     CHECK_EQ(j.stats().tlb_fill_calls, fills); // the saved entries served the later rounds
 }
+
+TEST_CASE(jit_inlines_small_leaf_calls) {
+    if (!jit::host_can_execute()) return;
+    // A loop calling two leaf functions in another page: one like OSDisableInterrupts
+    // (mfmsr, rlwinm, mtmsr, blr), one with a store and a load. The calls are compiled
+    // into the caller's block; state, memory and stamps as the interpreter's at every
+    // slice. Halfway, a write changes an instruction of the second callee: the caller's
+    // block (it holds that code) must be dropped and the new instruction run.
+    const u32 leaf_a = kCode + 0x1000U, leaf_b = kCode + 0x1100U;
+    auto RLWINM = [](u32 rs, u32 ra, u32 sh, u32 mb, u32 me) { return 21U << 26 | rs << 21 | ra << 16 | sh << 11 | mb << 6 | me << 1; };
+    auto BL = [](u32 from, u32 to) { return B(to - from) | 1U; };
+    bool changed = false;
+    auto init = [&](Machine& m) {
+        m.code(leaf_a, {X31(83, 3, 0, 0), RLWINM(3, 4, 0, 17, 15), X31(146, 4, 0, 0), RLWINM(3, 3, 17, 31, 31), 0x4E800020U});
+        m.code(leaf_b, {D(36, 5, 6, 0), D(14, 5, 5, 1), D(32, 7, 6, 4), 0x4E800020U});
+        m.code(kCode, {BL(kCode, leaf_a),           // bl leaf_a
+                       BL(kCode + 4U, leaf_b),      // bl leaf_b
+                       D(14, 8, 8, 1),              // addi r8, r8, 1
+                       D(14, 3, 3, 0),              // addi r3, r3, 0
+                       B(-16)});
+        m.s().pc = kCode;
+        m.s().gpr[6] = kData;
+        m.bus.write32(kData + 4U, 0x12345678U);
+    };
+    Machine a(kCode), b(kCode);
+    init(a);
+    init(b);
+    Jit j(*b.cpu, b.bus);
+    (void)j.set_fastmem(true);
+    bool same = true;
+    for (int round = 0; round < 40 && same; ++round) {
+        (void)run_interp(a, 97);
+        (void)run_jit(j, 97);
+        if (round == 20) { // the second callee now adds 2
+            a.bus.write32(leaf_b + 4U, D(14, 5, 5, 2));
+            b.bus.write32(leaf_b + 4U, D(14, 5, 5, 2));
+            changed = true;
+        }
+        same = a.s() == b.s() && a.cpu->instructions_retired() == b.cpu->instructions_retired() &&
+               a.bus.write_epoch() == b.bus.write_epoch() &&
+               std::memcmp(a.bus.ram_pointer(0, 0x100000U), b.bus.ram_pointer(0, 0x100000U), 0x100000U) == 0;
+        if (!same) std::printf("    round %d: pc %08X/%08X r5 %u/%u lr %08X/%08X\n", round, a.s().pc, b.s().pc, a.s().gpr[5],
+                               b.s().gpr[5], a.s().lr, b.s().lr);
+    }
+    CHECK(same);
+    CHECK(changed);
+    CHECK(j.stats().inlined_blocks >= 2U); // compiled with the calls inside, then again after the write
+    CHECK(j.stats().invalidations >= 1U);
+    CHECK(a.s().gpr[8] > 100U);
+    std::printf("[jit] leaf calls inlined: %llu blocks, %llu invalidations, identical to the interpreter\n",
+                static_cast<unsigned long long>(j.stats().inlined_blocks), static_cast<unsigned long long>(j.stats().invalidations));
+}

@@ -100,6 +100,8 @@ public:
     // and blr to that address returns with a host ret: predicted by the CPU's return
     // stack, no dispatch-table lookup (default on)
     void set_return_stack(bool on) noexcept { return_stack_ = on; }
+    // small leaf calls compiled into the caller (default on)
+    void set_inline_calls(bool on) { if (on != inline_calls_) { inline_calls_ = on; clear(); } }
     // Loads from hardware registers inside the block (default on): at the scheduler
     // time of the run() call, as a fallback resumed in place would see it
     // A flag that something outside the CPU set (an event scheduled by a store to a
@@ -136,6 +138,7 @@ public:
         u64 resumed{0};      // fallbacks interpreted inside run() before the next block
         u64 recheck_exits{0}; // blocks left after an MSR change (mtmsr) for run() to re-check
         u64 dispatch_fills{0}; // dispatch-table entries written (see dispatch_)
+        u64 inlined_blocks{0}; // blocks compiled with a leaf call inlined
         u64 busy_wait_returns{0}; // run() returned before re-entering a busy-wait loop
         u64 pipe_stores{0};       // stores to the write-gather pipe made from a block
         u64 overshoots{0};        // blocks run although longer than the steps left (set_overshoot)
@@ -197,7 +200,11 @@ private:
     struct Block {
         u32 ea{0}, pa{0}, count{0};
         u32 bytes{0}; // guest bytes the block spans from pa (more than 4 * count when it followed a b)
-        std::vector<u16> insn_offsets; // byte offset from pa of each translated instruction
+        std::vector<u32> insn_pas; // physical address of each translated instruction
+        // inlined leaf callees (their code's physical ranges) and the fetch context they
+        // were translated in (0xFFFF: none inlined; only runs in that context)
+        std::vector<std::pair<u32, u32>> inlined;
+        u32 inline_ctx{0xFFFFU};
         const u32* code{nullptr};
         u32 linked_offset{0};                 // entry for linked jumps (after the prologue), in words
         bool valid{true};
@@ -343,7 +350,10 @@ private:
     const bool* stop_flag_{nullptr};
     bool mmio_loads_{true};        // helper_load reads hardware registers itself (no exit to the interpreter)
     std::vector<std::pair<u32, u32>> cold_owners_out_; // compile() -> lookup_or_compile
-    std::vector<u16> insn_offsets_out_; // compile() -> lookup_or_compile
+    std::vector<u32> insn_pas_out_;     // compile() -> lookup_or_compile
+    std::vector<std::pair<u32, u32>> inline_ranges_out_;
+    bool inline_calls_{true};
+    bool leaf_callee(u32 ea, u32& pa);
     u32 bytes_out_{0};
     static constexpr u32 kStoreMapPages = 0x20000; // 512 MiB of physical space
     std::unique_ptr<u8[]> store_map_, store_slow_all_;

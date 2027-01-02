@@ -7,6 +7,7 @@
 //   x22-x28 = cache of guest GPRs (callee-saved, survive helper calls)
 //   w8-w15 = temporaries, x0-x3 = helper arguments, x16 = helper address
 // CR, XER, LR and CTR stay in CpuState and are read/written where used.
+#include <functional>
 #include "orca/ppc/jit.hpp"
 
 #include "cpu_internal.hpp"
@@ -503,6 +504,15 @@ struct Jit::Compiler {
     // ending (one block entry and one link less; RE0: b ~10 %, block entries ~15 %).
     bool follow_branches = true;
     u32 redirect = 0; // set by branch(): the next instruction is there, not at pc + 4
+    // Calls to small leaf functions compiled into the caller (Jit::leaf_callee): a bl
+    // sets LR and goes on at the callee; its blr (LR still pc + 4: the callee does not
+    // write LR) goes on at the instruction after the bl. RE0 spends ~25 % of its time
+    // in OSDisableInterrupts / OSRestoreInterrupts and similar, each call a block exit
+    // with every register stored, the callee's block, and a return into a new block.
+    std::function<bool(u32, u32&)> leaf_callee;
+    u32 inline_ret = 0;      // inside an inlined callee: the caller's pc + 4
+    u32 inline_target = 0, inline_pa = 0;
+    u32 inlined_calls = 0;
     bool side_exit(Emitter::Label not_taken, u32 pc, u32 target, u32 i, bool& ends) {
         if (!continue_after_bc || (target >= block_pc && target <= pc)) return false; // loops keep ending here
         const auto s0 = slot; const auto d0 = dirty; const auto u0 = last_use; const u32 c0 = clock;
@@ -923,11 +933,29 @@ bool Jit::Compiler::branch(u32 ins, u32 pc, u32 i, unsigned kind, bool& ends) {
             ends = false;
             return true;
         }
+        u32 tpa = 0;
+        if (lk && inline_ret == 0U && leaf_callee && i + 2U < kMaxBlock && leaf_callee(target, tpa)) {
+            inline_ret = pc + 4U;
+            inline_target = target;
+            inline_pa = tpa;
+            ++inlined_calls;
+            redirect = target;
+            ends = false;
+            return true;
+        }
         if (lk && return_stack) call_link(target, pc, i + 1U);
         else exit_link(target, i + 1U);
         return true;
     }
     const unsigned bo = F_RT(ins), bi = F_RA(ins);
+    // the blr that ends an inlined callee: LR is the caller's pc + 4 (set by the bl,
+    // not written since); nothing to emit, the caller goes on
+    if (kind == 1U && ins == 0x4E800020U && inline_ret != 0U) {
+        redirect = inline_ret;
+        inline_ret = 0;
+        ends = false;
+        return true;
+    }
     if (kind == 2U && (bo & 4U) == 0U) return false; // invalid form: interpreter
     // target into T1 (captured before LR/CTR are written)
     if (kind != 0U) {
@@ -2740,8 +2768,10 @@ void Jit::invalidate(u32 address, u32 size) {
         if (it == page_blocks_.end()) continue;
         for (Block* b : it->second) {
             if (!b->valid) continue;
-            const u32 bend = b->pa + b->bytes;
-            if (static_cast<u64>(address) + size <= b->pa || address >= bend) continue;
+            auto hits = [&](u32 lo, u32 len) { return !(static_cast<u64>(address) + size <= lo || address >= lo + len); };
+            bool hit = hits(b->pa, b->bytes);
+            for (const auto& [ipa, ibytes] : b->inlined) hit = hit || hits(ipa, ibytes);
+            if (!hit) continue;
             b->valid = false;
             dispatch_drop(b);
             ++stats_.invalidations;
@@ -3123,16 +3153,22 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
     c.block_pc = pc;
     c.continue_after_bc = continue_after_bc_;
     c.follow_branches = follow_branches_;
-    insn_offsets_out_.clear();
+    insn_pas_out_.clear();
+    inline_ranges_out_.clear();
     bytes_out_ = 0;
+    if (inline_calls_ && link_context_ != kNoContext)
+        c.leaf_callee = [this](u32 ea, u32& tpa) { return leaf_callee(ea, tpa); };
     c.prologue();
     c.linked_entry_begin();
     count = 0;
     bool ended = false;
     u32 cur = pc;
     while (count < kMaxBlock) {
-        if (count > 0U && (cur & 0xFFFU) == 0U) break; // stay inside one page (one fetch translation)
-        const u8* p = bus_.ram_pointer(pa + (cur - pc), 4);
+        if (count > 0U && (cur & 0xFFFU) == 0U && !(c.inline_ret != 0U && cur == c.inline_target))
+            break; // stay inside one page (one fetch translation); an inlined callee may start a page
+        const bool in_callee = c.inline_ret != 0U;
+        const u32 ipa = in_callee ? c.inline_pa + (cur - c.inline_target) : pa + (cur - pc);
+        const u8* p = bus_.ram_pointer(ipa, 4);
         if (p == nullptr) break;
         const u32 ins = (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | p[3];
         const std::size_t mark = c.e.size();
@@ -3158,8 +3194,14 @@ bool Jit::compile(u32 pc, u32 pa, std::vector<u32>& words, u32& count, std::stri
             c.insn_words.pop_back();
             break;
         }
-        insn_offsets_out_.push_back(static_cast<u16>(cur - pc));
-        bytes_out_ = std::max(bytes_out_, cur + 4U - pc);
+        insn_pas_out_.push_back(ipa);
+        if (in_callee) {
+            if (inline_ranges_out_.empty() || inline_ranges_out_.back().first != c.inline_pa)
+                inline_ranges_out_.push_back({c.inline_pa, 0U});
+            inline_ranges_out_.back().second = std::max(inline_ranges_out_.back().second, ipa + 4U - c.inline_pa);
+        } else {
+            bytes_out_ = std::max(bytes_out_, cur + 4U - pc);
+        }
         ++count;
         cur = c.redirect != 0U ? c.redirect : cur + 4U;
         if (ends) { ended = true; break; }
@@ -3275,7 +3317,9 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     }
     auto it = blocks_.find(pc);
     if (it != blocks_.end()) {
-        if (it->second->valid && it->second->pa == pa) return it->second.get();
+        if (it->second->valid && it->second->pa == pa &&
+            (it->second->inline_ctx == kNoContext || it->second->inline_ctx == link_context_))
+            return it->second.get();
         dispatch_drop(it->second.get());
         retired_blocks_.push_back(std::move(it->second));
         blocks_.erase(it);
@@ -3300,7 +3344,9 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     auto b = std::make_unique<Block>();
     b->ea = pc; b->pa = pa; b->count = count; b->code = code; b->linked_offset = linked_offset;
     b->bytes = bytes_out_;
-    b->insn_offsets = std::move(insn_offsets_out_);
+    b->insn_pas = std::move(insn_pas_out_);
+    b->inlined = std::move(inline_ranges_out_);
+    if (!b->inlined.empty()) { b->inline_ctx = link_context_; ++stats_.inlined_blocks; }
     b->insn_words = std::move(insn_words);
     b->cold_owners = std::move(cold_owners_out_);
     b->hot_words = hot_words;
@@ -3312,8 +3358,39 @@ Jit::Block* Jit::lookup_or_compile(u32 pc, u32 pa, std::string& error) {
     blocks_[pc] = std::move(b);
     const u32 first = pa >> 12, last = (pa + raw->bytes - 1U) >> 12;
     for (u32 p = first; p <= last; ++p) { page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); store_map_page(p); tlb_drop_writes_to(p << 12); }
+    // the inlined callees' code: a write there invalidates this block too
+    for (const auto& [ipa, ibytes] : raw->inlined)
+        for (u32 p = ipa >> 12; p <= (ipa + ibytes - 1U) >> 12; ++p) {
+            if (p >= first && p <= last) continue;
+            page_blocks_[p].push_back(raw); bus_.mark_code_page(p << 12); store_map_page(p); tlb_drop_writes_to(p << 12);
+        }
     ++stats_.blocks_compiled;
     return raw;
+}
+
+// A callee that can be compiled into its caller: up to kLeafMax instructions in one
+// page, none a branch, sc, rfi or other op 19 (the last one is a plain blr), none
+// writing LR (mtspr LR), fetched with the current translation (the block then belongs
+// to this fetch context only: Block::inline_ctx).
+bool Jit::leaf_callee(u32 ea, u32& pa) {
+    constexpr u32 kLeafMax = 12;
+    if ((ea & 3U) != 0U) return false;
+    Translation t;
+    if (!translate_without_page_table(cpu_.state_, ea, AccessType::Fetch, cpu_.config_.extended_bats, t) ||
+        t.status != TranslateStatus::Ok)
+        return false;
+    const u32 room = (0x1000U - (ea & 0xFFFU)) / 4U;
+    const u32 n = std::min(kLeafMax, room);
+    const u8* p = bus_.ram_pointer(t.physical, n * 4U);
+    if (p == nullptr) return false;
+    for (u32 k = 0; k < n; ++k) {
+        const u32 ins = u32{p[4 * k]} << 24 | u32{p[4 * k + 1]} << 16 | u32{p[4 * k + 2]} << 8 | p[4 * k + 3];
+        if (ins == 0x4E800020U) { pa = t.physical; return true; } // blr
+        const u32 op = ins >> 26;
+        if (op == 16U || op == 17U || op == 18U || op == 19U) return false;
+        if (op == 31U && ((ins >> 1) & 0x3FFU) == 467U && (((ins >> 16) & 31U) | ((ins >> 6) & 0x3E0U)) == 8U) return false; // mtlr
+    }
+    return false;
 }
 
 void Jit::link_check_context() {
@@ -3333,6 +3410,7 @@ void Jit::link_check_context() {
 // rule as link(): its fetch translation must not use the page table.
 void Jit::dispatch_fill(Block* b) {
     if (link_context_ == kNoContext || !b->valid) return;
+    if (b->inline_ctx != kNoContext && b->inline_ctx != link_context_) return; // its callees were translated in another
     DispatchEntry& d = dispatch_[(b->ea >> 2) & (kDispatchEntries - 1U)];
     const u32* entry = b->code + b->linked_offset;
     if (d.ea == b->ea && d.context == link_context_ && d.entry == entry) return;
@@ -3360,6 +3438,7 @@ void Jit::dispatch_drop(const Block* b) noexcept {
 // use the page table (it then depends on nothing but that context).
 void Jit::link(const u32* site, Block* target) {
     if (link_context_ == kNoContext || !target->valid) return;
+    if (target->inline_ctx != kNoContext && target->inline_ctx != link_context_) return;
     const auto it = sites_.find(site);
     if (it == sites_.end() || !it->second->valid) return;
     Translation t;
@@ -3564,7 +3643,7 @@ void Jit::classify_samples(const std::vector<const void*>& pcs, std::vector<u32>
             if (ii == b->insn_words.begin()) { keys.push_back(kSampleEntry); continue; }
             idx = static_cast<u32>(std::prev(ii) - b->insn_words.begin());
         }
-        const u8* g = idx < b->insn_offsets.size() ? bus_.ram_pointer(b->pa + b->insn_offsets[idx], 4) : nullptr;
+        const u8* g = idx < b->insn_pas.size() ? bus_.ram_pointer(b->insn_pas[idx], 4) : nullptr;
         if (g == nullptr) { keys.push_back(kSampleUnknown); continue; }
         keys.push_back(cold_flag | op_key(u32{g[0]} << 24 | u32{g[1]} << 16 | u32{g[2]} << 8 | g[3]));
     }
